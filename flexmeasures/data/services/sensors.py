@@ -9,8 +9,9 @@ from flask import current_app
 from sqlalchemy import delete
 from werkzeug.exceptions import Forbidden, Unauthorized
 
-from isodate import duration_isoformat
-from timely_beliefs import BeliefsDataFrame
+from isodate import duration_isoformat as isodate_duration_isoformat
+from timely_beliefs import BeliefsDataFrame, NominalDuration
+from timely_beliefs.utils import add_resolution
 import pandas as pd
 
 from humanize.time import precisedelta
@@ -35,10 +36,11 @@ from flexmeasures.data.models.planning.devices import INFLEXIBLE_DEVICE_KEYS
 from flexmeasures.data.schemas.generic_assets import SensorsToShowSchema
 from flexmeasures.data.schemas.reporting import StatusSchema
 from flexmeasures.data.schemas.sensors import (
-    sensor_reference_keys,
+    flex_config_sensor_reference_keys,
     unset_sensor_reference_paths,
 )
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.data.queries.utils import event_end
+from flexmeasures.utils.time_utils import duration_isoformat, server_now, typical_length
 from flexmeasures.data.services.utils import failed_job_reason
 
 # Source types from which we expect data about future events.
@@ -48,11 +50,11 @@ _REMOVE = object()
 
 
 def _is_reference_to(value: Any, sensor_id: int) -> bool:
-    """Whether a value is a sensor reference to the given sensor, possibly with source filters, a default or bounds."""
+    """Whether a value is a sensor reference to the given sensor, possibly with source filters, a default, bounds or a share (in a group)."""
     return (
         isinstance(value, dict)
         and value.get("sensor") == sensor_id
-        and set(value.keys()) <= sensor_reference_keys()
+        and set(value.keys()) <= flex_config_sensor_reference_keys()
     )
 
 
@@ -108,7 +110,8 @@ def _prune_flex_config_sensor_refs(
 
             new_v, was_changed = _prune_flex_config_sensor_refs(v, sensor_id)
             changed = changed or was_changed
-            if new_v is _REMOVE:
+            if new_v is _REMOVE or (k == "group" and was_changed and new_v == []):
+                # a device that is left without groups has no `group` field
                 changed = True
                 continue
             pruned_dict[k] = new_v
@@ -718,7 +721,8 @@ def get_missing_members(
     ]
     margin = max(
         [sensor.event_resolution]
-        + [member.event_resolution for member in members if member is not None]
+        + [member.event_resolution for member in members if member is not None],
+        key=typical_length,
     )
     settled = now - max_staleness - margin
     belief_search["event_ends_before"] = min(
@@ -737,7 +741,9 @@ def get_missing_members(
     event_start = latest.index.get_level_values("event_start")[-1]
     belief_search.update(
         event_starts_after=event_start,
-        event_ends_before=event_start + sensor.event_resolution,
+        event_ends_before=add_resolution(
+            event_start, sensor.event_resolution, sensor.timezone
+        ),
         one_deterministic_belief_per_event=True,
     )
     bdf = TimedBelief.search(sensors=sensor, source=sources, **belief_search)
@@ -769,7 +775,11 @@ def get_status_specs(sensor: Sensor) -> dict:
     else:
         # Default to status specs indicating staleness after knowledge time + 2 sensor resolutions
         status_specs["staleness_search"] = {}
-        status_specs["max_staleness"] = duration_isoformat(sensor.event_resolution * 2)
+        max_staleness = 2 * typical_length(sensor.event_resolution)
+        if isinstance(sensor.event_resolution, NominalDuration):
+            # How old data may be is an amount of time, for which the average length of a month will do, rounded up to whole days
+            max_staleness = pd.Timedelta(max_staleness).ceil("D").to_pytimedelta()
+        status_specs["max_staleness"] = duration_isoformat(max_staleness)
     return status_specs
 
 
@@ -1014,7 +1024,7 @@ def serialize_sensor_status_data(
         sensor_status["name"] = sensor.name
         sensor_status["resolution"] = duration_isoformat(sensor.event_resolution)
         sensor_status["staleness"] = (
-            duration_isoformat(sensor_status["staleness"])
+            isodate_duration_isoformat(sensor_status["staleness"])
             if sensor_status["staleness"] is not None
             else None
         )
@@ -1048,47 +1058,26 @@ def _can_read_automation(automation: Automation | None) -> bool:
 ASSET_JOB_QUEUES = ("scheduling", "forecasting", "reporting", "ingestion")
 
 
-def _collect_asset_jobs(
+def _asset_job_entries(
     asset: Asset,
-    lookup: Callable[[int, str, str], list],
     queues: tuple[str, ...] = ASSET_JOB_QUEUES,
-) -> list[tuple]:
-    """List the indexed jobs of one asset and of its own sensors.
+) -> list[tuple[str, str, int, str]]:
+    """List the job indexes of one asset and of its own sensors.
 
-    Each tuple is (queue, entity type, entity id, entity name, jobs), and the asset the jobs happened on is the one passed in.
+    Each tuple is (queue, entity type, entity id, entity name), and the asset the jobs happened on is the one passed in.
+    Look up their jobs with JobMap.get_many (full jobs) or JobMap.get_enqueued_at_many (IDs and enqueue times).
 
-    :param asset:   Asset to list the jobs for.
-    :param lookup:  JobMap method for looking up an asset's or sensor's jobs by ID, queue, and entity type.
-                    Use get for full jobs or get_enqueued_at for IDs and enqueue times.
-    :param queues:  Queues to list the jobs of.
+    :param asset:   Asset to list the job indexes for.
+    :param queues:  Queues to list the job indexes of.
     """
-    jobs = list()
-
     # Jobs indexed under the asset itself: schedules for the asset, and the jobs of automations on it, which can run on any queue.
-    for queue in queues:
-        jobs.append(
-            (
-                queue,
-                "asset",
-                asset.id,
-                asset.name,
-                lookup(asset.id, queue, "asset"),
-            )
-        )
-
-    for sensor in asset.sensors:
-        for queue in queues:
-            jobs.append(
-                (
-                    queue,
-                    "sensor",
-                    sensor.id,
-                    sensor.name,
-                    lookup(sensor.id, queue, "sensor"),
-                )
-            )
-
-    return jobs
+    entries = [(queue, "asset", asset.id, asset.name) for queue in queues]
+    entries.extend(
+        (queue, "sensor", sensor.id, sensor.name)
+        for sensor in asset.sensors
+        for queue in queues
+    )
+    return entries
 
 
 def build_asset_jobs_data(
@@ -1132,19 +1121,41 @@ def build_asset_jobs_data(
 
     job_map = current_app.job_map
     # A page only needs every job's enqueue time for sorting, and the full jobs on that page.
-    lookup = job_map.get if page is None else job_map.get_enqueued_at
+    lookup_many = job_map.get_many if page is None else job_map.get_enqueued_at_many
 
     # A page reports the count of all jobs next to the filtered count, so it looks up every queue and filters afterwards.
     # Without a page, only look up the requested queue, as each lookup fetches full jobs.
     queues = ASSET_JOB_QUEUES if page is not None or queue is None else (queue,)
 
-    jobs = list()
-    for asset_to_report_on in assets:
-        # Pair each entry with the asset it came from, so that every job can name the asset it happened on.
-        jobs.extend(
-            (asset_to_report_on, entry)
-            for entry in _collect_asset_jobs(asset_to_report_on, lookup, queues)
+    # Pair each index with the asset it came from, so that every job can name the asset it happened on.
+    asset_entries = [
+        (asset_to_report_on, entry)
+        for asset_to_report_on in assets
+        for entry in _asset_job_entries(asset_to_report_on, queues)
+    ]
+    # Look up the indexes of the whole asset tree at once, in a fixed number of Redis round trips.
+    found = lookup_many(
+        (entity_id, entry_queue, asset_or_sensor_type)
+        for _, (entry_queue, asset_or_sensor_type, entity_id, _) in asset_entries
+    )
+    jobs = [
+        (
+            asset_to_report_on,
+            (
+                entry_queue,
+                asset_or_sensor_type,
+                entity_id,
+                entity_name,
+                found[(entity_id, entry_queue, asset_or_sensor_type)],
+            ),
         )
+        for asset_to_report_on, (
+            entry_queue,
+            asset_or_sensor_type,
+            entity_id,
+            entity_name,
+        ) in asset_entries
+    ]
 
     if page is not None:
         # Sort before fetching the full jobs and building their metadata, which is expensive for large job histories.
@@ -1287,9 +1298,7 @@ def _get_sensor_stats(
             sa.func.min(TimedBelief.event_start).label("min_event_start"),
             sa.func.max(TimedBelief.event_start).label("max_event_start"),
             sa.func.max(
-                TimedBelief.event_start
-                + sensor.event_resolution
-                - TimedBelief.belief_horizon
+                event_end(TimedBelief.event_start, sensor) - TimedBelief.belief_horizon
             ).label("max_belief_time"),
             filtered_agg(sa.func.min).label("min_event_value"),
             filtered_agg(sa.func.max).label("max_event_value"),
@@ -1328,7 +1337,13 @@ def _get_sensor_stats(
     ) -> dict:
         return {
             "First event start": to_local_iso(min_event_start),
-            "Last event end": to_local_iso(max_event_start + sensor.event_resolution),
+            "Last event end": to_local_iso(
+                add_resolution(
+                    pd.Timestamp(max_event_start),
+                    sensor.event_resolution,
+                    sensor.timezone,
+                )
+            ),
             "Last recorded": to_local_iso(max_belief_time),
             "Min value": min_value,
             "Max value": max_value,
@@ -1449,8 +1464,8 @@ def get_sensor_stats(
     return result
 
 
-def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
-    """Return whether a sensor holds beliefs or annotations."""
+def sensor_contains_beliefs(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether a sensor holds beliefs, regardless of its annotations."""
     if lock:
         db.session.scalar(
             sa.select(Sensor.id).where(Sensor.id == sensor.id).with_for_update()
@@ -1462,6 +1477,24 @@ def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
             .where(TimedBelief.sensor_id == sensor.id)
             .limit(1)
         )
+    )
+
+
+def timezone_is_fixed(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether the timezone of a sensor can no longer be changed.
+
+    That is the case once it holds data per calendar day, month or year.
+    Such data starts at midnight in the current timezone, and would not be found when looking for days in another timezone.
+    """
+    return isinstance(
+        sensor.event_resolution, NominalDuration
+    ) and sensor_contains_beliefs(sensor, lock=lock)
+
+
+def sensor_contains_data(sensor: Sensor, lock: bool = True) -> bool:
+    """Return whether a sensor holds beliefs or annotations."""
+    return bool(
+        sensor_contains_beliefs(sensor, lock=lock)
         or db.session.scalar(
             sa.select(sa.literal(True))
             .select_from(SensorAnnotationRelationship)

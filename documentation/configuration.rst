@@ -102,11 +102,59 @@ and exposes a small admin API through which FlexMeasures reads its health and de
   Setting it to ``False`` lets anyone between FlexMeasures and the daemon read the admin token, so FlexMeasures logs a warning at startup; pin the certificate with ``tls_fingerprint`` instead.
 * ``allow_http``: whether to accept a plain ``http`` ``admin_url`` on an address other than the loopback interface (optional, default ``False``).
   Set it to ``True`` only for a daemon on a network you trust, as the admin token then travels unencrypted. FlexMeasures logs a warning at startup for each connector which uses it.
+* ``asset``: the ID of the asset whose devices the connector pairs (optional), such as a building.
+  The connector then also shows on the :ref:`Connectors page of that asset <view_asset_connectors>`,
+  where the admins of the asset's organisation can pair and unpair devices themselves.
+  This does not tell the daemon where to create the assets of new devices, so configure the daemon for the same asset.
+  Leave it out for a connector which several organisations share, as that page shows all of the connector's devices.
 
 The setting is checked when FlexMeasures starts, which refuses to run on an entry with a problem rather than discovering it on the page.
 FlexMeasures calls the admin API server-side, so the token never reaches a browser.
 
 Default: ``[]``
+
+
+FLEXMEASURES_CONNECTOR_LINK_ORIGIN
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The origin at which connectors reach this server to pair with it, such as ``"https://flexmeasures.example.com"``.
+Setting it lets the admins of an organisation add connectors themselves, on the :ref:`Connectors page of an asset <view_asset_connectors>`
+(as a host can with ``flexmeasures add connector``).
+Such a connector needs no entry in ``FLEXMEASURES_CONNECTORS``: it pairs with FlexMeasures by a one-time installation code and then checks in every few seconds (see below), rather than being called at an admin URL.
+So it needs no open port, and FlexMeasures needs no WebSockets or long-lived connections.
+
+Put the origin at which connectors reach this server: scheme and host, plus the port if it is not the scheme's default, without a path.
+It goes into the proofs both sides exchange while pairing, so a connector which was led to another address (a relay) cannot pair;
+for the same reason it comes from this setting, and never from a request's ``Host`` header.
+
+Default: ``None`` (connectors cannot be added in the UI, nor pair with this server)
+
+
+FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+How often a connector which an organisation added itself checks in with FlexMeasures.
+With each check-in, the connector reports its health and devices, and picks up what somebody asked of it on its page, such as a pairing code.
+So this is about how long such an action may have to wait for the connector, and how old the devices on the page may be.
+FlexMeasures asks a connector to check in every second for a minute after somebody who may manage it opens its page, so then an action usually takes a second or two.
+
+A shorter interval means more requests, which count towards the API's rate limit per IP address (see :ref:`rate-limiting-config`).
+A longer one means that an action keeps a web server thread waiting for longer: until the connector answers, and at most for this interval plus 10 seconds.
+Keep that below the timeouts of your web server and of any proxy in front of it.
+For example, gunicorn by default stops a worker which has a single thread after 30 seconds, and nginx gives up on a request after 60 seconds.
+A connector counts as not connected once it missed a few check-ins (three, or half a minute if that is longer).
+
+Default: ``timedelta(seconds=10)``
+
+
+FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+How long the access token of a connector which checks in lasts unused.
+Each check-in restarts this period.
+A connector which stays offline for longer has to pair again, with a new installation code.
+
+Default: ``timedelta(days=7)``
 
 
 UI
@@ -196,6 +244,8 @@ A URL path to identify a CSS style-sheet to be added to the base template.
 The path can be a complete URL or a relative from the app root. 
 
 .. note:: You can also add extra styles for plugins with the usual Blueprint method. That is more elegant but only applies to the Blueprint's views.
+
+.. note:: Users can switch the UI to a dark theme. To have your styles follow along, use the CSS variables of the UI (such as ``--fm-surface``, ``--fm-text`` and ``--primary-text-color``) instead of fixed colours, or add rules under ``[data-bs-theme="dark"]``.
 
 Default: ``""``
 
@@ -1008,6 +1058,9 @@ tags it with their account id (``account_id``), and adds links to the user's and
 Following these links requires logging in to FlexMeasures, so Sentry holds no names or email addresses.
 To also send their email address and username, the client's IP address, cookies and request headers, set ``"send_default_pii": True`` here
 (and make sure your agreement with Sentry covers that).
+FlexMeasures passes this choice on to the installed sentry-sdk: as ``send_default_pii`` to sentry-sdk 2, and as ``data_collection`` to sentry-sdk 3,
+which no longer accepts ``send_default_pii``. To fine-tune what sentry-sdk 3 collects, set ``data_collection`` here yourself; FlexMeasures then passes it on unchanged.
+Other options that sentry-sdk 3 no longer accepts (such as ``profiles_sample_rate``, ``enable_tracing`` or ``include_local_variables``) stop FlexMeasures from starting, so remove them when upgrading.
 
 Default: ``{}``
 

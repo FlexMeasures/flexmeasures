@@ -19,6 +19,7 @@ from flexmeasures.data.models.automations import (
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.services.data_sources import get_or_create_source
 
 # 10-minute resolution values for "some gas sensor"
 GAS_MEASUREMENTS_10MIN = [91.3, 91.7, 92.1]
@@ -204,7 +205,7 @@ def add_incineration_line(db, test_supplier_user) -> dict[str, Sensor]:
         generic_asset=incineration_asset,
     )
     db.session.add(gas_sensor)
-    add_gas_measurements(db, test_supplier_user.data_source[0], gas_sensor)
+    add_gas_measurements(db, get_or_create_source(test_supplier_user), gas_sensor)
     other_source = DataSource(name="Other source", type="demo script")
     db.session.add(other_source)
     db.session.flush()
@@ -218,7 +219,7 @@ def add_incineration_line(db, test_supplier_user) -> dict[str, Sensor]:
     )
     db.session.add(temperature_sensor)
     add_temperature_measurements(
-        db, test_supplier_user.data_source[0], temperature_sensor
+        db, get_or_create_source(test_supplier_user), temperature_sensor
     )
 
     empty_temperature_sensor = Sensor(

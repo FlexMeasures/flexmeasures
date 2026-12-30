@@ -24,6 +24,7 @@ from croniter.croniter import CroniterError
 import humanize
 import isodate
 import pandas as pd
+from timely_beliefs import NominalDuration
 from isodate.isoerror import ISO8601Error
 from flask import current_app, has_app_context
 from marshmallow import ValidationError
@@ -54,6 +55,7 @@ from flexmeasures.auth.loaders import (
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.sensors import SensorReference
+from flexmeasures.data.schemas.times import ResolutionField
 from flexmeasures.data.queries.generic_assets import (
     asset_and_ancestor_ids,
     asset_is_in_subtree,
@@ -260,6 +262,8 @@ def _json_safe(value: Any) -> Any:
     """Convert values from an RQ job payload to JSON-compatible diagnostics."""
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, NominalDuration):
+        return value.isoformat()
     if isinstance(value, timedelta):
         return isodate.duration_isoformat(value)
     if isinstance(value, dict):
@@ -2905,16 +2909,14 @@ def prepare_schedule_trigger_message(
         start = server_now()
         if message.get("resolution") is not None:
             try:
-                resolution = isodate.parse_duration(message["resolution"])
-            except (ISO8601Error, TypeError) as exc:
-                raise ValidationError(
-                    {"resolution": ["Not a valid ISO 8601 duration."]}
-                ) from exc
+                resolution = ResolutionField().deserialize(message["resolution"])
+            except ValidationError as exc:
+                raise ValidationError({"resolution": exc.messages}) from exc
             if not isinstance(resolution, timedelta) or resolution <= timedelta(0):
                 raise ValidationError(
                     {
                         "resolution": [
-                            "Schedule resolution must be a positive, fixed duration."
+                            "Schedule resolution must be a positive, fixed duration, such as PT1H or PT24H (rather than P1D, as not every day takes equally long)."
                         ]
                     }
                 )
