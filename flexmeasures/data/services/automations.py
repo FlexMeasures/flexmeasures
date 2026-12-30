@@ -1269,6 +1269,17 @@ def record_automation_job_started(
         return
     intent.status = "running"
     intent.started_at = intent.started_at or now
+    run = intent.run
+    if (
+        run.execution_started_at is None
+        and run.execution_state == "pending"
+        and run.alerted_at is not None
+        and not _dispatch_was_given_up(run)
+    ):
+        # The monitor reported that no worker started this run's jobs (see `flexmeasures monitor automations`).
+        # Now one did, so how the run goes from here is reported like for any other run: a failure, or a run that gets stuck.
+        # A run whose dispatch was given up has failed whatever its jobs do, so that report stands, rather than being sent twice.
+        run.alerted_at = None
     if intent.run.execution_state != "failed":
         intent.run.execution_state = "running"
     intent.run.execution_started_at = intent.run.execution_started_at or now
@@ -1791,7 +1802,7 @@ def reconcile_unfinished_automation_jobs() -> None:
 def _record_outcome_known_to_redis(
     run_id: int, logical_job_key: str, job: Job | None
 ) -> None:
-    """Record how a job ended, going by what Redis says about it, if it ended."""
+    """Record how a job ended, going by what Redis says about it, if it ended, or that it started, if it is running."""
     if job is None:
         _record_automation_job_failure(
             run_id,
@@ -1801,7 +1812,11 @@ def _record_outcome_known_to_redis(
         )
         return
     status = job.get_status(refresh=False)
-    if status == JobStatus.FINISHED:
+    if status == JobStatus.STARTED:
+        # A report or plugin job that started before its run recorded it could not record its start (see `record_outcome_on_automation_run`),
+        # so its run would look as if no worker took its jobs (see `flexmeasures monitor automations`).
+        record_automation_job_started(run_id, logical_job_key)
+    elif status == JobStatus.FINISHED:
         record_automation_job_succeeded(run_id, logical_job_key)
     elif status in (JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED):
         _record_automation_job_failure(
