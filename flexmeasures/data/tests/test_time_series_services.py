@@ -14,10 +14,7 @@ from flexmeasures.data.utils import save_to_db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.models.forecasting.utils import data_to_bdf
-from flexmeasures.data.services.time_series import (
-    drop_unchanged_beliefs,
-    resample_events,
-)
+from flexmeasures.data.services.time_series import drop_unchanged_beliefs
 from flexmeasures.tests.utils import get_test_sensor
 
 
@@ -781,131 +778,6 @@ The tests themselves seem to rely on earlier tests in this module.
 Add new tests in this module above the tests that roll back the session.
 If added below, they may pass in isolation, but fail if the whole module is ran.
 """
-
-
-def _beliefs_from_two_sources(
-    measured: bool,
-    belief_times_per_event: int = 1,
-    probabilities: tuple[float, ...] = (0.5,),
-) -> tb.BeliefsDataFrame:
-    """Two hours of quarter-hourly values from two sources, with one event missing for one of them.
-
-    :param measured: whether each event has a belief time of its own, rather than one shared by all events
-    """
-    sources = [DataSource(id=i, name=f"source {i}", type="demo script") for i in (2, 1)]
-    event_starts = pd.date_range("2026-03-28 23:15", periods=8, freq="15min", tz="UTC")
-    records = [
-        dict(
-            event_start=event_start.tz_convert("Europe/Amsterdam"),
-            belief_time=(event_start if measured else event_starts[0])
-            + pd.Timedelta(minutes=15 + s + 60 * b),
-            source=source,
-            cumulative_probability=probability,
-            event_value=float(e**2 + 100 * s + 1000 * b) + probability,
-        )
-        for e, event_start in enumerate(event_starts)
-        for s, source in enumerate(sources)
-        for b in range(belief_times_per_event)
-        for probability in probabilities
-        if (e, s) != (2, 1)
-    ]
-    sensor = tb.Sensor("power", event_resolution=timedelta(minutes=15))
-    return tb.BeliefsDataFrame(pd.DataFrame(records), sensor=sensor)
-
-
-def _forbid_resampling_by_timely_beliefs(monkeypatch):
-    def fail(*args, **kwargs):
-        raise AssertionError("This should not need the slow track of timely-beliefs.")
-
-    monkeypatch.setattr(tb.BeliefsDataFrame, "resample_events", fail)
-
-
-@pytest.mark.parametrize("measured", [False, True])
-@pytest.mark.parametrize(
-    "resolution, keep_only_most_recent_belief, belief_times_per_event",
-    [
-        (timedelta(hours=1), True, 1),
-        (timedelta(hours=1), False, 1),
-        (timedelta(hours=1), False, 2),
-        (timedelta(minutes=5), True, 1),
-    ],
-)
-def test_resampling_beliefs_from_several_sources_agrees_with_timely_beliefs(
-    monkeypatch,
-    measured,
-    resolution,
-    keep_only_most_recent_belief,
-    belief_times_per_event,
-):
-    """We skip the slow track of timely-beliefs for deterministic beliefs, but get the same result."""
-    bdf = _beliefs_from_two_sources(measured, belief_times_per_event)
-    expected = bdf.resample_events(
-        resolution, keep_only_most_recent_belief=keep_only_most_recent_belief
-    )
-    _forbid_resampling_by_timely_beliefs(monkeypatch)
-    resampled = resample_events(
-        bdf, resolution, keep_only_most_recent_belief=keep_only_most_recent_belief
-    )
-    pd.testing.assert_frame_equal(
-        resampled.reset_index(), expected.reset_index(), check_dtype=False
-    )
-    assert resampled.event_resolution == resolution
-    assert resampled.sensor == bdf.sensor
-
-
-def test_upsampling_measurements_from_several_sources_does_not_repeat_beliefs(
-    monkeypatch,
-):
-    """Each belief is split over the new events once, keeping its own belief time.
-
-    Repeating beliefs at each later belief time made the number of rows grow with the square of the number of events.
-    """
-    bdf = _beliefs_from_two_sources(measured=True)
-    _forbid_resampling_by_timely_beliefs(monkeypatch)
-    resampled = resample_events(bdf, timedelta(minutes=5))
-    assert len(resampled) == 3 * len(bdf)
-    first_of_each_belief = resampled[
-        resampled.index.get_level_values("event_start").isin(
-            bdf.index.get_level_values("event_start")
-        )
-    ]
-    pd.testing.assert_frame_equal(
-        first_of_each_belief.reset_index(),
-        bdf.sort_index().reset_index(),
-        check_dtype=False,
-    )
-
-
-@pytest.mark.parametrize("keep_only_most_recent_belief", [False, True])
-def test_downsampling_does_not_depend_on_the_order_of_the_beliefs(
-    keep_only_most_recent_belief,
-):
-    """A new event starts with the earliest event we know of, also if that is not the first row."""
-    bdf = _beliefs_from_two_sources(measured=True)
-    in_order, reversed_order = (
-        resample_events(
-            beliefs,
-            timedelta(hours=1),
-            keep_only_most_recent_belief=keep_only_most_recent_belief,
-        )
-        for beliefs in (bdf.sort_index(), bdf.sort_index(ascending=False))
-    )
-    pd.testing.assert_frame_equal(reversed_order, in_order)
-
-
-@pytest.mark.parametrize("keep_only_most_recent_belief", [False, True])
-def test_resampling_probabilistic_beliefs_is_left_to_timely_beliefs(
-    monkeypatch, keep_only_most_recent_belief
-):
-    """Averaging the values of each probability is not the distribution of the average."""
-    bdf = _beliefs_from_two_sources(measured=False, probabilities=(0.2, 0.8))
-    _forbid_resampling_by_timely_beliefs(monkeypatch)
-    with pytest.raises(AssertionError, match="slow track"):
-        resample_events(
-            bdf,
-            timedelta(hours=1),
-            keep_only_most_recent_belief=keep_only_most_recent_belief,
-        )
 
 
 def test_each_forecast_gets_the_value_of_its_horizon(app):

@@ -1417,10 +1417,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             else {}
         )
         # Imported here, as the time series services import this module
-        from flexmeasures.data.services.time_series import (
-            resample_events,
-            simplify_index,
-        )
+        from flexmeasures.data.services.time_series import simplify_index
 
         if as_json and not compress_json:
             if sensors:
@@ -1435,7 +1432,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                 dfs = []
                 for sensor, bdf in bdf_dict.items():
                     if bdf.event_resolution > timedelta(0):
-                        bdf = resample_events(bdf, minimum_resampling_resolution)
+                        bdf = bdf.resample_events(minimum_resampling_resolution)
                     bdf["belief_horizon"] = bdf.belief_horizons.to_numpy()
                     df = simplify_index(
                         bdf,
@@ -1549,7 +1546,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                     }
 
                     if bdf.event_resolution > timedelta(0):
-                        bdf = resample_events(bdf, minimum_resampling_resolution)
+                        bdf = bdf.resample_events(minimum_resampling_resolution)
 
                     # Read the columns straight from the index levels:
                     # copying them into columns of a frame first takes longer than everything else here,
