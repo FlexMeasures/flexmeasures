@@ -1748,3 +1748,155 @@ def test_reaction_on_a_sensor_coarser_than_the_scheduling_resolution(
         len({setpoint for _, setpoint in reaction["curve"]}) > 1
         for reaction in schedule["reaction"]
     ), "agreeing slots keep their reaction"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_older_clients_keep_devices_with_group_shares_at_their_plan(
+    app,
+    fresh_db,
+    setup_accounts_fresh_db,
+    setup_sources_fresh_db,
+    setup_generic_asset_types_fresh_db,
+    setup_roles_users_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+    caplog,
+):
+    """A client that says it is too old to know shares gets flat curves for the devices in a group with a share, and the reactions of the others as usual.
+
+    A battery with half its power on a feeder shares that feeder with a second battery, which counts in full. A third battery is behind a feeder of its own.
+    A surplus of sun in the first three hours is stored to cover the load in the last three. Each battery has its own efficiency, so that no two of them are equally good.
+    """
+    site = GenericAsset(
+        name="Reaction test site (shares)",
+        owner=setup_accounts_fresh_db["Prosumer"],
+        generic_asset_type=setup_generic_asset_types_fresh_db["battery"],
+    )
+    partial, neighbour, other, feeder, other_feeder = sensors = [
+        Sensor(
+            name=name,
+            generic_asset=site,
+            unit="kW",
+            event_resolution=timedelta(minutes=15),
+        )
+        for name in (
+            "battery on two feeders",
+            "neighbour",
+            "other battery",
+            "feeder",
+            "other feeder",
+        )
+    ]
+    sun = Sensor(
+        name="sun", generic_asset=site, unit="kW", event_resolution=timedelta(hours=1)
+    )
+    fresh_db.session.add_all([site, *sensors, sun])
+    fresh_db.session.flush()
+    start = pd.Timestamp("2026-01-01T00:00:00+01:00")
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sun,
+            source=setup_sources_fresh_db["Seita"],
+            event_start=start + timedelta(hours=hour),
+            belief_time=start,
+            event_value=power,
+        )
+        for hour, power in enumerate([24, 24, 24, -8, -8, -8])
+    )
+    fresh_db.session.commit()
+
+    def battery(sensor: Sensor, efficiency: str, group: dict) -> dict:
+        return {
+            "sensor": sensor.id,
+            "power-capacity": "10 kW",
+            "soc-at-start": "0 kWh",
+            "soc-min": "0 kWh",
+            "soc-max": "40 kWh",
+            "roundtrip-efficiency": efficiency,
+            "react": True,
+            "group": group,
+        }
+
+    message = {
+        "start": start.isoformat(),
+        "duration": "PT6H",
+        "sequential": False,
+        "flex-model": [
+            battery(partial, "90%", {"sensor": feeder.id, "share": "50%"}),
+            battery(neighbour, "85%", {"sensor": feeder.id}),
+            battery(other, "80%", {"sensor": other_feeder.id}),
+            {"sensor": feeder.id, "power-capacity": "8 kW"},
+            {"sensor": other_feeder.id, "power-capacity": "8 kW"},
+        ],
+        "flex-context": {
+            "consumption-price": [
+                {
+                    "start": (start + timedelta(hours=hour)).isoformat(),
+                    "duration": "PT1H",
+                    "value": f"{price} EUR/MWh",
+                }
+                for hour, price in enumerate([50, 60, 90, 120, 70, 40])
+            ],
+            "production-price": "5 EUR/MWh",
+            "site-power-capacity": "100 kW",
+            "inflexible-production": [{"sensor": sun.id}],
+        },
+    }
+    with app.test_client() as client:
+        trigger_schedule_response = client.post(
+            url_for("AssetAPI:trigger_schedule", id=site.id), json=message
+        )
+        assert (
+            trigger_schedule_response.status_code == 202
+        ), trigger_schedule_response.json
+        job_id = trigger_schedule_response.json["schedule"]
+    work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+    job = Job.fetch(job_id, connection=app.queues["scheduling"].connection)
+    assert job.is_finished, job.latest_result()
+
+    def get_schedule(sensor: Sensor, client_version: str | None) -> tuple[dict, int]:
+        """The schedule, and the number of warnings about the client's version."""
+        caplog.clear()
+        headers = (
+            {}
+            if client_version is None
+            else {"FlexMeasures-Client-Version": client_version}
+        )
+        with app.test_client() as client:
+            response = client.get(
+                url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_id),
+                headers=headers,
+            )
+        assert response.status_code == 200, response.json
+        warnings = [r for r in caplog.records if "ignores the share" in r.getMessage()]
+        return response.json, len(warnings)
+
+    as_served = {sensor: get_schedule(sensor, None)[0] for sensor in sensors[:3]}
+    assert any(
+        as_served[partial]["values"]
+    ), "keeping to the plan is not the same as doing nothing"
+    for sensor, schedule in as_served.items():
+        assert any(len(slot["curve"]) > 1 for slot in schedule["reaction"]), sensor
+        assert all(slot["groups"] for slot in schedule["reaction"]), sensor
+
+    # The other battery has no share in its group, so nothing changes for it, and neither does it for clients that know shares, or that do not say what they are.
+    for sensor in as_served:
+        for client_version in ("0.12.0", "0.12.1.dev3+g1234567", "1.0.0", "unknown"):
+            assert get_schedule(sensor, client_version) == (as_served[sensor], 0)
+    for client_version in ("0.11.0", "0.11.1.dev8+g1234567", "0.12.0rc1"):
+        assert get_schedule(other, client_version) == (as_served[other], 0)
+        # The neighbour counts in full itself, but shares its group with a battery that does not.
+        for sensor in (partial, neighbour):
+            schedule, number_of_warnings = get_schedule(sensor, client_version)
+            assert number_of_warnings == 1
+            assert schedule == {
+                **as_served[sensor],
+                "reaction": [
+                    {"reference": slot["reference"], "curve": [[0.0, value]]}
+                    for slot, value in zip(
+                        as_served[sensor]["reaction"], schedule["values"]
+                    )
+                ],
+            }

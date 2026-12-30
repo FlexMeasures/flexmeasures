@@ -1,6 +1,7 @@
 {% extends "base.html" %} {% set active_page = "assets" %} {% block title %} New
 sensor {% endblock %} {% block divs %}
 
+{% from "_macros.html" import sensor_timezone_help %}
 <div class="container-fluid">
 
   <h3>Creating a new sensor on asset <a href="/assets/{{asset.id}}">{{asset.name}}</a></h3>
@@ -16,11 +17,11 @@ sensor {% endblock %} {% block divs %}
       <label for="eventResolution" class="form-label">Event Resolution
 
         <i class="fa fa-info-circle ps-2" data-bs-toggle="tooltip" data-bs-placement="bottom"
-          title="Enter an ISO 8601 duration (e.g., PT1H for one hour, PT15M for 15 minutes)."
+          title="Enter an ISO 8601 duration (e.g. PT15M for 15 minutes, PT1H for one hour, P1D for one day or P1M for one month). Days and months follow the calendar, so a day can last 23 or 25 hours when the clock changes. Use PT0M for a sensor that records instantaneous values."
           style="font-size: 16px"></i>
       </label>
       <input type="text" class="form-control" id="eventResolution" name="event_resolution"
-        placeholder="Expected resolution of the sensor's data. E.g. PT1H (which is one hour) or PT15M (15 minutes)"
+        placeholder="Expected resolution of the sensor's data. E.g. PT15M (15 minutes), PT1H (one hour) or P1D (one day)"
         required />
     </div>
     <div class="mb-3">
@@ -45,42 +46,28 @@ sensor {% endblock %} {% block divs %}
         </div>
       </div>
     </div>
+    <div class="mb-3">
+      <label for="timezone" class="form-label">Timezone</label>
+      <input type="text" class="form-control" id="timezone" name="timezone" list="sensorTimezones"
+        value="{{ default_timezone }}" placeholder="E.g. Europe/Amsterdam" aria-describedby="timezoneHelp" required />
+      <div class="form-text" id="timezoneHelp">{{ sensor_timezone_help() }}</div>
+      <datalist id="sensorTimezones">
+        {% for timezone in available_timezones %}
+        <option value="{{ timezone }}"></option>
+        {% endfor %}
+      </datalist>
+    </div>
     <button type="submit" class="btn btn-primary create-button" onclick="createSensor(event)" id="createSensorButton">
       Create
     </button>
   </form>
 </div>
 
-<script type="text/javascript">
-  const apiBasePath = window.location.origin;
+<script type="module">
+  import { apiBasePath, extractApiErrorMessage } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+
   const sensorForm = document.getElementById("sensorForm");
   const alertBox = document.getElementById("alertbox");
-
-  function validateEventResolution(eventResolution) {
-    // Regular expression to match duration format (PT[H|M|S])
-    const regex = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/;
-
-    if (!regex.test(eventResolution)) {
-      return false;
-    }
-
-    const matches = regex.exec(eventResolution);
-
-    // At least one of H, M, or S must be present.
-    if (!matches[1] && !matches[2] && !matches[3]) {
-      return false;
-    }
-
-    let hours = parseInt(matches[1]) || 0;
-    let minutes = parseInt(matches[2]) || 0;
-    let seconds = parseInt(matches[3]) || 0;
-
-    if (hours > 24) {
-      return false;
-    }
-
-    return true;
-  }
 
   // When "Enter" is pressed create sensor
   document.addEventListener("keydown", function (event) {
@@ -95,17 +82,10 @@ sensor {% endblock %} {% block divs %}
     const name = document.getElementById("name").value;
     const eventResolution = document.getElementById("eventResolution").value;
     const unit = document.getElementById("unit").value;
+    const timezone = document.getElementById("timezone").value;
 
-    if (!name || !eventResolution || !unit) {
+    if (!name || !eventResolution || !unit || !timezone) {
       showToast("Please fill in all fields.", "error");
-      return;
-    }
-
-    if (!validateEventResolution(eventResolution)) {
-      showToast(
-        `Invalid event resolution format "${eventResolution}". Please use ISO 8601 duration format (PT[H|M|S]).`,
-        "error"
-      );
       return;
     }
 
@@ -113,6 +93,7 @@ sensor {% endblock %} {% block divs %}
       name: name,
       event_resolution: eventResolution,
       unit: unit,
+      timezone: timezone,
       generic_asset_id: "{{ asset.id }}",
     };
 
@@ -133,20 +114,13 @@ sensor {% endblock %} {% block divs %}
       // set name field to empty string, ready to enter a new one
       document.getElementById("name").value = "";
     } else {
-      const errorData = await response.json();
-      let errorMessage = response.statusText; // Default to statusText
-
-      const messageUnitError = errorData?.message?.json?.unit?.[0];
-      if (messageUnitError) {
-        errorMessage = messageUnitError;
-      } else if (errorData?.message) {
-        errorMessage = errorData.message;
-      } else if (errorData?.error) {
-        errorMessage = errorData.error;
-      }
-      showToast("Error: " + errorMessage, "error");
+      const errorData = await response.json().catch(() => null); // not every error answer is JSON
+      showToast("Error: " + extractApiErrorMessage(errorData, response.statusText), "error");
     }
   }
+
+  // The Create button calls this from its onclick attribute, which only sees globals.
+  window.createSensor = createSensor;
 </script>
 
 {% endblock %}

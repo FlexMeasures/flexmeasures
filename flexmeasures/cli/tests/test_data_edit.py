@@ -335,14 +335,20 @@ def test_edit_secret_help_includes_examples(app):
 
 
 @pytest.mark.parametrize(
-    "event_starts_after, event_ends_before",
+    "event_starts_after, event_ends_before, event_resolution",
     (
-        ["", ""],
-        ["2021-03-28 15:00:00+00:00", "2021-03-28 16:00:00+00:00"],
+        ["", "", "PT30M"],
+        # An integer is a number of minutes
+        ["2021-03-28 15:00:00+00:00", "2021-03-28 16:00:00+00:00", "30"],
     ),
 )
 def test_resample_sensor_data(
-    app, db, setup_beliefs, event_starts_after: str, event_ends_before: str
+    app,
+    db,
+    setup_beliefs,
+    event_starts_after: str,
+    event_ends_before: str,
+    event_resolution: str,
 ):
     """Check resampling market data from hourly to 30 minute resolution and back."""
 
@@ -375,7 +381,7 @@ def test_resample_sensor_data(
 
     cli_input = {
         "sensor": sensor.id,
-        "event-resolution": sensor.event_resolution.seconds / 60 / 2,
+        "event-resolution": event_resolution,
     }
     runner = app.test_cli_runner()
     result = runner.invoke(
@@ -397,17 +403,17 @@ def test_resample_sensor_data(
     # Checksum
     assert beliefs_after["event_value"].sum() == 2 * beliefs_before["event_value"].sum()
 
-    assert db.session.execute(
+    assert db.session.scalars(
         select(AssetAuditLog).filter_by(
             affected_asset_id=sensor.generic_asset_id,
-            event=f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to 0:30:00 from 1:00:00",
+            event=f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to PT30M from PT1H",
             active_user_id=None,
             active_user_name=None,
         )
-    ).scalar_one_or_none()
+    ).all()
 
     # Resample back to original resolution (on behalf of the next test case)
-    cli_input["event-resolution"] = sensor.event_resolution.seconds / 60
+    cli_input["event-resolution"] = "PT1H"
     result = runner.invoke(
         resample_sensor_data, to_flags(cli_input) + ["--skip-integrity-check"]
     )
@@ -524,6 +530,48 @@ def test_transfer_parenthood_warns_about_a_parent_in_another_organisation(
     )
     assert (warning in _flat(result.output)) is warns
     assert ("Warning:" in result.output) is warns
+
+
+@pytest.mark.usefixtures("undo_new_rows")
+@pytest.mark.parametrize(
+    "option, moving, new_parent",
+    [
+        ("asset", "site", "device"),
+        ("asset", "site", "site"),
+        ("old_parent", "site", "device"),  # moves the building below its own device
+    ],
+)
+def test_transfer_parenthood_refuses_a_cycle(
+    app, db, setup_generic_asset_types, option, moving, new_parent
+):
+    """An asset cannot get itself or one of its descendants as its parent, as the API refuses, too."""
+    from flexmeasures.cli.data_edit import transfer_parenthood
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    assets: dict[str, GenericAsset] = {}
+    parent = None
+    for name in ("site", "building", "device"):
+        assets[name] = GenericAsset(
+            name=f"cycle {name}",
+            generic_asset_type_id=setup_generic_asset_types["battery"].id,
+            parent_asset=parent,
+        )
+        db.session.add(assets[name])
+        parent = assets[name]
+    db.session.commit()
+
+    result = app.test_cli_runner().invoke(
+        transfer_parenthood,
+        to_flags({option: assets[moving].id, "new_parent": assets[new_parent].id}),
+        input="y\n",
+    )
+    assert result.exit_code == 1
+    assert "itself or one of its descendants" in _flat(result.output)
+    assert [a.parent_asset for a in assets.values()] == [
+        None,
+        assets["site"],
+        assets["building"],
+    ]
 
 
 @pytest.mark.usefixtures("undo_new_rows")

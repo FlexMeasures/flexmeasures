@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 import pytz
@@ -7,6 +8,7 @@ import pytest
 import numpy as np
 from marshmallow import ValidationError
 import pandas as pd
+from timely_beliefs import NominalDuration
 
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.planning import Scheduler
@@ -18,6 +20,7 @@ from flexmeasures.data.models.planning.soc_projection import (
 )
 from flexmeasures.data.models.planning.storage import (
     StorageScheduler,
+    duration_of_events_around,
     validate_power_constraints,
 )
 from flexmeasures.data.models.planning.utils import initialize_df, initialize_index
@@ -3958,3 +3961,19 @@ def test_top_level_fields_count_for_the_listed_electricity_context(
     assert costs["electricity any consumption breach"] == pytest.approx(
         expected_cost, rel=1e-3
     )
+
+
+def test_energy_scheduled_per_calendar_day():
+    """Power scheduled per hour turns into the energy per day by the length of the day that each hour falls in."""
+    sensor = SimpleNamespace(
+        event_resolution=NominalDuration(days=1), timezone="Europe/Amsterdam"
+    )
+    schedule = pd.Series(
+        1.0,
+        index=pd.date_range("2026-03-28T23:00Z", "2026-03-30T22:00Z", freq="1h"),
+    )
+    hours = duration_of_events_around(schedule, sensor) / pd.Timedelta(hours=1)
+    # From midnight to midnight: the day the clocks go forward, and the next one
+    assert hours.tolist() == [23] * 23 + [24] * 25
+    sensor.event_resolution = timedelta(hours=24)
+    assert duration_of_events_around(schedule, sensor) == timedelta(hours=24)

@@ -4,6 +4,7 @@ import os
 
 from datetime import timedelta
 from isodate.duration import Duration
+from timely_beliefs import NominalDuration
 
 from marshmallow import (
     fields,
@@ -694,6 +695,12 @@ class ForecasterParametersSchema(Schema):
         max_forecast_horizon = data.get("max_forecast_horizon")
         forecast_frequency = data.get("forecast_frequency")
         sensor = data.get("sensor")
+
+        if sensor is not None and isinstance(sensor.event_resolution, NominalDuration):
+            raise ValidationError(
+                f"Forecasting is not supported for sensors that record values per calendar day, month or year, such as this one with a resolution of {sensor.event_resolution}.",
+                field_name="sensor",
+            )
 
         # todo: consider moving this to the run method in train_predict.py
         # if train_start is not None and end is not None and train_start >= end_date:

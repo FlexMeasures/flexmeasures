@@ -244,3 +244,36 @@ def test_a_report_automation_with_members_of_another_shape_fails_no_flush(
     fresh_db.session.commit()
 
     assert len(report_events_on(fresh_db, street["street"])) == 1
+
+
+def test_a_type_change_in_several_groups_is_noted_for_a_report_over_any(
+    fresh_db, street
+):
+    """A device that lists a group next to another is looked up for the reports over each of them, also through the groups they belong to."""
+    other = GenericAsset(
+        name="Phase", generic_asset_type=street["house"].generic_asset_type
+    )
+    fresh_db.session.add(other)
+    fresh_db.session.flush()
+    heat_pump = street["Heat pump"]
+    heat_pump.flex_model = {
+        **heat_pump.flex_model,
+        "group": [
+            {"asset": other.id, "share": "1/3"},
+            {"asset": street["street"].id, "share": "1/3"},
+        ],
+    }
+    fresh_db.session.commit()
+    create_solar_report(street)
+
+    heat_pump.generic_asset_type = street["solar"]
+    fresh_db.session.commit()
+
+    events = list(
+        fresh_db.session.scalars(
+            select(AssetAuditLog.event)
+            .filter_by(affected_asset_id=street["street"].id)
+            .order_by(AssetAuditLog.id)
+        )
+    )
+    assert f"Asset 'Heat pump' ({heat_pump.id}) entered the members" in events[-1]
