@@ -64,6 +64,7 @@ Bugfixes
 * The curve that tells a device how to react to deviations no longer goes wrong where several setpoints cost the same: rounding errors could make it bend away from all of them, so that a battery charged less than planned while there was power to spare, or went past a limit with a breach price [see `PR #3132 <https://www.github.com/FlexMeasures/flexmeasures/pull/3132>`_]
 * The graphs of a copied site show the limits from the flex-context and flex-model of the copy, rather than those of the original site, and still show them when the site is copied to another organisation; limits of private assets outside the copy are left out, unless the copy is placed in the site they belong to [see `PR #3131 <https://www.github.com/FlexMeasures/flexmeasures/pull/3131>`_]
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever [see `PR #3127 <https://www.github.com/FlexMeasures/flexmeasures/pull/3127>`_]
+* Restoring a database with ``flexmeasures db-ops restore`` brings back the time series data again, which it lost since v1.1.0 (dumps made with those versions are complete, and can be restored now), and restoring a dump from before an upgrade no longer blocks later upgrades; the hosting docs show how to dump and restore with Docker [see `PR #XXXX <https://www.github.com/FlexMeasures/flexmeasures/pull/XXXX>`_]
 
 
 v1.2.2 | December 29, 2026

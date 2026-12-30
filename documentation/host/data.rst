@@ -221,6 +221,7 @@ On the to-be-exported database:
 
 
 .. note:: Only the data gets dumped here.
+          ``pg_dump`` warns about circular foreign-key constraints on ``generic_asset`` and ``account``. You can ignore that: each refers to itself only, which a restore can handle.
 
 Then, we create the structure in our database anew, based on the data model given by the local codebase:
 
@@ -236,8 +237,29 @@ Then we import the data dump we made earlier:
    $ flexmeasures db-ops restore <DATABASE DUMP FILENAME>
 
 
-A potential ``alembic_version`` error should not prevent other data tables from being restored.
+The command ends with "db restore successful". If it reports an error instead, some of the data is missing.
+The dump does not need to come from the same version of FlexMeasures, but all its tables and columns need to exist in your database.
 You can also choose to import a complete db dump into a freshly created database, of course.
+
+These commands run ``pg_dump`` and ``pg_restore``, which come with PostgreSQL (use a version that is not older than your database server).
+The FlexMeasures Docker image does not have them, but the container of the database does, so run them there.
+For example, with the database of our ``docker-compose.yml`` (see :ref:`docker-compose`), on the side of the export:
+
+.. code-block:: bash
+
+   $ docker compose exec -T dev-db pg_dump -U fm-dev-db-user --data-only --exclude-table=alembic_version --no-owner --no-privileges --format=c fm-dev-db > flexmeasures.dump
+
+and on the side of the import:
+
+.. code-block:: bash
+
+   $ docker compose exec server flexmeasures db-ops reset
+   $ docker compose exec -T dev-db pg_restore -U fm-dev-db-user -d fm-dev-db < flexmeasures.dump
+
+(``alembic_version`` is left out, as your database has its own record of which migrations it had. ``flexmeasures db-ops restore`` skips it, too.)
+
+.. note:: Restoring into a database with the structure of FlexMeasures 1.1.0 up to 1.3.0 (not included) loses all time series data (beliefs): ``pg_restore`` then says that ``relation "sensor_data_source" does not exist``.
+          The dump itself is complete, so you can still restore it with a newer version, after ``flexmeasures db-ops reset``.
 
 .. note:: To make sure passwords will be decrypted correctly when you authenticate, set the same SECURITY_PASSWORD_SALT value in your config as the one that was in use when the dumped passwords were encrypted! 
 
