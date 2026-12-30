@@ -114,5 +114,11 @@ def validate_special_attributes(key: str, value: Any):
         # Deferred, because altair is only needed here,
         # so we keep it out of FlexMeasures' eager app-boot import chain.
         from altair.vegalite.schema import Interpolate
+        from jsonschema import ValidationError as JSONSchemaValidationError
 
-        Interpolate.validate(value)
+        try:
+            Interpolate.validate(value)
+        except JSONSchemaValidationError as e:
+            raise ValidationError(
+                f"Unknown value for 'interpolate' ('{value}'): use one of {', '.join(e.validator_value)}."
+            )

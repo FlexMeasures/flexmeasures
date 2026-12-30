@@ -272,6 +272,8 @@ def test_add_sensor(app, db, setup_dummy_asset, event_resolution, name, success)
             "needs a sensor with a resolution of zero",
         ),
         ("PT1H", '{"cell_method": "sum"}', "did you mean 'cell-method'?"),
+        ("PT1H", '{"interpolate": "wobbly"}', "Unknown value for 'interpolate'"),
+        ("PT1H", '{"my-plugin": {"cell_method": 1}, "Any_Name": null}', None),
         ("PT1H", "[1]", "Attributes should be a dict."),
     ],
 )

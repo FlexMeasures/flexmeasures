@@ -54,6 +54,25 @@ def test_add_sensor(
 
 
 @ADMIN
+def test_unknown_interpolation_is_refused(client, asset_id, requesting_user):
+    """A wrong value gets a message that lists the right ones, rather than a server error."""
+    response = client.post(
+        url_for("SensorAPI:post"),
+        json={
+            "name": "wobbly",
+            "event_resolution": "PT15M",
+            "unit": "°C",
+            "generic_asset_id": asset_id,
+            "attributes": {"interpolate": "wobbly"},
+        },
+    )
+    assert response.status_code == 422, response.json
+    (message,) = response.json["message"]["json"]["attributes"]
+    assert "Unknown value for 'interpolate' ('wobbly'): use one of" in message
+    assert "monotone" in message
+
+
+@ADMIN
 def test_edit_sensor(client, fresh_db, asset_id, requesting_user):
     """Neither the attribute nor the resolution can be changed into the combination, on their own or together."""
 
