@@ -22,6 +22,8 @@
  */
 
 import { convertToCSV } from "./data-utils.js";
+import { drawingColor, themedOption } from "./chart-theme.js";
+import { eventStartAfter } from "./daterange-utils.js";
 
 // Global text style matching Vega-Lite: Poppins font, 16 px labels (Vega's FONT_SIZE = 16)
 const CHART_FONT = "Poppins, sans-serif";
@@ -257,7 +259,7 @@ function numericRows(data) {
  * by the spec — and all rows when there is no spec — are grouped by unit.
  *
  * @param {Object[]} data - Decompressed chart data rows.
- * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, sensorIds, sensorType }].
+ * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, "sensor-ids", "sensor-type", "y-axis" }].
  * @returns {Object[]} - List of groups: { title, units, sensorType, multiSensor, series }.
  */
 export function groupData(data, groupSpec) {
@@ -282,8 +284,8 @@ export function groupData(data, groupSpec) {
 
   if (Array.isArray(groupSpec)) {
     for (const entry of groupSpec) {
-      const group = newGroup(entry.title || "", entry.sensorType || "", entry.yAxis);
-      for (const sensorId of entry.sensorIds || []) {
+      const group = newGroup(entry.title || "", entry["sensor-type"] || "", entry["y-axis"]);
+      for (const sensorId of entry["sensor-ids"] || []) {
         if (!groupsBySensorId.has(sensorId)) {
           groupsBySensorId.set(sensorId, []);
         }
@@ -317,6 +319,8 @@ export function groupData(data, groupSpec) {
           // fall back to inferring it from the event spacing.
           eventResolutionSec:
             typeof sensor.event_resolution === "number" ? sensor.event_resolution : null,
+          // Only for a sensor that records per calendar day, month or year, for which the above is an average.
+          calendar: sensor.calendar || null,
           points: [],
           eventStarts: [], // kept for resolution inference (not sent to ECharts)
         });
@@ -443,6 +447,12 @@ export function barIntervalMs(series) {
   return inferResolutionMs(series.eventStarts || []);
 }
 
+// When the event that starts at `start` ends: on the calendar for a sensor that records per calendar day, month or year,
+// as these do not all last equally long, and one bar interval later otherwise.
+export function eventEnd(series, start) {
+  return eventStartAfter(start, 1, barIntervalMs(series), series.calendar);
+}
+
 // Match Vega-Lite (`create_line_layer` in belief_charts.py): use linear interpolation if any of a row's real sensors is instantaneous (event_resolution 0),
 // otherwise use step-after.
 // Only real sensors determine interpolation; fixed-value sensors (negative sensorId) always have event_resolution=0 by construction,
@@ -474,6 +484,68 @@ export function isGroupInstantaneous(group) {
 export function barWidthPx(intervalMs, spanMs, gridWidthPx) {
   if (!(intervalMs > 0) || !(spanMs > 0) || !(gridWidthPx > 0)) return null;
   return Math.max(1, (gridWidthPx * intervalMs) / (spanMs + intervalMs)); // at least a pixel, so a bar never vanishes
+}
+
+// Whether any of a series' events reaches past the edges of the shown window, [window.start, window.end).
+// Such an event cannot be drawn as an ECharts bar:
+// a bar is centred on its x value, so it is dropped by the zoom once its middle lies outside the window,
+// and the axis is widened by the width of the widest bar, which for a yearly event is a year.
+// The bars of such a series are drawn over their events instead (see intervalBarSeries).
+export function barsReachPastWindow(points, intervalMs, window) {
+  if (!window || !isFinite(window.start) || !isFinite(window.end) || !(intervalMs > 0)) return false;
+  return points.some((p) => p[0] < window.start || p[0] + intervalMs > window.end);
+}
+
+// The x-dimension that holds the end of a line segment or of a bar's event, in the data of line and interval-bar series.
+// The zoom filters weakly (filterMode "weakFilter"), dropping a data item only when all of its x-dimensions lie out of view on the same side,
+// so an item that spans the view is kept, where a plain point would be dropped and take the stretch it starts with it.
+const SEGMENT_END_DIM = 3;
+
+// The x-dimension that holds the start of the line segment ending at a point, in the data of line series.
+const SEGMENT_START_DIM = 4;
+
+// A line's data, each point carrying the x values of the points after and before it (see SEGMENT_END_DIM and SEGMENT_START_DIM).
+// That keeps both points of a stretch that only reaches into view,
+// such as the start of a yearly event that began before the window, or the points just left and right of a zoomed-in view:
+// ECharts draws a line between kept points only, so a stretch needs both its ends to be drawn.
+// The belief horizon stays in the third slot (rounded step corners have none).
+export function withSegmentEnds(data) {
+  return data.map((p, k) => [
+    p[0],
+    p[1],
+    p.length > 2 ? p[2] : null,
+    k + 1 < data.length ? data[k + 1][0] : p[0],
+    k > 0 ? data[k - 1][0] : p[0],
+  ]);
+}
+
+// A bar series drawn as a custom series, each bar spanning exactly the event it stands for, [start, end).
+// Used when an event reaches past the window (see barsReachPastWindow), and when not all events last equally long (see eventEnd).
+// Each item keeps its x value in the middle of its event, where an ECharts bar would be centred,
+// so the ruler snaps to it and the tooltip reads its event back the same way (see nearestRealPoint),
+// and it carries its event's start and end as further x-dimensions, which keep it through the zoom (see SEGMENT_END_DIM).
+function intervalBarSeries(entry, points, endOf) {
+  return Object.assign(entry, {
+    type: "custom",
+    itemStyle: { opacity: 0.7 },
+    clip: true,
+    encode: { x: [0, SEGMENT_END_DIM, SEGMENT_END_DIM + 1], y: 1 },
+    data: points.map((p) => {
+      const end = endOf(p[0]);
+      return [(p[0] + end) / 2, p[1], p[2], p[0], end];
+    }),
+    renderItem: (params, api) => {
+      const value = api.value(1);
+      if (typeof value !== "number" || !isFinite(value)) return null;
+      const from = api.coord([api.value(SEGMENT_END_DIM), value]);
+      const to = api.coord([api.value(SEGMENT_END_DIM + 1), 0]);
+      const shape = echarts.graphic.clipRectByRect(
+        { x: from[0], y: Math.min(from[1], to[1]), width: to[0] - from[0], height: Math.abs(to[1] - from[1]) },
+        { x: params.coordSys.x, y: params.coordSys.y, width: params.coordSys.width, height: params.coordSys.height }
+      );
+      return shape ? { type: "rect", shape: shape, style: api.style() } : null;
+    },
+  });
 }
 
 /* ============================== chart parts ============================== */
@@ -610,14 +682,14 @@ function refreshRoundedSteps(instance) {
     if (!pp) continue;
     dataByIndex.set(
       r.seriesIndex,
-      roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry)
+      withSegmentEnds(roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry))
     );
     if (r.seriesIndex > maxIdx) maxIdx = r.seriesIndex;
   }
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(dataByIndex.has(i) ? { data: dataByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // The data per pixel along a subplot's axes, as the chart currently lays them out, or null if they can't be told.
@@ -644,7 +716,7 @@ function preRoundSteps(instance, option) {
   for (const r of instance._roundedSeries || []) {
     const pp = scale.get(r.gridIndex);
     if (!pp || !series[r.seriesIndex]) continue;
-    series[r.seriesIndex].data = roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry);
+    series[r.seriesIndex].data = withSegmentEnds(roundedStepDataPx(r.points, STEP_ROUND_RADIUS_PX * pp.rx, STEP_ROUND_RADIUS_PX * pp.ry));
   }
 }
 
@@ -706,7 +778,7 @@ function refreshBarWidths(instance) {
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(widthByIndex.has(i) ? { barWidth: widthByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // Nearest human-friendly time step (ms) giving about `target` gridlines for `span`.
@@ -929,7 +1001,7 @@ function applyChartMode(instance, { recolour = true } = {}) {
     update.dataZoom = dataZoom.map((dz) => (dz.type === "inside" ? { moveOnMouseMove: !instance._drawMode } : {}));
   }
   // Recolour the buttons first, then set the marquee (so the merge can't clear it).
-  if (Object.keys(update).length > 0) chart.setOption(update);
+  if (Object.keys(update).length > 0) chart.setOption(themedOption(update));
   // The global cursor goes to one tool at a time: taking it for the brush turns the marquee off, and vice versa.
   if (selectActive && instance.lastOption && instance.lastOption.brush) {
     chart.dispatchAction({ type: "takeGlobalCursor", key: "brush", brushOption: { brushType: "lineX", brushMode: "single" } });
@@ -1918,8 +1990,11 @@ function buildLineBarOption(elementId, groups, opts) {
       series.push(carrier);
       seriesMeta.push(null); // keep series/meta aligned for the tooltip formatter
     }
+    const isBar = opts.chartType === "bar-chart";
+    // One event reaching past the window draws the whole subplot's bars over their events, so they all sit on the same, unwidened axis.
+    // So does a sensor whose events do not all last equally long, such as months, as ECharts gives all bars of a series the same width.
+    const barsOverEvents = isBar && group.series.some((s) => s.calendar || barsReachPastWindow(s.points, barIntervalMs(s), opts.timeWindow));
     group.series.forEach((s) => {
-      const isBar = opts.chartType === "bar-chart";
       const entry = {
         name: s.name,
         type: isBar ? "bar" : "line",
@@ -1944,7 +2019,10 @@ function buildLineBarOption(elementId, groups, opts) {
       }
       let rounded = false;
       let barInterval = 0;
-      if (isBar) {
+      if (isBar && barsOverEvents) {
+        s.xOffsetMs = barIntervalMs(s) / 2;
+        intervalBarSeries(entry, s.points, (start) => eventEnd(s, start));
+      } else if (isBar) {
         Object.assign(entry, {
           barGap: "-100%", // overlay sources, as in the Vega-Lite bar chart
           large: true,
@@ -1972,13 +2050,16 @@ function buildLineBarOption(elementId, groups, opts) {
         if (!groupIsInstantaneous && s.points.length <= STEP_ROUND_MAX_POINTS && s.points.length >= 2) {
           rounded = true;
           Object.assign(entry, {
-            data: roundedStepData(s.points, STEP_ROUND_FRACTION),
+            data: withSegmentEnds(roundedStepData(s.points, STEP_ROUND_FRACTION)),
+            encode: { x: [0, SEGMENT_END_DIM, SEGMENT_START_DIM], y: 1 },
             smooth: 0.6, // arc the cut corners; straight runs stay straight (collinear)
             showSymbol: false,
             lineStyle: lineStyle,
           });
         } else {
           Object.assign(entry, {
+            data: withSegmentEnds(s.points),
+            encode: { x: [0, SEGMENT_END_DIM, SEGMENT_START_DIM], y: 1 },
             ...(groupIsInstantaneous ? {} : { step: "end" }), // step-after for interval data
             showSymbol: false,
             sampling: "lttb", // downsample to the available pixels, preserving peaks
@@ -2058,6 +2139,9 @@ function buildLineBarOption(elementId, groups, opts) {
   const allAxisIndices = xAxes.map((_, i) => i);
   const toolbox = toolboxFeatures(elementId, opts.datasetName, opts.isSensorPage, true);
   if (toolbox.feature.dataZoom) toolbox.feature.dataZoom.xAxisIndex = allAxisIndices; // absent on touch
+  // Keep a line segment or a bar that reaches into view from outside it (see SEGMENT_END_DIM).
+  // A series with one x-dimension is filtered as before.
+  if (toolbox.feature.dataZoom) toolbox.feature.dataZoom.filterMode = "weakFilter";
   toolbox.top = TOOLBOX_TOP; // drop the buttons below the (now higher) subplot title
 
   // Record the rounded series for pixel-space corner recompute. Skip when this call
@@ -2110,6 +2194,7 @@ function buildLineBarOption(elementId, groups, opts) {
       {
         type: "inside",
         xAxisIndex: allAxisIndices,
+        filterMode: "weakFilter", // see the toolbox zoom above
         throttle: 80,
         zoomOnMouseWheel: true, // desktop wheel zoom; touch pinch zoom is always on
         moveOnMouseWheel: false,
@@ -2153,12 +2238,14 @@ function buildHistogramOption(elementId, data, opts) {
   const start = Math.floor(lo / width) * width;
   const numBins = Math.max(Math.ceil((hi - start) / width), 1);
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
 
   // Count values per bin, per source
+  const sourceLabels = computeSourceLabels(rows.map((row) => row.source));
   const sources = new Map(); // label -> counts array
   for (const row of rows) {
-    const label = sourceLabel(row.source || {});
+    const source = row.source || {};
+    const label = sourceLabels.get(source.id) || sourceLabel(source);
     if (!sources.has(label)) {
       sources.set(label, new Array(numBins).fill(0));
     }
@@ -2245,7 +2332,7 @@ function buildHeatmapOption(elementId, data, opts) {
   const slotsPerDay = Math.max(Math.round((24 * 60 * 60 * 1000) / resMs), 1);
   const numSlots = split === "daily" ? slotsPerDay : 7 * slotsPerDay;
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
   const source = rows[0].source || {};
 
   // y categories: one row per day (daily) or per week starting Sunday (weekly)
@@ -2306,7 +2393,7 @@ function buildHeatmapOption(elementId, data, opts) {
       data: yKeys.map(formatDate),
       inverse: true, // earliest at the top, as in the Vega-Lite heatmaps
       name: yAxisTitle(sensorType, [unit]),
-      nameLocation: "end",
+      nameLocation: "start", // the top of an inverse axis; at its end, the title would overlap the x-axis labels
       nameTextStyle: { fontSize: FONT_SIZE, fontWeight: "bold", color: "#222", align: "left", padding: [0, 0, 4, -94] },
     },
     visualMap: {
@@ -2571,7 +2658,7 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
   const companionSpec = (opts.groupSpec || []).filter((g) => isChargePointCompanionTitle(g.title, chargePointChart));
   let companionGroups = companionSpec.length > 0 ? groupData(data, companionSpec) : [];
   // groupData() falls back to grouping any row not covered by companionSpec's
-  // sensorIds by unit, producing extra ad-hoc groups for the asset's other
+  // sensor-ids by unit, producing extra ad-hoc groups for the asset's other
   // sensors (soc, power, ...) — drop everything except the two intended titles.
   companionGroups = companionGroups
     .filter((g) => isChargePointCompanionTitle(g.title, chargePointChart))
@@ -2859,7 +2946,8 @@ export function renderFastChart(elementId, data, options) {
   preRoundSteps(instance, option);
   instance.lastOption = option;
   instance.chart.resize(); // pick up container size changes before drawing
-  instance.chart.setOption(option, { notMerge: true });
+  // Only what is drawn on the page follows the theme: lastOption stays light, and with it the exported images.
+  instance.chart.setOption(themedOption(option, { complete: true }), { notMerge: true });
 
   wireAnnotationHover(instance);
   wirePointerTracking(instance);
@@ -2918,7 +3006,7 @@ function drawReplayRuler(instance) {
     const lane = document.createElement("div");
     lane.style.cssText = `position: absolute; left: ${rect.x}px; top: ${rect.y}px; width: ${rect.width}px; height: ${rect.height}px; overflow: hidden;`;
     const rule = document.createElement("div");
-    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${REPLAY_RULER_COLOR}; will-change: transform;`;
+    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${drawingColor(REPLAY_RULER_COLOR)}; will-change: transform;`;
     rule.style.transform = `translateX(${x(time)}px)`;
     if (motion.rate !== 0 && time !== motion.end && typeof rule.animate === "function") {
       const animation = rule.animate(
@@ -3307,6 +3395,11 @@ export function refreshFastChartPreview(elementId, previewValues) {
   rerenderKeepingZoom(elementId, { previewValues });
 }
 
+// Redraw the charts in the colours of the theme the user switched to, without discarding the zoom.
+document.addEventListener("flexmeasures:theme-changed", () => {
+  Object.keys(instances).forEach((elementId) => rerenderKeepingZoom(elementId, {}));
+});
+
 function rerenderKeepingZoom(elementId, changedOptions) {
   const instance = instances[elementId];
   if (!instance || instance.chart.isDisposed() || !instance.lastArgs) return;
@@ -3665,7 +3758,7 @@ export function wireAnnotationHover(instance) {
       "Start: " + formatFullDate(annotation.start),
       "End: " + formatFullDate(annotation.end),
     ].join("\n");
-    label.style.color = ANNOTATION_TEXT_COLOR;
+    label.style.color = drawingColor(ANNOTATION_TEXT_COLOR);
     label.style.maxWidth = plotWidth + "px";
     label.style.display = "inline-block";
     // Measure after showing it, then shift a right-edge label left instead of
@@ -3753,7 +3846,7 @@ export function wireAnnotationHover(instance) {
       for (let i = 0; i <= maxSeriesIdx; i++) {
         seriesPatch.push(patches.get(i) || {});
       }
-      chart.setOption({ series: seriesPatch });
+      chart.setOption(themedOption({ series: seriesPatch }));
     }
     if (pinChanged) renderPinLabels(newPins);
     renderHoverLabel(newHover, newPins);

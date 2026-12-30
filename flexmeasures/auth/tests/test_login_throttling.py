@@ -1,11 +1,14 @@
 """Failed attempts to authenticate are limited per email address (and client address), and password recovery requests per email address."""
 
+from unittest.mock import Mock
+
 import pytest
-from flask import Flask, request, session, url_for
+from flask import Flask, jsonify, request, session, url_for
 from flask_login import logout_user
 from sqlalchemy import select
 
 from flexmeasures.api.common.rate_limiting import limiter
+from flexmeasures.auth import login_throttling
 from flexmeasures.data.models.user import User
 
 EMAIL = "test_prosumer_user@seita.nl"
@@ -204,6 +207,33 @@ def test_successful_token_requests_are_not_held_against_the_user(
     for _ in range(6):
         response = request_token(client, EMAIL, PASSWORD)
         assert response.status_code == 200 and "auth_token" in response.json
+
+
+@pytest.mark.parametrize(
+    "status, payload, clears_failures",
+    [
+        (200, {}, True),
+        (409, {"error": "refresh_token_family_limit"}, True),
+        (409, {"error": "other_conflict"}, False),
+        (401, {"errors": ["User password does not match."]}, False),
+    ],
+)
+def test_token_response_clears_only_verified_attempts(
+    app, monkeypatch, status, payload, clears_failures
+):
+    clear = Mock()
+    monkeypatch.setattr(login_throttling, "_clear", clear)
+    with app.test_request_context(
+        "/api/requestAuthToken", method="POST", json={"email": EMAIL}
+    ):
+        response = jsonify(payload)
+        response.status_code = status
+        assert login_throttling.clear_after_issuing_a_token(response) is response
+
+    if clears_failures:
+        clear.assert_called_once_with(EMAIL)
+    else:
+        clear.assert_not_called()
 
 
 def test_concurrent_attempts_cannot_exceed_the_limit(

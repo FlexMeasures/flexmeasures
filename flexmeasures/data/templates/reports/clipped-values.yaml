@@ -18,13 +18,13 @@ form:
     - parameters.input[0].sensor
     - parameters.output[0].sensor
 config:
-  required_input:
+  required-input:
     - name: measurements
-  required_output:
+  required-output:
     - name: clipped
   transformations:
-    - df_input: measurements
-      df_output: clipped
+    - df-input: measurements
+      df-output: clipped
       method: clip
       kwargs:
         # The bounds of the valid range, in the unit of the input sensor.

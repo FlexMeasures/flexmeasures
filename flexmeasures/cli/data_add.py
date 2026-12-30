@@ -11,7 +11,6 @@ from flexmeasures.data.schemas.forecasting.pipeline import (
     TrainPredictPipelineConfigSchema,
     ForecasterParametersSchema,
 )
-import isodate
 import json
 import yaml
 from pathlib import Path
@@ -46,6 +45,7 @@ from flexmeasures.cli.utils import (
     DeprecatedOption,
     DeprecatedOptionsCommand,
     LoggedClickExceptionGroup,
+    abort_on_invalid_definition,
     warn_plan_quota_restrictions,
     add_cli_options_from_schema,
     assemble_automation_dependencies,
@@ -63,13 +63,14 @@ from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     create_automation,
     RecurringAutomationFixesAMoment,
+    _source_refusal,
 )
 from flexmeasures.data.services.report_templates import (
-    PLACEHOLDER,
-    find_placeholders,
     get_report_template,
     list_report_templates,
     merge_template_parameters,
+    refuse_unfilled_placeholders,
+    without_fields_given_in_another_spelling,
 )
 from flexmeasures.data.services.data_sources import (
     get_or_create_source,
@@ -99,13 +100,21 @@ from flexmeasures.data.models.time_series import (
 )
 from flexmeasures.data.models.data_sources import DataSource, DEFAULT_DATASOURCE_TYPES
 from flexmeasures.data.models.annotations import Annotation, get_or_create_annotation
-from flexmeasures.data.schemas.automations import AutomationIdField, CronField
+from flexmeasures.data.schemas.automations import (
+    MAX_DISPATCH_ATTEMPTS,
+    MAX_JOB_RETRIES,
+    AutomationIdField,
+    CronField,
+    RetryDelayField,
+)
 from flexmeasures.data.schemas import (
     AccountIdField,
     AwareDateTimeField,
     DurationField,
+    EventResolutionField,
     LatitudeField,
     LongitudeField,
+    ResolutionField,
     SensorIdField,
     AssetIdField,
 )
@@ -130,7 +139,11 @@ from flexmeasures.data.services.data_sources import (
 from flexmeasures.data.services.utils import get_or_create_model
 from flexmeasures.utils import flexmeasures_inflection
 from flexmeasures.utils.flexmeasures_inflection import pluralize
-from flexmeasures.utils.time_utils import server_now, apply_offset_chain
+from flexmeasures.utils.time_utils import (
+    apply_offset_chain,
+    duration_isoformat,
+    server_now,
+)
 from flexmeasures.utils.unit_utils import convert_units, ur
 from flexmeasures.cli.utils import (
     validate_color_cli,
@@ -490,12 +503,12 @@ def new_user(
     "--event-resolution",
     required=True,
     type=str,
-    help="Expected resolution of the data in ISO8601 duration string",
+    help="Expected resolution of the data in ISO8601 duration string, such as PT15M, PT1H, P1D (a calendar day in the timezone of the sensor) or P1M (a calendar month)",
 )
 @click.option(
     "--timezone",
     required=True,
-    help="Timezone as string, e.g. 'UTC' or 'Europe/Amsterdam'",
+    help="Timezone as string, e.g. 'UTC' or 'Europe/Amsterdam'. Days, months and years start at midnight in this timezone, also when data is resampled to them.",
 )
 @click.option(
     "--asset",
@@ -529,13 +542,14 @@ def add_sensor(asset: GenericAsset, **args):
             **MsgStyle.WARN,
         )
         timedelta_event_resolution = timedelta(minutes=int(args["event_resolution"]))
-        isodate_event_resolution = isodate.duration_isoformat(
-            timedelta_event_resolution
-        )
+        isodate_event_resolution = duration_isoformat(timedelta_event_resolution)
         args["event_resolution"] = isodate_event_resolution
     args["generic_asset_id"] = asset.id
 
     check_errors(SensorSchema().validate(args))
+    args["event_resolution"] = EventResolutionField().deserialize(
+        args["event_resolution"]
+    )
 
     sensor = Sensor(**args)
     if not isinstance(attributes, dict):
@@ -1579,11 +1593,25 @@ def _apply_report_template(
         )
         raise click.Abort()
     reporter_class = reporter_class or template.get("reporter")
-    config = {**(template.get("config") or {}), **config}
+    # A field the user gives in its legacy spelling replaces the template's, which is spelled in kebab-case.
+    reporter = app.data_generators["reporter"].get(reporter_class)
+    config_aliases = getattr(
+        getattr(reporter, "_config_schema", None), "legacy_field_aliases", {}
+    )
+    parameters_aliases = getattr(
+        getattr(reporter, "_parameters_schema", None), "legacy_field_aliases", {}
+    )
+    config = {
+        **without_fields_given_in_another_spelling(
+            template.get("config") or {}, config, config_aliases
+        ),
+        **config,
+    }
     parameters = merge_template_parameters(
         template.get("parameters") or {},
         parameters,
         user_provided_timing=user_provided_timing,
+        legacy_field_aliases=parameters_aliases,
     )
     return reporter_class, config, parameters
 
@@ -1613,18 +1641,11 @@ def _reject_source_with_report_template(
 
 
 def _abort_on_unfilled_placeholders(config: dict, parameters: dict):
-    """Abort with a clear validation error if template placeholders were left unfilled."""
-    placeholders = [f"config: {path}" for path in find_placeholders(config)] + [
-        f"parameters: {path}" for path in find_placeholders(parameters)
-    ]
-    if placeholders:
-        click.secho(
-            f"Invalid report definition: replace the '{PLACEHOLDER}' template placeholders"
-            " with your own values (usually sensor IDs) in the following fields:\n- "
-            + "\n- ".join(placeholders),
-            **MsgStyle.ERROR,
-        )
-        raise click.Abort()
+    """Abort if template placeholders were left unfilled, with the message the API and the UI give for them."""
+    try:
+        refuse_unfilled_placeholders(config, parameters)
+    except ValidationError as e:
+        abort_on_invalid_definition("report definition", e)
 
 
 @fm_add_data.command("forecasts")
@@ -1774,6 +1795,18 @@ def add_forecast(  # noqa: C901
         raise click.UsageError(
             f"Invalid forecasting configuration: {e.messages}"
         ) from e
+    if forecaster is None:
+        # A forecaster-type source may store a reporter (a sum of forecasts, see `AggregatorReporter.source_type`),
+        # so refuse it in the words a forecast automation refuses it with.
+        if source is not None:
+            click.secho(_source_refusal(source, "forecaster"), **MsgStyle.ERROR)
+        else:
+            click.secho(
+                f"Forecaster `{forecaster_class}` is not available."
+                " See `flexmeasures show forecasters` for the forecasters on this server.",
+                **MsgStyle.ERROR,
+            )
+        raise click.Abort()
 
     forecaster.set_job_trigger("CLI")
 
@@ -1924,6 +1957,38 @@ def add_forecast(  # noqa: C901
     help="Add this flag to keep the automation's failed runs out of `flexmeasures monitor automations`.",
 )
 @click.option(
+    "--max-dispatch-attempts",
+    "max_dispatch_attempts",
+    type=click.IntRange(1, MAX_DISPATCH_ATTEMPTS),
+    default=None,
+    help="How often a runner may try to queue the jobs of one scheduled run, the first try included. Defaults to 5."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--dispatch-retry-delay",
+    "dispatch_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
+    " By default, the wait grows after each try, up to an hour.",
+)
+@click.option(
+    "--max-job-retries",
+    "max_job_retries",
+    type=click.IntRange(0, MAX_JOB_RETRIES),
+    default=0,
+    show_default=True,
+    help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
+    " Forecast and schedule automations only.",
+)
+@click.option(
+    "--job-retry-delay",
+    "job_retry_delay",
+    type=RetryDelayField(),
+    default=None,
+    help="How long a failed job waits before it is queued again, as an ISO 8601 duration, such as PT10M. Defaults to 1 minute.",
+)
+@click.option(
     "--data-generator",
     "--forecaster",
     "--scheduler",
@@ -2029,6 +2094,10 @@ def add_automation(  # noqa: C901
     inactive: bool = False,
     critical: bool = False,
     unmonitored: bool = False,
+    max_dispatch_attempts: int | None = None,
+    dispatch_retry_delay: timedelta | None = None,
+    max_job_retries: int = 0,
+    job_retry_delay: timedelta | None = None,
     generator_class: str | None = None,
     template_name: str | None = None,
     source: DataSource | None = None,
@@ -2113,8 +2182,6 @@ def add_automation(  # noqa: C901
         generator_class, config, parameters = _apply_report_template(
             template_name, generator_class, config, parameters
         )
-    if automation_type == "reporting":
-        _abort_on_unfilled_placeholders(config, parameters)
     if automation_type == "scheduling":
         # Only options actually given on the command line count: the forecaster and the
         # configuration options that were left out still show up here, with their defaults.
@@ -2144,6 +2211,10 @@ def add_automation(  # noqa: C901
             active=not inactive,
             critical=critical,
             monitored=not unmonitored,
+            max_dispatch_attempts=max_dispatch_attempts,
+            dispatch_retry_delay=dispatch_retry_delay,
+            max_job_retries=max_job_retries,
+            job_retry_delay=job_retry_delay,
             parameters=parameters,
             generator_class=generator_class,
             config=config,
@@ -2153,11 +2224,7 @@ def add_automation(  # noqa: C901
         )
     except ValidationError as e:
         # The messages name the part of the request at fault, which is not always the parameters.
-        click.secho(
-            f"Invalid {handler.result_noun} automation: {e.messages}",
-            **MsgStyle.ERROR,
-        )
-        raise click.Abort()
+        abort_on_invalid_definition(f"{handler.result_noun} automation", e)
     except RecurringAutomationFixesAMoment as e:
         # A usage error: the automation cannot be defined this way, whatever the data says.
         raise click.UsageError(str(e))
@@ -2209,7 +2276,7 @@ def add_automation(  # noqa: C901
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help=AssetTriggerSchema._declared_fields["resolution"].metadata["description"],
 )
@@ -2460,7 +2527,7 @@ def add_schedule(  # noqa C901
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help="Time resolution of the input time series to employ for the calculations. Follow up with a ISO 8601 duration string",
 )
@@ -2616,12 +2683,18 @@ def add_report(  # noqa: C901
     if start_offset is not None:
         if start is None:
             start = now
-        start = apply_offset_chain(start, start_offset)
+        try:
+            start = apply_offset_chain(start, start_offset)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--start-offset")
 
     if end_offset is not None:
         if end is None:
             end = now
-        end = apply_offset_chain(end, end_offset)
+        try:
+            end = apply_offset_chain(end, end_offset)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--end-offset")
 
     # the case of not getting --start or --start-offset
     if start is None:
@@ -2692,7 +2765,7 @@ def add_report(  # noqa: C901
     if ("end" not in parameters) and (end is not None):
         parameters["end"] = end.isoformat()
     if ("resolution" not in parameters) and (resolution is not None):
-        parameters["resolution"] = pd.Timedelta(resolution).isoformat()
+        parameters["resolution"] = duration_isoformat(resolution)
 
     reporter.set_job_trigger("CLI")
 
@@ -3222,9 +3295,6 @@ def add_toy_account(kind: str, name: str, client_version: str | None, shell_vars
             click.echo(f"{variable_name}={variable_value}")
 
 
-app.cli.add_command(fm_add_data)
-
-
 def check_timezone(timezone):
     try:
         pytz.timezone(timezone)
@@ -3296,3 +3366,95 @@ def _assemble_plugin_automation_payload(
             "The source already determines the generator and its configuration."
         )
     return config, parameters
+
+
+@fm_add_data.command("connector")
+@with_appcontext
+@click.option(
+    "--name",
+    type=str,
+    required=True,
+    help="Name of the connector, as the connector pages show it.",
+)
+@click.option(
+    "--asset",
+    "asset",
+    type=GenericAssetIdField(),
+    required=True,
+    help="ID of the asset whose devices the connector pairs. On pairing, the connector gets a user in the asset's organisation, as a member.",
+)
+@click.option(
+    "--code-ttl",
+    "code_ttl",
+    type=click.IntRange(min=1, max=24 * 60),
+    default=15,
+    show_default=True,
+    help="Minutes the installation code is valid.",
+)
+def add_connector(name: str, asset: GenericAsset, code_ttl: int):
+    """Register a connector daemon, which pairs with this server by the installation code printed here, and then checks in.
+
+    The code is shown once; start the connector with this server's address (FLEXMEASURES_CONNECTOR_LINK_ORIGIN) and the code.
+    """
+    from flexmeasures.data.services.connector_pairing import create_registration
+
+    try:
+        registration, code = create_registration(
+            name, asset, ttl=timedelta(minutes=code_ttl)
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    db.session.commit()
+    _print_installation_code(registration, code)
+
+
+@fm_add_data.command("connector-installation-code")
+@with_appcontext
+@click.option(
+    "--connector",
+    "slug",
+    type=str,
+    required=True,
+    help="Slug of the registered connector, as in its page's address (/connectors/<slug>).",
+)
+@click.option(
+    "--code-ttl",
+    "code_ttl",
+    type=click.IntRange(min=1, max=24 * 60),
+    default=15,
+    show_default=True,
+    help="Minutes the installation code is valid.",
+)
+def add_connector_installation_code(slug: str, code_ttl: int):
+    """Hand out a new installation code for a registered connector, such as one which lost its token; pairing with it replaces the connector's token."""
+    from flexmeasures.data.services.connector_pairing import (
+        new_installation_code,
+        registration_by_slug,
+    )
+
+    registration = registration_by_slug(slug)
+    if registration is None:
+        raise click.ClickException(f"No connector '{slug}' is registered.")
+    code = new_installation_code(registration, ttl=timedelta(minutes=code_ttl))
+    db.session.commit()
+    _print_installation_code(registration, code)
+
+
+def _print_installation_code(registration, code) -> None:
+    origin = app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
+    click.secho(
+        f"Connector '{registration.name}' (slug {registration.slug}, ID {registration.id}) for organisation '{registration.account.name}'.",
+        **MsgStyle.SUCCESS,
+    )
+    click.echo(f"Installation code: {code.code}")
+    click.echo(f"Valid until: {code.expires_at.isoformat()}")
+    if origin:
+        click.echo(f"FlexMeasures address: {origin}")
+    else:
+        click.secho(
+            "FLEXMEASURES_CONNECTOR_LINK_ORIGIN is not set, so connectors cannot pair with this server yet.",
+            **MsgStyle.WARN,
+        )
+
+
+app.cli.add_command(fm_add_data)

@@ -170,6 +170,43 @@ def test_data_generator_save_parameters(
 
 
 @pytest.mark.parametrize(
+    "window",
+    [
+        {
+            "event-starts-after": "2023-01-01T06:00:00+00:00",
+            "event-ends-before": "2023-01-01T18:00:00+00:00",
+            "prior": "2023-01-02T00:00:00+00:00",
+        },
+        {
+            "event_starts_after": "2023-01-01T06:00:00+00:00",
+            "event_ends_before": "2023-01-01T18:00:00+00:00",
+            "belief_time": "2023-01-02T00:00:00+00:00",
+        },
+    ],
+    ids=["kebab-case", "snake_case"],
+)
+def test_data_generator_save_parameters_leaves_out_each_inputs_window(
+    db, app, test_reporter, add_nearby_weather_sensors, window
+):
+    """An input's window changes from run to run, so it stays off the data source, which would otherwise differ per run."""
+    TestReporter = app.data_generators["reporter"].get("TestReporter")
+    sensor = add_nearby_weather_sensors.get("farther_temperature")
+    reporter = TestReporter(config={"a": "1"}, save_parameters=True)
+
+    res = reporter.compute(
+        parameters={
+            "input": [{"sensor": sensor.id, "source-types": ["forecaster"], **window}],
+            "output": [{"sensor": sensor.id}],
+            "start": "2023-01-01T00:00:00+00:00",
+            "end": "2023-01-02T00:00:00+00:00",
+        }
+    )[0]["data"]
+
+    saved = res.lineage.sources[0].attributes["data_generator"]["parameters"]
+    assert saved["input"] == [{"sensor": sensor.id, "source-types": ["forecaster"]}]
+
+
+@pytest.mark.parametrize(
     "source_type, expected_type, expected_display_type",
     [
         ("forecaster", "forecaster", "forecaster"),
@@ -615,6 +652,7 @@ def test_get_data_source_recovers_from_losing_the_race(db, app, monkeypatch):
     [
         ({"consumption-price": {"sensor": 1, "sources": [3, 4]}}, {3, 4}),
         ([{"sensor": 1, "source": 5}, {"sensor": 2, "user_source_ids": [6]}], {5, 6}),
+        ([{"sensor": 2, "user-source-ids": [6, 11]}], {6, 11}),
         ({"data_source_id": 10, "parameters": {}}, {10}),
         ({"data_source_id": True}, set()),
         # a "source" key only holds a source ID next to a "sensor" key
@@ -1062,3 +1100,30 @@ def test_a_forecaster_typed_reporter_source_serves_reporters_only(db, app):
     assert isinstance(as_reporter, AggregatorReporter)
     assert as_reporter.data_source is source
     assert as_forecaster is None
+
+
+def test_a_user_has_one_source_per_type(db, app, setup_roles_users):
+    """A user's data may be recorded under a source of another type than user, such as forecaster, which is a second source of that user.
+
+    Both keep the user's id and organisation, so either one's data stays traceable to who recorded it.
+    """
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.data_sources import get_or_create_source
+
+    user = db.session.get(User, setup_roles_users["Test Prosumer User"])
+
+    user_source = get_or_create_source(user)
+    forecaster_source = get_or_create_source(user, source_type="forecaster")
+
+    assert user_source.type == "user"
+    assert forecaster_source.type == "forecaster"
+    assert forecaster_source.id != user_source.id
+    for source in (user_source, forecaster_source):
+        assert source.user_id == user.id
+        assert source.account_id == user.account_id
+        assert source.name == user.username
+    # Asking again finds the same ones back.
+    assert get_or_create_source(user).id == user_source.id
+    assert (
+        get_or_create_source(user, source_type="forecaster").id == forecaster_source.id
+    )

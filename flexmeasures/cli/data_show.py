@@ -36,18 +36,22 @@ from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.times import (
     AwareDateTimeField,
     DurationField,
+    ResolutionField,
     TimezoneField,
 )
 from flexmeasures.data.services.automations import (
     AutomationSensorsUnknown,
     describe_cronstr,
+    describe_retry_settings,
     get_automations_waiting_for,
     resolve_automation_sensors,
 )
 from flexmeasures.data.services.time_series import simplify_index
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
+    naive_utc_from,
     server_now,
+    typical_length,
 )
 from flexmeasures.cli.utils import (
     LoggedClickExceptionGroup,
@@ -225,13 +229,15 @@ def show_account(account):
         click.secho("No users in account ...", **MsgStyle.WARN)
     else:
         click.echo("All users:\n ")
+        # Logins are stored as naive UTC times, which naturaltime would otherwise compare to the time of the operating system
+        now = naive_utc_from(server_now())
         user_data = [
             (
                 user.id,
                 user.username,
                 user.email,
-                naturaltime(user.last_login_at),
-                naturaltime(user.last_seen_at),
+                naturaltime(user.last_login_at, when=now),
+                naturaltime(user.last_seen_at, when=now),
                 ",".join([role.name for role in user.roles]),
             )
             for user in users
@@ -399,7 +405,7 @@ def show_generic_asset(asset):
             sensor.id,
             sensor.name,
             sensor.unit,
-            naturaldelta(sensor.event_resolution),
+            naturaldelta(typical_length(sensor.event_resolution)),
             sensor.timezone,
             "".join([f"{k}: {v}\n" for k, v in sensor.attributes.items()]),
         )
@@ -547,6 +553,7 @@ def list_automations(
                     automation.cronstr,
                     automation.timezone,
                     _runs_as(automation),
+                    _status(automation),
                 )
                 for automation in automations
             ],
@@ -561,6 +568,7 @@ def list_automations(
                 "Cron",
                 "Timezone",
                 "Runs as",
+                "Status",
             ],
         )
     )
@@ -574,6 +582,16 @@ def _runs_as(automation: Automation) -> str:
         # Set up through the CLI, which is trusted, so its runs check nobody's access.
         return "nobody (CLI)"
     return describe_run_user(automation.execution_user_id)
+
+
+def _status(automation: Automation, with_message: bool = False) -> str:
+    """Say whether the automation's runs can start and work, as stored on it, and if not, why not."""
+    status = automation.status
+    if automation.status_reason is not None:
+        status += f" ({automation.status_reason})"
+    if with_message and automation.status_message is not None:
+        status += f": {automation.status_message}"
+    return status
 
 
 def _show_automation(automation: Automation):
@@ -592,12 +610,17 @@ def _show_automation(automation: Automation):
                 ("Active", "yes" if automation.active else "no"),
                 ("Critical", "yes" if automation.critical else "no"),
                 ("Monitored", "yes" if automation.monitored else "no"),
+                *zip(
+                    ("Dispatch retries", "Job retries"),
+                    describe_retry_settings(automation),
+                ),
                 (
                     "Recurrence",
                     f"{automation.cronstr} ({describe_cronstr(automation.cronstr)})",
                 ),
                 ("Timezone", automation.timezone),
                 ("Runs as", _runs_as(automation)),
+                ("Status", _status(automation, with_message=True)),
                 ("Created at", automation.created_at.isoformat()),
                 ("Cursor", automation.cursor.isoformat()),
                 (
@@ -855,9 +878,9 @@ def _list_sensors_of_source(source: DataSource):
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
-    help="Resolution of the data in ISO 8601 format. If not set, defaults to the minimum resolution of the sensor data. Note: Nominal durations like 'P1D' are converted to absolute timedeltas.",
+    help="Resolution of the data in ISO 8601 format. If not set, defaults to the minimum resolution of the sensor data. Note: 'P1D' stands for calendar days, and 'PT24H' for fixed periods of 24 hours.",
 )
 @click.option(
     "--combine-legend",
@@ -1013,7 +1036,7 @@ def chart(
 @click.option(
     "--resolution",
     "resolution",
-    type=DurationField(),
+    type=ResolutionField(),
     required=False,
     help="Resolution of the data. If not set, defaults to the minimum resolution of the sensor data.",
 )
@@ -1134,7 +1157,9 @@ def plot_beliefs(
     else:
         title = f"Beliefs for Sensors {join_words_into_a_list([s.name + ' (ID ' + str(s.id) + ')' for s in sensors])}.\n"
     title += f"Data spans {naturaldelta(duration)} and starts at {start}.\n"
-    title += f"The time resolution (x-axis) is {naturaldelta(resolution)}.\n"
+    title += (
+        f"The time resolution (x-axis) is {naturaldelta(typical_length(resolution))}.\n"
+    )
     if belief_time_before:
         title += f"\nOnly beliefs made before: {belief_time_before}."
     if source:

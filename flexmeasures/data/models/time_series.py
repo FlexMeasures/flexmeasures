@@ -17,9 +17,11 @@ from sqlalchemy.schema import UniqueConstraint
 from sqlalchemy import inspect
 from sqlalchemy.dialects.postgresql import JSONB
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 from timely_beliefs.beliefs.materialized_views import get_most_recent_beliefs_mview
 from timely_beliefs.beliefs.probabilistic_utils import get_median_belief
 import timely_beliefs.utils as tb_utils
+from timely_beliefs.utils import subtract_resolution
 
 from flexmeasures.auth.policy import AuthModelMixin, ACCOUNT_ADMIN_ROLE, CONSULTANT_ROLE
 from flexmeasures.data import db
@@ -39,6 +41,7 @@ from flexmeasures.utils.entity_address_utils import (
 )
 from flexmeasures.utils.time_utils import (
     truncated_integer_epochs,
+    typical_length,
     with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import (
@@ -202,7 +205,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             f"account:{self.generic_asset.account_id}",
             (
                 (
-                    f"account:{self.generic_asset.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None
@@ -216,7 +219,7 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             ),
             (
                 (
-                    f"account:{self.generic_asset.owner.consultancy_account_id}",
+                    f"consultancy-of:{self.generic_asset.owner.id}",
                     f"role:{CONSULTANT_ROLE}",
                 )
                 if self.generic_asset.owner is not None
@@ -543,13 +546,15 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
                 "name": sensor_dict.get("name", ""),
                 "unit": sensor_dict.get("sensor_unit", self.unit),
                 "event_resolution": sensor_dict.get(
-                    "event_resolution", self.event_resolution.total_seconds()
+                    "event_resolution",
+                    typical_length(self.event_resolution).total_seconds(),
                 ),
                 "description": sensor_dict.get("description", ""),
                 "asset_id": sensor_dict.get(
                     "asset_id", getattr(self, "generic_asset_id", None)
                 ),
                 "asset_description": sensor_dict.get("asset_description", ""),
+                **self.calendar,
             }
 
             all_records, sources_metadata = compress_belief_records(df, self.id)
@@ -717,10 +722,27 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             id=self.id,
             name=self.name,
             sensor_unit=self.unit,
-            event_resolution=self.event_resolution.total_seconds(),
+            event_resolution=typical_length(self.event_resolution).total_seconds(),
             description=f"{self.name} ({self.generic_asset.name})",
             asset_description=f"{self.generic_asset.name}"
             + (f" ({parent_asset.name})" if parent_asset is not None else ""),
+            **self.calendar,
+        )
+
+    @property
+    def calendar(self) -> dict[str, dict]:
+        """What a chart needs to know to find the end of each event, in case the resolution has calendar units; empty otherwise.
+
+        The event_resolution in seconds is just an average then, as not all days, months or years last equally long.
+        """
+        if not isinstance(self.event_resolution, NominalDuration):
+            return {}
+        return dict(
+            calendar=dict(
+                months=self.event_resolution.months,
+                days=self.event_resolution.days,
+                timezone=self.timezone,
+            )
         )
 
     def to_dict(self) -> dict:
@@ -821,7 +843,9 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
                     # exclusive
                     belief_q = belief_q.where(
                         TimedBelief.event_start
-                        > event_ends_after - self.event_resolution
+                        > subtract_resolution(
+                            event_ends_after, self.event_resolution, self.timezone
+                        )
                     )
 
             if event_starts_before is not None and not pd.isnull(event_starts_before):
@@ -839,7 +863,11 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             if event_ends_before:
                 belief_q = belief_q.where(
                     TimedBelief.event_start
-                    <= pd.Timestamp(event_ends_before) - self.event_resolution
+                    <= subtract_resolution(
+                        pd.Timestamp(event_ends_before),
+                        self.event_resolution,
+                        self.timezone,
+                    )
                 )
 
             q = select(DataSource).where(DataSource.id.in_(belief_q.distinct()))
@@ -1302,25 +1330,28 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
         )
 
         bdf_dict = {}
-        for sensor in sensors:
-            bdf = cls.search_session(
-                session=db.session,
-                sensor=sensor,
-                # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
-                event_ends_after=event_starts_after,
-                event_starts_before=event_ends_before,
-                beliefs_after=beliefs_after,
-                beliefs_before=beliefs_before,
-                horizons_at_least=horizons_at_least,
-                horizons_at_most=horizons_at_most,
-                source=parsed_sources,
-                **most_recent_filters,
-                custom_filter_criteria=source_criteria,
-                custom_join_targets=custom_join_targets,
-                # Look the view up once for all sensors, not once per sensor.
-                use_materialized_view=most_recent_beliefs_mview is not None,
-                most_recent_beliefs_mview=most_recent_beliefs_mview,
-            )
+        # Read every sensor's beliefs in as few queries as the filters allow: one per group of sensors that share timing, rather than one per sensor.
+        # Only the database reads are batched; the per-sensor post-processing below is unchanged.
+        # search_session_multi returns one frame per given sensor, in the order given, each the same as what search_session returns for that sensor alone.
+        raw_bdfs = cls.search_session_multi(
+            session=db.session,
+            sensors=sensors,
+            # Workaround (1st half) for https://github.com/FlexMeasures/flexmeasures/issues/484
+            event_ends_after=event_starts_after,
+            event_starts_before=event_ends_before,
+            beliefs_after=beliefs_after,
+            beliefs_before=beliefs_before,
+            horizons_at_least=horizons_at_least,
+            horizons_at_most=horizons_at_most,
+            source=parsed_sources,
+            **most_recent_filters,
+            custom_filter_criteria=source_criteria,
+            custom_join_targets=custom_join_targets,
+            # Look the view up once for all sensors, not once per sensor.
+            use_materialized_view=most_recent_beliefs_mview is not None,
+            most_recent_beliefs_mview=most_recent_beliefs_mview,
+        )
+        for bdf in raw_bdfs:
             if use_latest_version_per_event and not one_deterministic_belief_per_event:
                 # Asking for one belief per event settles the versions itself, family by family,
                 # so it does not need this pass first.

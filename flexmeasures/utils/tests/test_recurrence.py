@@ -3,6 +3,7 @@ from datetime import date, time, timedelta
 
 import numpy as np
 import pandas as pd
+from timely_beliefs import NominalDuration
 import pytest
 
 from flexmeasures.utils.recurrence import (
@@ -31,6 +32,7 @@ def local_minute_of_day(index: pd.DatetimeIndex) -> np.ndarray:
 QUARTER = timedelta(minutes=15)
 HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
+CALENDAR_DAY = NominalDuration(days=1)
 
 
 @pytest.mark.parametrize(
@@ -203,7 +205,7 @@ def test_daily_repeat_follows_the_wall_clock_across_dst(
             "America/Santiago",
             "2026-09-05",
             date(2026, 9, 7),
-            DAY,
+            CALENDAR_DAY,
             [
                 ("2026-09-06T01:00-03:00", 0),
                 ("2026-09-07T00:00-03:00", 0),
@@ -217,7 +219,7 @@ def test_repeats_stay_on_local_time_if_the_resolution_is_coarser_than_the_clock_
     tz, pattern_day, until, resolution, exp_starts, exp_kind, exp_effect
 ):
     """Without an absolute fallback, slots keep their local start time, and the clock change is absorbed by one extra or moved event."""
-    if resolution == DAY:
+    if resolution == CALENDAR_DAY:
         # One calendar day, built directly, as the day after it starts with a skipped midnight.
         pattern = pd.Series([0.0], index=[pd.Timestamp(pattern_day, tz=tz)])
     else:
@@ -549,7 +551,7 @@ def test_daily_resolution_stays_on_local_midnight():
     )
 
     expanded, report = expand_wall_clock_recurrence(
-        pattern, date(2026, 4, 6), tz, DAY, same_weekday_only=True
+        pattern, date(2026, 4, 6), tz, CALENDAR_DAY, same_weekday_only=True
     )
 
     assert (expanded.index.hour == 0).all()
@@ -565,6 +567,8 @@ def test_daily_resolution_stays_on_local_midnight():
         (dict(), dict(tz="Mars/Olympus_Mons"), "Unknown timezone"),
         (dict(), dict(resolution=timedelta(hours=7)), "whole number of times"),
         (dict(), dict(resolution=QUARTER), "regular"),
+        (dict(), dict(resolution=DAY), "PT24H cannot be repeated"),
+        (dict(), dict(resolution=NominalDuration(months=1)), "P1M cannot be repeated"),
     ],
 )
 def test_invalid_input_is_rejected(pattern_kwargs, args, match):

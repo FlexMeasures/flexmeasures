@@ -202,6 +202,33 @@ def test_add_forecast_rejects_config_with_existing_source(app, db, setup_dummy_d
     )
 
 
+def test_add_forecast_refuses_a_source_storing_a_reporter(app, db, setup_dummy_data):
+    """A sum of forecasts is saved under a forecaster-type source that stores a reporter, so `add forecasts --source` refuses it, as a forecast automation does."""
+    from flexmeasures.cli.data_add import add_forecast
+
+    sensor_id, *_ = setup_dummy_data
+    summed_forecasts = DataSource(
+        "FlexMeasures",
+        type="forecaster",
+        model="AggregatorReporter",
+        attributes={"data_generator": {"config": {"method": "sum"}}},
+    )
+    db.session.add(summed_forecasts)
+    db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        add_forecast, ["--source", str(summed_forecasts.id), "--sensor", str(sensor_id)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert not isinstance(result.exception, AttributeError), result.exception
+    assert (
+        f"Source {summed_forecasts.id} is not a forecaster, but a reporter (AggregatorReporter) computing forecasts from other forecasts, such as their sum."
+        ' To use this source, set the automation type to "reporting".'
+    ) in result.output
+
+
 @pytest.mark.parametrize(
     "event_resolution, name, success",
     [("PT20M", "ONE", True), (15, "TWO", True), ("some_string", "THREE", False)],

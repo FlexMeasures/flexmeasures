@@ -99,8 +99,8 @@ Install Flexmeasures and the database
         .. code-block:: bash
 
             $ sudo -i -u postgres
-            $ createdb -U postgres flexmeasures-db
             $ createuser --pwprompt -U postgres flexmeasures-user      # enter your password, we'll use "fm-db-passwd"
+            $ createdb -U postgres --owner flexmeasures-user flexmeasures-db  # as owner, the user may create tables
             $ exit
 
         Then, we can install FlexMeasures itself, set some variables and tell FlexMeasures to create all tables:
@@ -108,8 +108,7 @@ Install Flexmeasures and the database
         .. code-block:: bash
 
             $ pip install flexmeasures
-            $ pip install highspy
-            $ export SQLALCHEMY_DATABASE_URI="postgresql://flexmeasures-user:fm-db-passwd@localhost:5432/flexmeasures-db" SECRET_KEY=notsecret SECURITY_TOTP_SECRETS={"1": "notsecret"} LOGGING_LEVEL="INFO" DEBUG=0
+            $ export SQLALCHEMY_DATABASE_URI="postgresql://flexmeasures-user:fm-db-passwd@localhost:5432/flexmeasures-db" SECRET_KEY=notsecret SECURITY_TOTP_SECRETS='{"1": "notsecret"}' LOGGING_LEVEL="INFO" DEBUG=0
             $ export FLEXMEASURES_ENV="development"
             $ flexmeasures db upgrade
 
@@ -326,11 +325,11 @@ And on the flex-model of the battery can be seen on its properties page (and is 
 Add some price data
 ---------------------------------------
 
-Now to add price data. First, we'll create the CSV file with prices in EUR/MWh for tomorrow. The price sensor stores data in EUR/kWh, and we'll ask FlexMeasures to convert the CSV values while loading them.
+Now to add price data. First, we'll create the CSV file with prices in EUR/MWh for tomorrow (tomorrow in Amsterdam, where the toy assets are, so that the later parts of this tutorial agree on the date wherever you run it). The price sensor stores data in EUR/kWh, and we'll ask FlexMeasures to convert the CSV values while loading them.
 
 .. code-block:: bash
 
-    $ TOMORROW=$(date --date="next day" '+%Y-%m-%d')
+    $ TOMORROW=$(TZ=Europe/Amsterdam date --date="next day" '+%Y-%m-%d')
     $ echo "Hour,Price
     $ ${TOMORROW}T00:00:00,10
     $ ${TOMORROW}T01:00:00,11
@@ -372,7 +371,12 @@ Let's look at the price data we just loaded:
 
 .. code-block:: bash
 
-    $ flexmeasures show beliefs --sensor ${FM_TOY_PRICE_SENSOR_ID} --start ${TOMORROW}T00:00:00+01:00 --duration PT24H
+    $ DAY_AFTER=$(TZ=Europe/Amsterdam date --date="${TOMORROW} + 1 day" '+%Y-%m-%d')
+    $ START=$(TZ=Europe/Amsterdam date --date="${TOMORROW} 00:00" '+%Y-%m-%dT%H:%M:%S%:z')
+    $ START_SECONDS=$(TZ=Europe/Amsterdam date --date="${TOMORROW} 00:00" '+%s')
+    $ END_SECONDS=$(TZ=Europe/Amsterdam date --date="${DAY_AFTER} 00:00" '+%s')
+    $ DURATION="PT$(( (END_SECONDS - START_SECONDS) / 3600 ))H"
+    $ flexmeasures show beliefs --sensor ${FM_TOY_PRICE_SENSOR_ID} --start ${START} --duration ${DURATION}
     
     Beliefs for Sensor 'day-ahead prices' (ID 7).
     Data spans a day and starts at 2025-11-11 00:00:00+01:00.

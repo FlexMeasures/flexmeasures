@@ -62,7 +62,7 @@
 
             <div class="table-responsive">
               <!-- Neither the "paginate" nor the "nav-on-click" class: both make flexmeasures.js build the table on page load, and this page builds each table itself, when its tab is first shown. -->
-              <table id="jobsTable" class="table table-striped w-100"></table>
+              <table id="jobsTable" class="table w-100"></table>
             </div>
 
             <div class="alert alert-warning d-none mt-2" id="redis_connection_err"></div>
@@ -84,7 +84,7 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
             </h4>
 
             <div class="table-responsive">
-              <table id="sensorStatusTable" class="table table-striped w-100"></table>
+              <table id="sensorStatusTable" class="table w-100"></table>
             </div>
           </div>
 
@@ -347,8 +347,7 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
           try {
             message = JSON.parse(xhr.responseText).message || message;
           } catch (e) {}
-          // showToast renders HTML, and the message may name things a user typed.
-          showToast(escapeHtml(message), "error");
+          showToast(message, "error");
           button.prop("disabled", false);
           // The job may have changed since the page loaded, for example when it was re-run elsewhere, so show its current state.
           if (jobsTable) jobsTable.ajax.reload(null, false);

@@ -23,6 +23,7 @@ from flexmeasures.data.schemas.scheduling.config import (
 )
 from flexmeasures.data.schemas.sensors import is_unset_sensor_reference
 from flexmeasures.utils.coding_utils import deprecated
+from flexmeasures.utils.time_utils import to_scheduling_resolution
 from .devices import INFLEXIBLE_DEVICE_KEYS
 from .exceptions import WrongEntityException
 
@@ -392,7 +393,7 @@ class Scheduler(DataGenerator):
 
         self.start = start
         self.end = end
-        self.resolution = resolution
+        self.resolution = to_scheduling_resolution(resolution)
         self.belief_time = belief_time
         self.round_to_decimals = round_to_decimals
         # The data generator state, kept per instance rather than per class.
@@ -519,6 +520,7 @@ class Scheduler(DataGenerator):
 
         A scheduler is always handed an asset or a sensor, so it knows this without being told,
         where a reporter or a forecaster goes by the sensors it writes to.
+        Only for a public asset does it go by the organisation the scheduler names itself, if any (see `get_provider_account`).
         """
         if self._source_account is not None:
             return self._source_account
@@ -526,7 +528,7 @@ class Scheduler(DataGenerator):
         if scheduled is None:
             return None
         asset = scheduled if self.asset is not None else scheduled.generic_asset
-        return asset.owner
+        return asset.owner or self.get_provider_account()
 
     def persist_flex_model(self):
         """
@@ -593,7 +595,8 @@ class Scheduler(DataGenerator):
                     asset_id = self._get_sensor_or_raise(sensor_id).asset_id
                 else:
                     soc_sensor_ref = flex_model_d.get("state-of-charge")
-                    if soc_sensor_ref is not None:
+                    # Only a sensor reference (a dict) points to an asset; a time series (a list) does not.
+                    if isinstance(soc_sensor_ref, dict):
                         asset_id = self._get_sensor_or_raise(
                             soc_sensor_ref["sensor"]
                         ).asset_id
@@ -699,6 +702,9 @@ class Commitment:
     #: internally, "custom" for user-given commitments (from the flex-context).
     #: Used to disambiguate cost reporting when names collide.
     provenance: str = "scheduler"
+    #: The share of each device's flow that counts towards the commitment, by device index (FlowCommitments only).
+    #: A device left out counts in full, and so does every device when this is None.
+    device_share: dict[int, float] | None = None
 
     def __post_init__(self):
         # device_group is a device→label lookup table, not a time series;
@@ -892,6 +898,10 @@ class Commitment:
 
         # stock key (scalar; set on stock-scoped StockCommitments)
         df["stock"] = self.stock
+
+        # shares of the devices' flows (one device→share mapping for the whole commitment)
+        if self.device_share:
+            df["device_share"] = [self.device_share] * len(df)
 
         return df
 

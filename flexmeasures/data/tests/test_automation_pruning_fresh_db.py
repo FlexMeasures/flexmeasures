@@ -169,6 +169,41 @@ def test_each_automation_type_has_its_own_time_to_live(fresh_db, automation):
 
 
 @pytest.mark.parametrize(
+    "own_ttl, expected_pruned",
+    [(None, 1), (timedelta(days=100), 0)],
+    ids=["queue's time-to-live", "type's own time-to-live"],
+)
+def test_a_type_without_a_key_of_its_own_gets_the_time_to_live_of_its_queue(
+    app, fresh_db, automation, monkeypatch, own_ttl, expected_pruned
+):
+    """The runs of a plugin type which queues ingestion jobs get the time-to-live set for "ingestion", unless the setting names the type itself."""
+    from flexmeasures.data.tests.plugins.mock_ingestion import __automation_types__
+    from flexmeasures.utils.config_defaults import Config
+
+    handler = __automation_types__[0]
+    monkeypatch.setattr(
+        app,
+        "automation_handlers",
+        {**app.automation_handlers, handler.type_id: handler},
+    )
+    expired = add_run(
+        fresh_db, automation, timedelta(days=15), automation_type=handler.type_id
+    )
+    young = add_run(
+        fresh_db, automation, timedelta(days=13), automation_type=handler.type_id
+    )
+    latest = add_run(fresh_db, automation, timedelta(days=1))
+    ttl_setting = dict(Config.FLEXMEASURES_AUTOMATION_DBLOGS_TTL)
+    if own_ttl is not None:
+        ttl_setting[handler.type_id] = own_ttl
+
+    assert prune(ttl_setting=ttl_setting) == expected_pruned
+
+    kept = {young, latest} if expected_pruned else {expired, young, latest}
+    assert remaining_run_ids(fresh_db) == kept
+
+
+@pytest.mark.parametrize(
     "ttl_setting",
     [None, {"ingestion": timedelta(days=1)}],
     ids=["switched off", "type not named and no default"],

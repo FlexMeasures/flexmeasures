@@ -12,7 +12,7 @@ from pytz import all_timezones
 
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
-from flexmeasures.data.services.automations import user_may_change_monitoring
+from flexmeasures.data.services.automations import user_administers_automations
 from flexmeasures.auth.policy import check_access
 from flexmeasures.auth.error_handling import unauthorized_handler
 from flexmeasures.data.schemas import StartEndTimeSchema
@@ -28,9 +28,9 @@ from flexmeasures.data.models.generic_assets import (
     get_bounding_box_of_assets,
 )
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
-from flexmeasures.ui.utils.view_utils import ICON_MAPPING
+from flexmeasures.ui.utils.view_utils import asset_type_icons
 from flexmeasures.data.models.user import Account
-from flexmeasures.utils.time_utils import duration_isoformat
+from flexmeasures.utils.time_utils import duration_isoformat, get_timezone
 from flexmeasures.utils.secrets_utils import get_secret_overview
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
 from flexmeasures.ui.views.assets.forms import NewAssetForm, AssetForm
@@ -45,6 +45,7 @@ from flexmeasures.ui.utils.auth_utils import (
     user_can_delete,
     user_can_update,
 )
+from flexmeasures.ui.views.connectors import render_asset_connectors
 from flexmeasures.ui.views.assets.utils import (
     get_asset_by_id_or_raise_notfound,
     get_inherited_flex_context,
@@ -84,7 +85,7 @@ def _account_and_parent_for_new_asset(
             return None, None, ("The account_id needs to be a number.", 422)
         account = db.session.get(Account, int(account_id))
         if account is None:
-            return None, None, ("Account not found.", 404)
+            return None, None, ("Organisation not found.", 404)
     if parent_asset_id:
         if not str(parent_asset_id).isdigit():
             return None, None, ("The parent_asset_id needs to be a number.", 422)
@@ -99,6 +100,23 @@ def _account_and_parent_for_new_asset(
             # A parent in another account than the given one is fine, if the user may place assets there
             check_parent_asset_access(parent_asset, account.id)
     return account, parent_asset, None
+
+
+def child_asset_row(asset: GenericAsset) -> dict:
+    """An asset as the asset listings get it from the API, with the fields they show."""
+    return {
+        "id": asset.id,
+        "name": asset.name,
+        "generic_asset_type": {"name": asset.generic_asset_type.name},
+        "owner": (
+            {"id": asset.owner.id, "name": asset.owner.name}
+            if asset.owner is not None
+            else None
+        ),
+        "latitude": asset.latitude,
+        "longitude": asset.longitude,
+        "sensors": [sensor.id for sensor in asset.sensors],
+    }
 
 
 class AssetCrudUI(FlaskView):
@@ -120,7 +138,7 @@ class AssetCrudUI(FlaskView):
 
         return render_flexmeasures_template(
             "assets/assets.html",
-            asset_icon_map=ICON_MAPPING,
+            asset_type_icons=asset_type_icons(),
             message=msg,
             account=None,
             user_can_create_assets=user_can_create_assets(),
@@ -135,13 +153,13 @@ class AssetCrudUI(FlaskView):
         )
         if account is None:
             assets = []
-            msg = f"Account {account_id} unknown."
+            msg = f"Organisation {account_id} unknown."
         else:
             check_access(account, "read")
             assets = account.generic_assets
         return render_flexmeasures_template(
             "assets/assets.html",
-            asset_icon_map=ICON_MAPPING,
+            asset_type_icons=asset_type_icons(),
             account=account,
             assets=assets,
             msg=msg,
@@ -260,6 +278,13 @@ class AssetCrudUI(FlaskView):
             "sensors/sensor_new.html",
             asset=asset,
             available_units=available_units(),
+            available_timezones=all_timezones,
+            # Go by what the asset uses already, or else by the timezone of the user
+            default_timezone=(
+                asset.timezone
+                if asset.has_attribute("timezone") or asset.sensors
+                else str(get_timezone(of_user=True))
+            ),
         )
 
     @login_required
@@ -277,6 +302,14 @@ class AssetCrudUI(FlaskView):
             sensors=status_data,
             current_page="Status",
         )
+
+    @login_required
+    @route("/<id>/connectors")
+    def connectors(self, id: str):
+        """GET from /assets/<id>/connectors to show the connectors which pair the devices of the asset."""
+        asset = get_asset_by_id_or_raise_notfound(id)
+        check_access(asset, "read")
+        return render_asset_connectors(asset)
 
     @login_required
     @route("/<id>/automations")
@@ -368,7 +401,10 @@ class AssetCrudUI(FlaskView):
             # Managing an automation is gated like running one, so both follow create-children.
             user_can_manage_automations=user_can_create_children(asset),
             user_can_create_children=user_can_create_children(asset),
-            user_can_change_monitoring=user_may_change_monitoring(current_user, asset),
+            user_can_change_monitoring=user_administers_automations(
+                current_user, asset
+            ),
+            user_can_assign_run_user=user_administers_automations(current_user, asset),
             current_page="Automations",
         )
 
@@ -587,11 +623,14 @@ class AssetCrudUI(FlaskView):
             and "power-capacity" in (asset.parent_asset.flex_model or {})
         )
         # No need to suggest joining the parent's group to an asset that has joined it already.
-        own_group = (asset.flex_model or {}).get("group")
-        joined_parent_group = bool(
-            parent_asset_id is not None
-            and isinstance(own_group, dict)
+        # (An asset may belong to several groups, in which case the field holds a list.)
+        own_groups = (asset.flex_model or {}).get("group")
+        if not isinstance(own_groups, list):
+            own_groups = [own_groups]
+        joined_parent_group = parent_asset_id is not None and any(
+            isinstance(own_group, dict)
             and str(own_group.get("asset")) == str(parent_asset_id)
+            for own_group in own_groups
         )
         own_has_power_capacity = "power-capacity" in (asset.flex_model or {})
         has_child_assets = bool(asset.child_assets)
@@ -623,6 +662,8 @@ class AssetCrudUI(FlaskView):
         return render_flexmeasures_template(
             "assets/asset_properties.html",
             asset=asset,
+            child_asset_rows=[child_asset_row(child) for child in asset.child_assets],
+            asset_type_icons=asset_type_icons(),
             account_assets=account_assets,
             other_organisation_parent=other_organisation_parent,
             site_asset=site_asset,

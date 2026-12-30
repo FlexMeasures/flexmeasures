@@ -15,7 +15,10 @@ from werkzeug.exceptions import Forbidden
 
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataGenerator
-from flexmeasures.data.services.automations import record_outcome_on_automation_run
+from flexmeasures.data.services.automations import (
+    record_outcome_on_automation_run,
+    _via,
+)
 from flexmeasures.utils.job_utils import KNOWN_JOB_QUEUES, job_result_ttl
 
 
@@ -180,8 +183,11 @@ class AutomationHandler:
                 }
             }
             # As for the built-in types, the source belongs to the organisation whose asset the automation hangs off.
+            # On a public asset, it goes by the sensors written to, and then by the organisation the plugin says provides the data.
             generator._data_source = get_or_create_source(
-                **source_info, account=asset.owner
+                **source_info,
+                account=asset.owner
+                or generator.derive_source_account(sensors["output_sensors"]),
             )
         return PreparedAutomation(
             generator=generator.data_source,
@@ -231,7 +237,7 @@ class AutomationHandler:
         db.session.flush()
         AssetAuditLog.add_record(
             asset,
-            f"Created automation '{automation.name}' ({automation.id}) via {kwargs.get('origin', 'API')}.",
+            f"Created automation '{automation.name}' ({automation.id}) via {_via(kwargs.get('origin', 'API'))}.",
         )
         return automation, prepared.warnings
 
@@ -386,7 +392,7 @@ def get_automation_handler(type_id: str) -> AutomationHandler:
     try:
         return get_automation_types()[type_id]
     except KeyError as exc:
-        raise NotImplementedError(
+        raise AutomationTypeUnavailable(
             f"Automation type '{type_id}' is unavailable. Install or enable its plugin on the server and worker."
         ) from exc
 
@@ -455,12 +461,27 @@ class RunsRefused(Forbidden):
 
     The refusal says why, without saying how to take the runs over, as the CLI, the API and the edit form each do that in their own way.
     Where the refusal is stored and shown later (the last error of a run), it stays without such a hint.
+    The reason names the kind of refusal for machines, as an automation's status does (see `flexmeasures.data.services.automation_status`).
+    The user's problem says the same about the user alone, without saying the automation runs as them,
+    for a user named to run it, whom it does not run as as long as the edit naming them is refused.
     """
 
-    def __init__(self, refusal: str, automation_id: int):
+    def __init__(
+        self,
+        refusal: str,
+        automation_id: int,
+        reason: str = "run-user-lacks-access",
+        user_problem: str = "",
+    ):
         super().__init__(refusal)
         self.refusal = refusal
         self.automation_id = automation_id
+        self.reason = reason
+        self.user_problem = user_problem or refusal
+
+
+class AutomationTypeUnavailable(NotImplementedError):
+    """Raised when an automation's type is not registered here, because the plugin defining it is not installed or not enabled."""
 
 
 def check_execution_access(automation, sensors):
@@ -483,6 +504,8 @@ def check_execution_access(automation, sensors):
         raise RunsRefused(
             f"Automation {automation.id} runs as {run_user}, who is missing or inactive.",
             automation.id,
+            reason="run-user-inactive",
+            user_problem=f"{run_user} is missing or inactive.",
         )
     for entities, permission in (
         ([automation.asset], "read"),
@@ -491,9 +514,11 @@ def check_execution_access(automation, sensors):
     ):
         for entity in entities:
             if not user_has_permission(user, entity, permission):
+                lacks = f"does not have '{permission}' permission on {_kind_of(automation, entity)} {entity.id}."
                 raise RunsRefused(
-                    f"Automation {automation.id} runs as {run_user}, who does not have '{permission}' permission on {_kind_of(automation, entity)} {entity.id}.",
+                    f"Automation {automation.id} runs as {run_user}, who {lacks}",
                     automation.id,
+                    user_problem=f"{run_user} {lacks}",
                 )
 
 

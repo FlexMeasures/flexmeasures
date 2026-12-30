@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 from http import HTTPStatus
+import json
 import math
 
 import isodate
 import numpy as np
 import pandas as pd
+from timely_beliefs import NominalDuration
+from timely_beliefs.utils import add_resolution, fits_in, subtract_resolution
 from datetime import datetime, timedelta
 
+from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
 from flexmeasures.data.services.sensors import (
     serialize_sensor_status_data,
 )
 
-from werkzeug.exceptions import Unauthorized
+from werkzeug.exceptions import Forbidden, Unauthorized
 from flask import current_app, url_for, request
 from flask_classful import FlaskView, route
 from flask_json import as_json
@@ -46,8 +50,23 @@ from flexmeasures.api.common.schemas.sensor_data import (  # noqa F401
 from flexmeasures.api.common.schemas.sensors import SensorId  # noqa F401
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.rate_limiting import limit_triggers
-from flexmeasures.api.common.utils.api_utils import process_sensor_data_ingestion
-from flexmeasures.api.v3_0.utils import use_legacy_job_responses
+from flexmeasures.api.common.utils.attribute_etags import (
+    check_if_match,
+    etag_header,
+    namespace_response,
+    patch_namespace,
+    requested_namespace,
+)
+from flexmeasures.api.common.utils.api_utils import (
+    process_sensor_data_ingestion,
+    refuse_annotation_end_change,
+)
+from flexmeasures.api.v3_0.utils import (
+    CLIENT_VERSION_HEADER,
+    MIN_CLIENT_VERSION_FOR_GROUP_SHARES,
+    client_ignores_group_shares,
+    use_legacy_job_responses,
+)
 from flexmeasures.data.services.utils import job_status_description
 from flexmeasures.api.common.utils.deprecation_utils import (
     _add_headers as add_deprecation_header,
@@ -73,6 +92,7 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.models.planning.utils import evaluate_curve
 from flexmeasures.data.queries.utils import id_prefix_filter, simplify_index
 from flexmeasures.data.schemas.annotations import AnnotationSchema
 from flexmeasures.data.schemas.sensors import (  # noqa F401
@@ -94,14 +114,26 @@ from flexmeasures.data.schemas.scheduling import (
     ScheduleSignConvention,
 )
 from flexmeasures.data.schemas.units import UnitField
+from flexmeasures.data.schemas.utils import FMValidationError
 from flexmeasures.data.services.sensors import get_sensor_stats
+from flexmeasures.data.services.automation_status import (
+    commit_refreshed_automation_statuses,
+)
+from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
-from flexmeasures.data.services.sensors import sensor_contains_data
+from flexmeasures.data.services.sensors import sensor_contains_data, timezone_is_fixed
 from flexmeasures.data.services.scheduling import (
     create_scheduling_job,
+    find_sequential_subjob,
     get_data_source_for_job,
+    is_sequential_wrap_up_job,
 )
-from flexmeasures.utils.time_utils import duration_isoformat, server_now
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_scheduling_resolution,
+    typical_length,
+)
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
 from flexmeasures.utils.unit_utils import convert_units, unit_fits
 from flexmeasures.data.models.forecasting import Forecaster
@@ -121,7 +153,54 @@ partial_sensor_schema = SensorSchema(partial=True, exclude=["generic_asset_id"])
 annotation_schema = AnnotationSchema()
 
 
-def _build_reaction_response(
+def _may_read_stock(stock: dict) -> bool:
+    """Whether the user making the request may read the storage that an entry of ``stock-values`` is about.
+
+    The devices of a site can belong to other organisations than the site itself.
+
+    :param stock: An entry of ``stock-values`` in the scheduler info, with its ``asset`` and its ``state-of-charge`` sensor, if any.
+    """
+    references = [
+        (GenericAsset, stock["asset"]),
+        (Sensor, (stock["state-of-charge"] or {}).get("sensor")),
+    ]
+    for model, id_ in references:
+        if id_ is None:
+            continue
+        asset_or_sensor = db.session.get(model, id_)
+        if asset_or_sensor is None:
+            # Since deleted, so there is no telling whose it was.
+            return False
+        try:
+            check_access(asset_or_sensor, "read")
+        except (Forbidden, Unauthorized):
+            return False
+    return True
+
+
+def _has_group_shares(reaction_meta: dict) -> bool:
+    """Whether the device belongs to a group of which a member (the device itself or another one) counts for a share of its power only."""
+    return any(
+        "share" in member
+        for groups in reaction_meta.get("groups") or []
+        for group in groups or []
+        for member in group["members"]
+    )
+
+
+def _without_reaction(reaction_meta: dict) -> dict:
+    """The reaction rules of a device that keeps to its plan: a flat curve in every slot, and no groups.
+
+    The device still counts among those that react, as the references of the other devices leave out its power.
+    """
+    return {
+        **reaction_meta,
+        "curve": [None] * len(reaction_meta["reference"]),
+        "groups": None,
+    }
+
+
+def _build_reaction_response(  # noqa: C901
     reaction_meta: dict,
     values: pd.Series,
     resolution: timedelta,
@@ -129,17 +208,18 @@ def _build_reaction_response(
     sign: int,
     device: str,
 ) -> list[dict]:
-    """Serialize the per-slot reaction rules of one device (stored in the job meta) for the schedule response.
+    """Serialize the per-slot reaction curves of one device (stored in the job meta) for the schedule response.
 
-    The rules are stored at the scheduling resolution, while the values are served at the sensor's resolution.
-    Per served slot, the rules whose slots overlap it are gathered.
-    Where they all agree (the same react share, the same reference and identical bands) and the served value lies within that band,
-    that rule is served, with any band side within the rounding tolerance of the served value set to that value,
-    so the served value lies in its band exactly (a react-0 band becomes ``[v, v]``, a one-sided band starts at ``v``); otherwise the slot gets react 0, the mean of the gathered references, and the served value as its band,
-    since a mean of sub-slot plans has no single band to move within.
-    A sensor finer than the scheduling resolution gathers one rule per served slot, so only the band check applies.
-    Power values are converted from the stored unit to the unit of the served values, with their sign convention.
-    Every value is a finite number: the scheduler requires a power capacity for each device, so each band side is bounded.
+    Each served slot gets ``reference`` and ``curve``: the setpoint per deviation from the reference, as ``[deviation, setpoint]`` pairs with ascending deviations (see :ref:`reaction_rules`).
+    A slot where the device does not react gets a flat curve at the served value.
+
+    The curves are stored at the scheduling resolution, while the values are served at the sensor's resolution.
+    Per served slot, the curves whose slots overlap it are gathered.
+    Where they all agree (the same reference and the same curve) and the curve gives the served value at zero deviation, that curve is served,
+    with any setpoint within the rounding tolerance of the served value set to that value, so the curve gives the served value exactly;
+    otherwise the slot gets the mean of the gathered references, and a flat curve at the served value, since a mean of sub-slot plans has no single curve.
+    Power values are converted from the stored unit to the unit of the served values, with their sign convention;
+    a production-positive convention negates the deviations and setpoints, and reverses the order of the points, so the deviations stay ascending.
 
     :param reaction_meta:  Reaction rules of one device, as stored in the job meta.
     :param values:         The served schedule values, indexed by slot start.
@@ -148,19 +228,23 @@ def _build_reaction_response(
     :param sign:           Sign multiplier applied to power values (1 or -1).
     :param device:         Name of the device, for the error raised on a non-finite value.
     :returns:              One reaction object per served schedule value.
-    :raises ValueError:    When a stored rule value is not finite, or a served slot has no rule, which would be a scheduler bug.
+    :raises ValueError:    When a stored value is not finite, or a served slot has no rule, which would be a scheduler bug.
     """
     rule_resolution = pd.Timedelta(isodate.parse_duration(reaction_meta["resolution"]))
     rule_index = pd.date_range(
         start=pd.Timestamp(reaction_meta["start"]),
-        periods=len(reaction_meta["react"]),
+        periods=len(reaction_meta["reference"]),
         freq=rule_resolution,
     )
     rules = pd.DataFrame(
         {
-            "react": reaction_meta["react"],
             "reference": reaction_meta["reference"],
-            "band": pd.Series(reaction_meta["band"], index=rule_index, dtype=object),
+            "curve": pd.Series(reaction_meta["curve"], index=rule_index, dtype=object),
+            "groups": pd.Series(
+                reaction_meta.get("groups") or [None] * len(rule_index),
+                index=rule_index,
+                dtype=object,
+            ),
         },
         index=rule_index,
     )
@@ -172,23 +256,67 @@ def _build_reaction_response(
             pd.Series(power_values, dtype=float),
             from_unit=from_unit,
             to_unit=to_unit,
-            event_resolution=resolution,
+            event_resolution=(
+                resolution.anchor(slot)
+                if isinstance(resolution, NominalDuration)
+                else resolution
+            ),
         )
         for value in converted:
             if not math.isfinite(value):
                 raise ValueError(
                     f"The reaction rule of {device} holds a non-finite value ({value}) for the slot starting at {slot}."
                 )
-        return [sign * float(value) for value in converted]
+        return [sign * float(value) + 0.0 for value in converted]
+
+    def served(
+        reference: float,
+        curve: list[list[float]],
+        groups: list[dict] | None = None,
+    ) -> dict:
+        """A reaction object, with the device's groups where it belongs to any."""
+        response_object: dict = {"reference": reference, "curve": curve}
+        if groups:
+            response_object["groups"] = groups
+        return response_object
+
+    def served_groups(groups: list[dict] | None, slot: pd.Timestamp) -> list[dict]:
+        """The device's groups, with reference and range in the served unit and sign; a side without a limit stays None."""
+        result = []
+        for group in groups or []:
+            reference = convert([group["reference"]], slot)[0]
+            sides = [
+                None if side is None else convert([side], slot)[0]
+                for side in group["range"]
+            ]
+            if sign < 0:
+                sides = sides[::-1]
+            served = {
+                "group": group["group"],
+                "members": list(group["members"]),
+                "reference": reference,
+                "range": sides,
+            }
+            if group.get("curve"):
+                # A breach-priced limit: how far the group pays to go past the range per deviation of the uncontrolled power, never past its hard power capacity.
+                deviations = convert([point[0] for point in group["curve"]], slot)
+                moves = convert([point[1] for point in group["curve"]], slot)
+                curve = [list(point) for point in zip(deviations, moves)]
+                if sign < 0:
+                    curve = curve[::-1]
+                served["curve"] = curve
+            result.append(served)
+        return result
 
     response_objects = []
     for slot, value in values.items():
-        # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the rules keep full precision,
-        # so the served value may sit a rounding step off a band side that equals the plan; 1e-6 MW covers that step for power units down to kW.
-        band_tolerance = abs(convert([1e-6], slot)[0])
+        value = float(value)
+        # The scheduler rounds the stored plan (to 6 decimals in the sensor's unit), while the curves keep full precision,
+        # so the served value may sit a rounding step off the curve's setpoint at zero deviation; 1e-6 MW covers that step for power units down to kW.
+        tolerance = abs(convert([1e-6], slot)[0])
         slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
         window = rules[
-            (rules.index < slot_start + resolution)
+            (rules.index < slot + resolution)
             & (rules.index + rule_resolution > slot_start)
         ]
         if window.empty:
@@ -197,39 +325,39 @@ def _build_reaction_response(
             )
         first = window.iloc[0]
         agree = (
-            bool((window["react"] == first["react"]).all())
-            and bool(np.allclose(window["reference"], first["reference"]))
-            and all(band == first["band"] for band in window["band"])
+            bool(np.allclose(window["reference"], first["reference"]))
+            and all(curve == first["curve"] for curve in window["curve"])
+            and all(groups == first["groups"] for groups in window["groups"])
         )
-        if agree:
-            # A production-positive sign convention swaps the sides.
-            band = sorted(sorted(convert([lo, hi], slot)) for lo, hi in first["band"])
-            if any(
-                lo - band_tolerance <= value <= hi + band_tolerance for lo, hi in band
-            ):
-                # Snap a side within the rounding tolerance onto the served value, so the plan lies in its band exactly.
-                band = [
+        if agree and first["curve"] is not None:
+            deviations = convert([point[0] for point in first["curve"]], slot)
+            setpoints = convert([point[1] for point in first["curve"]], slot)
+            curve = [list(point) for point in zip(deviations, setpoints)]
+            if sign < 0:
+                curve = curve[::-1]
+            # Reversing the curve also reverses a jump at exactly zero deviation, so at zero the curve gives the plan, whichever of the jump's points comes first.
+            if abs(evaluate_curve(curve, 0.0, plan=value) - value) <= tolerance:
+                # Snap setpoints within the rounding tolerance onto the served value, so the curve gives the plan exactly.
+                curve = [
                     [
-                        float(value) if abs(side - value) <= band_tolerance else side
-                        for side in power_range
+                        deviation,
+                        value if abs(setpoint - value) <= tolerance else setpoint,
                     ]
-                    for power_range in band
+                    for deviation, setpoint in curve
                 ]
                 response_objects.append(
-                    {
-                        "reference": convert([first["reference"]], slot)[0],
-                        "react": float(first["react"]),
-                        "band": band,
-                    }
+                    served(
+                        convert([first["reference"]], slot)[0],
+                        curve,
+                        served_groups(first["groups"], slot),
+                    )
                 )
                 continue
-        response_objects.append(
-            {
-                "reference": convert([float(window["reference"].mean())], slot)[0],
-                "react": 0.0,
-                "band": [[float(value), float(value)]],
-            }
-        )
+        if agree:
+            reference = convert([first["reference"]], slot)[0]
+        else:
+            reference = convert([float(window["reference"].mean())], slot)[0]
+        response_objects.append(served(reference, [[0.0, value]]))
     return response_objects
 
 
@@ -433,7 +561,9 @@ class DeleteSensorDataSchema(SupportsLegacyFieldAliases, Schema):
         sensor = self.context.get("sensor")
         if sensor is not None:
             resolution = sensor.event_resolution
-            if resolution > timedelta(0) and end < start + resolution:
+            if resolution > timedelta(0) and end < add_resolution(
+                start, resolution, sensor.timezone
+            ):
                 raise ValidationError(
                     {
                         "end": [
@@ -547,7 +677,9 @@ class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
     )
 
 
-def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
+def regular_series(
+    values: pd.Series, resolution: timedelta | NominalDuration
+) -> list[dict]:
     """Split values indexed by event start into regular series, in the shape of posted sensor data.
 
     A new series starts wherever two events are not one resolution apart in absolute time,
@@ -558,9 +690,17 @@ def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
         return []
     if resolution == timedelta(0):
         breaks = [0, len(values)]
+    elif isinstance(resolution, NominalDuration) and resolution.months:
+        # Months do not follow each other up in fixed steps, so go by the calendar
+        starts = values.index
+        breaks = [0] + [
+            i for i in range(1, len(starts)) if starts[i - 1] + resolution != starts[i]
+        ]
+        breaks.append(len(values))
     else:
         steps = values.index.to_series().diff().iloc[1:]
-        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != resolution]
+        step_of_series = typical_length(resolution)
+        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != step_of_series]
         breaks.append(len(values))
     chunks = []
     for first, last in zip(breaks[:-1], breaks[1:]):
@@ -593,6 +733,52 @@ def _only_sensors_in_fitting_units(
         if unit_fits(unit, compatible_unit=compatible_unit, dimension=unit_dimension)
     ]
     return sensor_query.filter(Sensor.unit.in_(fitting_units))
+
+
+def update_sensor(sensor: Sensor, sensor_data: dict):
+    """Set the sensor's new field values, auditing each change (changes to its attributes per namespace).
+
+    Does not commit the session.
+
+    :raises FMValidationError: if the timezone would change while the sensor holds data per calendar day, month or year.
+    """
+    timezone = sensor_data.get("timezone", sensor.timezone)
+    if timezone != sensor.timezone and timezone_is_fixed(sensor):
+        raise FMValidationError(
+            {
+                "json": {
+                    "timezone": [
+                        f"The timezone of this sensor cannot be changed from {sensor.timezone} to {timezone}, as it already has data per day, month or year in {sensor.timezone}. "
+                        "To record data in another timezone, create a new sensor."
+                    ]
+                }
+            }
+        )
+
+    audit_log_data = list()
+    attribute_changes = list()
+    for k, v in sensor_data.items():
+        if getattr(sensor, k) == v:
+            continue
+        if k == "attributes":
+            # One entry per namespace (top-level key) added, changed or removed
+            attribute_changes = attribute_namespace_changes(sensor.attributes, v)
+            continue
+        audit_log_data.append(
+            f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
+        )
+    prefix = f"Updated sensor '{sensor.name}': {sensor.id}."
+    if audit_log_data or not attribute_changes:
+        AssetAuditLog.add_record(
+            sensor.generic_asset,
+            f"{prefix} Updated fields: {'; '.join(audit_log_data)}",
+        )
+    for change in attribute_changes:
+        AssetAuditLog.add_record(sensor.generic_asset, f"{prefix} {change}")
+
+    for k, v in sensor_data.items():
+        setattr(sensor, k, v)
+    db.session.add(sensor)
 
 
 class SensorAPI(FlaskView):
@@ -757,12 +943,9 @@ class SensorAPI(FlaskView):
 
             if include_consultancy_clients:
                 if current_user.has_role("consultant"):
-                    consultancy_accounts = (
-                        db.session.query(Account)
-                        .filter(Account.consultancy_account_id == account.id)
-                        .all()
+                    account_ids.extend(
+                        client.id for client in account.get_all_client_accounts()
                     )
-                    account_ids.extend([acc.id for acc in consultancy_accounts])
 
             filter_statement = GenericAsset.account_id.in_(account_ids)
         else:
@@ -1431,12 +1614,17 @@ class SensorAPI(FlaskView):
         """
 
         # Check if resolution is a multiple of the sensor resolution
-        if (
-            resolution is not None
-            and resolution % sensor.event_resolution != timedelta(0)
+        if isinstance(resolution, NominalDuration):
+            return unprocessable_entity(
+                f"Schedule resolution must be a fixed duration, such as PT1H or PT24H (rather than {resolution}, as not every one of these takes equally long)."
+            )
+        if resolution is not None and (
+            not fits_in(resolution, sensor.event_resolution)
+            if isinstance(sensor.event_resolution, NominalDuration)
+            else resolution % sensor.event_resolution != timedelta(0)
         ):
-            raise ValidationError(
-                f"Resolution of {resolution} is incompatible with the sensor's required resolution of {sensor.event_resolution}."
+            return unprocessable_entity(
+                f"Resolution of {duration_isoformat(resolution)} is incompatible with the sensor's required resolution of {duration_isoformat(sensor.event_resolution)}."
             )
 
         end_of_schedule = start_of_schedule + duration
@@ -1444,7 +1632,7 @@ class SensorAPI(FlaskView):
             asset_or_sensor=sensor,
             start=start_of_schedule,
             end=end_of_schedule,
-            resolution=resolution or sensor.event_resolution,
+            resolution=resolution or to_scheduling_resolution(sensor.event_resolution),
             belief_time=belief_time,  # server time if no prior time was sent
             flex_model=flex_model,
             flex_context=flex_context,
@@ -1611,39 +1799,105 @@ class SensorAPI(FlaskView):
                         type: string
                         description: Unit of the schedule's values.
 
+                      sign-convention:
+                        type: string
+                        enum:
+                          - consumption-positive
+                          - production-positive
+                        description: |
+                          The sign convention of the schedule's values, and of any ``reaction`` objects, always stated, also where the request left it at the default.
+                          For a ``wysiwyg`` request, it is the convention in which the sensor stores its values (consumption-positive where its ``consumption_is_positive`` attribute is true).
+
                       reaction:
                         type: array
                         description: |
-                          Per-slot reaction rules, only present when the device's flex-model set ``react`` to true.
+                          Per-slot reaction curves, only present when the device's flex-model set ``react`` to true.
+                          Experimental: not part of the stable API v3, and its design may still change, without a deprecation period.
                           Each object corresponds to one schedule value and describes how the device should react locally to a deviation at the connection.
-                          The price kink is the bend in the cost of the connection as a function of its net power, at 0 kW where importing costs the consumption price and exporting earns only the lower production price, or at a capacity that binds; the plan sits there, so a deviation there is best absorbed by the device.
-                          The client evaluates ``setpoint = clip(p - react * (m_uncontrolled - reference), band)``, with ``p`` the scheduled value and ``m_uncontrolled = meter - sum of the reacting devices' power``;
-                          ``m_uncontrolled - reference`` is the deviation from the balance point.
-                          Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target.
-                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot rules disagree, or whose value lies outside their band, gets react 0, the mean of the sub-slot references, and the value as its band.
-                          Values share the schedule's unit and sign convention, and every value is a finite number.
+                          The client sets the device to the curve's value at ``m_uncontrolled - reference``, with ``m_uncontrolled = meter - sum of the power of the devices that set react`` (measured where a device's curve is not flat, planned where it is), in the order of the flex-model, each device taking the deviation left by the devices before it.
+                          Absorbing a deviation costs the device energy that nothing in the rules makes up for, so a controller following the rules must trigger a new schedule after absorbing, once the state of charge has drifted by a set amount from the plan, and in any case before a target, and when a deviation goes beyond the curve's ends.
+                          On a sensor coarser than the scheduling resolution, a slot whose sub-slot curves disagree gets the mean of the sub-slot references, and a single point at the value as its curve.
+                          Values share the schedule's unit and its ``sign-convention``, and every value is a finite number:
+                          the schedule values, ``reference``, both axes of ``curve`` and each group's ``reference`` and ``range``.
+                          A deviation is the uncontrolled power minus the reference in that convention (consumption-positive: a positive deviation is more uncontrolled consumption),
+                          so a device absorbing a deviation one to one has a slope of -1 in either convention.
                         items:
                           type: object
                           properties:
                             reference:
                               type: number
-                              description: The uncontrolled power the plan is balanced against. Usually the uncontrolled forecast the plan assumed; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds).
-                            react:
-                              type: number
-                              description: The share of the deviation from the balance point the device absorbs, from 0 (follow the plan) to 1 (absorb it one to one); 1 where the price kink is within the device's reach and its band is more than a single point. In a slot where the operation modes shape the plan, the deviation is non-zero even for a house exactly as forecast, and rounding the setpoint into the band brings it back to the plan. This version emits 0 or 1, shares in between are reserved for a later version.
-                            band:
+                              description: The uncontrolled power the plan is balanced against, uncontrolled as the client sees it, i.e. everything at the connection but the devices that set react. Usually the uncontrolled forecast the plan assumed plus the plans of the flexible devices that did not set react; where a device's operation modes make the plan miss the price kink, the balance point, being the forecast shifted by the plan's miss (the negative of the planned device power where the plan holds the connection at zero, the capacity minus the planned device power where a capacity binds).
+                            curve:
                               type: array
                               description: |
-                                The power ranges the device may move within during this slot, as [min, max] pairs, being every range the plan leaves feasible, narrowed by the device's state-of-charge limits, hard and soft alike.
-                                Whether and when the device changes mode is the controller's policy; a reacting device rounds a value in a hole between two ranges to the edge on the side of its current mode.
-                                Off the kink (the plan's connection power is not at the kink, the plan's miss is not shaped by operation modes, and no capacity binds), the band only extends from the plan to the side that absorbs deviations towards the kink,
-                                so the device absorbs deviations that would push the connection across the kink, and follows the plan against deviations that push it further away.
-                                A deviation away from the kink then leaves a residual outside the band, which a controller may treat as a reason to re-plan (an expected band exit, not a failed rule).
-                                A band of a single point gives react 0, and a device with react 0 gets the single range [p, p].
+                                The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.
+                                Linear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies. At a jump at exactly zero deviation, the device keeps its scheduled value.
+                                Each setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.
+                                The capacities of groups the device belongs to are left to the client, by way of ``groups``.
+                                Whether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.
+                                A slot where the device does not react gets a single point at the scheduled value.
+                                So does every slot of a device in a group with a ``share`` among its members, if the ``FlexMeasures-Client-Version`` header names a version of the FlexMeasures Client that ignores shares (before v0.12.0); its ``groups`` are then left out.
                               items:
                                 type: array
                                 items:
                                   type: number
+                                minItems: 2
+                                maxItems: 2
+                            groups:
+                              type: array
+                              description: |
+                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter,
+                                or to several groups, such as the phases of a connection.
+                                Per group, its own reference (its planned flow) and the range within which its flow may deviate from it.
+                                The client caps the device's setpoint so that each group's flow stays within its ``reference + range``,
+                                given what the group's other members (``members``, by power sensor) run at that moment, and their plans for those it does not know;
+                                what the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.
+                              items:
+                                type: object
+                                properties:
+                                  group:
+                                    type: object
+                                    description: 'The group, referenced as in the flex-model''s ``group`` field, such as ``{"asset": 8}``.'
+                                  members:
+                                    type: array
+                                    items:
+                                      type: object
+                                      properties:
+                                        sensor:
+                                          type: integer
+                                          description: The member's power sensor.
+                                        share:
+                                          type: number
+                                          description: |
+                                            The share of the member's power that counts towards the group, above 0 and below 1.
+                                            Only present for a member that does not count in full.
+                                    description: |
+                                      The power sensors of the group's devices, as sensor references, such as ``{"sensor": 15}``.
+                                      A member of which only a share of its power counts towards the group (such as a three-phase device on one phase) comes with that ``share``, such as ``{"sensor": 15, "share": 0.5}``:
+                                      a deviation of the member from its plan then moves the group's flow by that share of it, so in the member's own power, the group's room is divided by the share.
+                                  reference:
+                                    type: number
+                                    description: The group's planned flow.
+                                  range:
+                                    type: array
+                                    items:
+                                      type: number
+                                      nullable: true
+                                    minItems: 2
+                                    maxItems: 2
+                                    description: The lowest and highest deviation of the group's flow from its reference, ``null`` on a side without a limit. Hard and breach-priced capacities alike; a breach-priced one the plan already crosses is left out.
+                                  curve:
+                                    type: array
+                                    description: |
+                                      Only present where a breach-priced capacity narrows the range: how far the group's flow pays to deviate, per deviation of the uncontrolled power,
+                                      as [deviation, group deviation] pairs, read like the device's curve. The client widens the range towards the curve's value at the deviation it sees.
+                                      The curve never goes past the group's hard power capacity.
+                                    items:
+                                      type: array
+                                      items:
+                                        type: number
+                                      minItems: 2
+                                      maxItems: 2
 
                       status:
                         type: string
@@ -1713,6 +1967,18 @@ class SensorAPI(FlaskView):
         # The sensor in the URL is not enough: the job itself must concern something the user may read
         check_job_read_access(job)
 
+        if job.is_finished and is_sequential_wrap_up_job(job):
+            # The trigger endpoint returns the id of the job wrapping up a sequential schedule, which computes no schedule itself,
+            # so serve the schedule from the job in its chain that computed it.
+            # Until the wrap-up job finishes, its own status says how far the chain got.
+            wrap_up_job_id = job.id
+            job = find_sequential_subjob(job, sensor)
+            if job is None:
+                return unknown_schedule(
+                    f"The scheduling jobs wrapped up by job {wrap_up_job_id} are no longer available."
+                )
+            check_job_read_access(job)
+
         if (
             not current_app.config.get("FLEXMEASURES_FALLBACK_REDIRECT")
             and job.is_failed
@@ -1726,7 +1992,14 @@ class SensorAPI(FlaskView):
                 )
                 return unrecognized_event(job.meta["fallback_job_id"], "fallback-job")
 
-        scheduler_info = job.meta.get("scheduler_info", dict(scheduler=""))
+        scheduler_info = dict(job.meta.get("scheduler_info", dict(scheduler="")))
+        stock_values = [
+            stock
+            for stock in scheduler_info.pop("stock-values", [])
+            if _may_read_stock(stock)
+        ]
+        if stock_values:
+            scheduler_info["stock-values"] = stock_values
         # A job that never ran, such as one failed because a job earlier in its chain failed, used no scheduler to name
         scheduler_info_msg = (
             f"{scheduler_info['scheduler']} was used."
@@ -1815,6 +2088,8 @@ class SensorAPI(FlaskView):
 
         # Update the planning window
         resolution = sensor.event_resolution
+        # Calendar days are counted in the timezone of the sensor
+        consumption_schedule = consumption_schedule.tz_convert(sensor.timezone)
         start = consumption_schedule.index[0]
         duration = min(duration, consumption_schedule.index[-1] + resolution - start)
         consumption_schedule = consumption_schedule[
@@ -1830,16 +2105,32 @@ class SensorAPI(FlaskView):
                 event_resolution=resolution,
             )
 
-        response = dict(
-            values=consumption_schedule.tolist(),
-            start=isodate.datetime_isoformat(start),
-            duration=duration_isoformat(duration),
-            unit=unit,
-        )
+        # The convention the values (and any reaction rules) are served in, resolved for a wysiwyg request by how the sensor stores them.
+        if sign_convention == ScheduleSignConvention.WYSIWYG:
+            served_sign_convention = (
+                ScheduleSignConvention.CONSUMPTION_POSITIVE
+                if sensor.get_attribute("consumption_is_positive", False)
+                else ScheduleSignConvention.PRODUCTION_POSITIVE
+            )
+        else:
+            served_sign_convention = sign_convention
+
+        response = {
+            "values": consumption_schedule.tolist(),
+            "start": isodate.datetime_isoformat(start),
+            "duration": duration_isoformat(duration),
+            "unit": unit,
+            "sign-convention": served_sign_convention,
+        }
 
         # Optionally add per-slot reaction rules (opt-in via the flex-model field `react`),
         # aligned with the served schedule values.
         reaction_meta = (job.meta or {}).get("reaction_rules", {}).get(sensor.id)
+        if reaction_meta is not None and reaction_meta.get("curve") is None:
+            # A custom scheduler, or a release candidate of v1.2.0, may have stored rules without a curve, which leaves nothing for a client to follow.
+            return unknown_schedule(
+                f"The reaction rules of job {job.id} have no curve, so they cannot be served. Trigger a new schedule, with a scheduler that computes a curve for each device that sets `react`."
+            )
         if reaction_meta is not None:
             response_sign = 1
             if sensor.measures_power:
@@ -1852,6 +2143,15 @@ class SensorAPI(FlaskView):
                     and not db_consumption_is_positive
                 ):
                     response_sign = -1
+            if _has_group_shares(reaction_meta) and client_ignores_group_shares():
+                current_app.logger.warning(
+                    "The FlexMeasures Client %s ignores the share for which a device counts in a group, and may see room in a group that is not there. "
+                    "Sensor %s has such a group, so it is served a flat reaction curve at its schedule. Upgrade the client to v%s or later to let it react.",
+                    request.headers[CLIENT_VERSION_HEADER],
+                    sensor.id,
+                    MIN_CLIENT_VERSION_FOR_GROUP_SHARES,
+                )
+                reaction_meta = _without_reaction(reaction_meta)
             response["reaction"] = _build_reaction_response(
                 reaction_meta,
                 values=consumption_schedule,
@@ -1889,7 +2189,13 @@ class SensorAPI(FlaskView):
         ---
         get:
           summary: Fetch a given sensor
-          description: Fetch a given sensor by its ID.
+          description: |
+            Fetch a given sensor by its ID.
+
+            Its ETag header changes when the sensor changes (anything this endpoint returns, its attributes included).
+            Send it back in an If-Match header when you update the sensor, so that you do not overwrite what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), only that top-level key of the sensor's attributes is returned, with an ETag of its own.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -1897,9 +2203,20 @@ class SensorAPI(FlaskView):
               name: id
               description: ID of the sensor to fetch.
               schema: SensorId
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the sensor's attributes, such as s2. With it, the response is only that namespace's contents (or {} if it does not exist yet), and the ETag is of those contents.
+              schema:
+                type: string
           responses:
             200:
               description: One Sensor
+              headers:
+                ETag:
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   schema: SensorSchema
@@ -1951,7 +2268,13 @@ class SensorAPI(FlaskView):
             - Sensors
         """
 
-        return sensor_schema.dump(sensor), 200
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+            return namespace_response(sensor.attributes, namespace)
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("", methods=["POST"])
     @use_args(sensor_schema)
@@ -2026,7 +2349,7 @@ class SensorAPI(FlaskView):
         return sensor_schema.dump(sensor), 201
 
     @route("/<id>", methods=["PATCH"])
-    @use_args(partial_sensor_schema)
+    @use_args(partial_sensor_schema, location="json_unless_namespace")
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
     @permission_required_for_context("edit-sensors", ctx_arg_name="sensor")
     @as_json
@@ -2046,6 +2369,13 @@ class SensorAPI(FlaskView):
             - entity_address
 
             Only admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.
+            Changing the timezone of a sensor that records per day, month or year (such as `P1D`) is refused (422) once it has data.
+
+            Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.
+            Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
+
+            With the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.
+            Clients that each keep to their own namespace then do not get in each other's way.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2053,6 +2383,18 @@ class SensorAPI(FlaskView):
               name: id
               description: ID of the sensor to update.
               schema: SensorId
+            - in: query
+              name: namespace
+              required: false
+              description: A top-level key of the sensor's attributes, such as s2. With it, the request body is that namespace's new contents, which replace only that namespace (the rest of the sensor is untouched); If-Match is compared with the namespace's ETag (from GET with the same namespace), so a change elsewhere does not make it stale; and the response is the namespace's new contents with their new ETag.
+              schema:
+                type: string
+            - in: header
+              name: If-Match
+              required: false
+              description: The ETag of the sensor, as read with GET. If the sensor changed since, the update is refused with 412. Without it, the update is made regardless.
+              schema:
+                type: string
           requestBody:
             content:
               application/json:
@@ -2066,6 +2408,11 @@ class SensorAPI(FlaskView):
           responses:
             200:
               description: Updated Sensor
+              headers:
+                ETag:
+                  description: The ETag of the sensor, as GET returns it. Send it back in If-Match on PATCH, so that the update is refused (412) if the sensor changed meanwhile.
+                  schema:
+                    type: string
               content:
                 application/json:
                   schema: SensorSchema
@@ -2087,26 +2434,35 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            412:
+              description: PRECONDITION_FAILED (the sensor, or with the namespace parameter that namespace, changed since the ETag sent in If-Match)
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
             - Sensors
         """
-        audit_log_data = list()
-        for k, v in sensor_data.items():
-            if getattr(sensor, k) != v:
-                audit_log_data.append(
-                    f"Field name: {k}, Old value: {getattr(sensor, k)}, New value: {v}"
+        namespace, invalid = requested_namespace()
+        if invalid is not None:
+            return invalid
+        if namespace is not None:
+
+            def apply(attributes: dict):
+                update_sensor(
+                    sensor,
+                    partial_sensor_schema.load({"attributes": json.dumps(attributes)}),
                 )
-        audit_log_event = f"Updated sensor '{sensor.name}': {sensor.id}. Updated fields: {'; '.join(audit_log_data)}"
 
-        AssetAuditLog.add_record(sensor.generic_asset, audit_log_event)
-
-        for k, v in sensor_data.items():
-            setattr(sensor, k, v)
-        db.session.add(sensor)
+            return patch_namespace(sensor, "sensor", namespace, apply)
+        if (
+            stale := check_if_match(
+                sensor, "sensor", lambda: sensor_schema.dump(sensor)
+            )
+        ) is not None:
+            return stale
+        update_sensor(sensor, sensor_data)
         db.session.commit()
-        return sensor_schema.dump(sensor), 200
+        body = sensor_schema.dump(sensor)
+        return body, 200, etag_header(body)
 
     @route("/<id>", methods=["DELETE"])
     @use_kwargs({"sensor": SensorIdField(data_key="id")}, location="path")
@@ -2144,8 +2500,15 @@ class SensorAPI(FlaskView):
         sensor_name = sensor.name
         if sensor_contains_data(sensor):
             check_access(sensor, "delete-data")
+        # An automation refers to its sensors by ID, which no foreign key protects, so its runs are refused once one is gone.
+        # Finding them works out the sensors of every automation, which is acceptable for something as rare as deleting a sensor.
+        involved_automations = get_automations_involving_sensor(sensor)
         delete_sensor_and_data(sensor)
         db.session.commit()
+        # This comes after the commit, as working out a status may roll back the session.
+        commit_refreshed_automation_statuses(
+            involved_automations, after=f"sensor {id} was deleted"
+        )
         current_app.logger.info("Deleted sensor '%s'." % sensor_name)
         return {}, 204
 
@@ -2216,7 +2579,8 @@ class SensorAPI(FlaskView):
             #   event_start + resolution <= end  ⟺  event_start <= end - resolution
             # For instantaneous sensors (resolution = 0) this becomes event_start <= end.
             query = query.where(
-                TimedBelief.event_start <= end - sensor.event_resolution
+                TimedBelief.event_start
+                <= subtract_resolution(end, sensor.event_resolution, sensor.timezone)
             )
         db.session.execute(query)
 
@@ -2899,7 +3263,7 @@ class SensorAPI(FlaskView):
         last_event_start = forecasts["event_start"].max()
 
         resolution = sensor.event_resolution
-        duration = (last_event_start + resolution) - start
+        duration = add_resolution(last_event_start, resolution, sensor.timezone) - start
 
         response = dict(
             start=start.isoformat(),
@@ -2922,6 +3286,14 @@ class SensorAPI(FlaskView):
           summary: Creates a new sensor annotation.
           description: |
             This endpoint creates a new :ref:`annotation <annotations>` on a sensor.
+
+            Posting an annotation that already exists (same content, start, prior, type and source) returns it with status 200.
+            With a prior, a different end changes the end of the existing annotation, if this server allows overwriting data (FLEXMEASURES_ALLOW_DATA_OVERWRITE).
+            Otherwise, the request is refused with status 409.
+            Without a prior, a different end creates a separate annotation.
+            An annotation is one event, shared by every organisation, asset and sensor it is linked to, so its new end shows on all of them.
+            Changing its end therefore needs permission to annotate each of them; otherwise, the request is refused with status 403 and nothing changes.
+            To keep separate events apart, give them a distinct content, for example by including the asset name.
 
           security:
             - ApiKeyAuth: []
@@ -2947,6 +3319,8 @@ class SensorAPI(FlaskView):
               description: UNAUTHORIZED
             403:
               description: INVALID_SENDER
+            409:
+              description: CONFLICT
             422:
               description: UNPROCESSABLE_ENTITY
           tags:
@@ -2956,6 +3330,11 @@ class SensorAPI(FlaskView):
 
         # Use get_or_create to handle duplicates gracefully
         annotation, is_new = get_or_create_annotation(annotation)
+        if not is_new:
+            refusal = refuse_annotation_end_change(annotation, annotated=sensor)
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
 
         # Link annotation to sensor
         if annotation not in sensor.annotations:

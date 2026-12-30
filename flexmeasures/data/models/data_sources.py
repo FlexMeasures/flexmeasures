@@ -26,6 +26,10 @@ if TYPE_CHECKING:
     from flexmeasures.data.models.user import Account, User
 
 
+class DataGeneratorUnavailable(NotImplementedError):
+    """Raised when a data source names a data generator that is not registered here, because the plugin defining it is not installed or not enabled."""
+
+
 class DataGenerator:
     __data_generator_base__: str | None = None
     _data_source: DataSource | None = None
@@ -111,6 +115,17 @@ class DataGenerator:
         Leaving it unset means the source belongs to no organisation, which is what a generator the host runs for everyone looks like.
         """
         self._source_account = account
+
+    def get_provider_account(self) -> Account | None:
+        """Name the organisation that provides the data, for a data source that would otherwise belong to no organisation.
+
+        Overwrite in your data generator if it imports data of an outside party, such as a market or weather service,
+        so that a source filter on that party's organisation finds what was imported on public assets.
+        The organisation that the data generator computes for goes first (see `source_account`),
+        so this is only called where there is none.
+        It is called while a data source is looked up or created, so it may create the account, too, but should leave committing to the caller.
+        """
+        return None
 
     def set_job_trigger(
         self,
@@ -212,9 +227,17 @@ class DataGenerator:
             self._parameters = {}
 
         if parameters is None:
-            self._parameters.update(self._parameters_schema.dump(kwargs))
-        else:
-            self._parameters.update(parameters)
+            parameters = self._parameters_schema.dump(kwargs)
+
+        # A field this run sets replaces the one from the previous run in either spelling,
+        # so that a parameter stored in its legacy spelling does not meet this run's in the other, which the schema may refuse.
+        for legacy_key, canonical_key in getattr(
+            self._parameters_schema, "legacy_field_aliases", {}
+        ).items():
+            if legacy_key in parameters or canonical_key in parameters:
+                self._parameters.pop(legacy_key, None)
+                self._parameters.pop(canonical_key, None)
+        self._parameters.update(parameters)
 
         self._parameters = self._parameters_schema.load(self._parameters)
 
@@ -302,15 +325,20 @@ class DataGenerator:
         """The organisation this data generator's source belongs to.
 
         It is whatever `set_source_account` was told, and otherwise the organisation of the sensors this generator writes to.
-        Sensors of several organisations, or none to go by, leave the source belonging to no organisation in particular.
+        Without either, such as on public assets, it is the organisation providing the data, if the generator names one (see `get_provider_account`).
+        Sensors of several organisations leave the source belonging to no organisation in particular.
         """
         if self._source_account is not None:
             return self._source_account
+        return self.derive_source_account(self.output_sensors)
+
+    def derive_source_account(self, output_sensors: list[Sensor]) -> Account | None:
+        """Work out which organisation this generator's source belongs to from the sensors it writes to. See `source_account`."""
         # A public asset has no organisation, and writing to one does not make a generator the host's,
         # so public outputs are passed over rather than counted as a second answer.
         accounts = {
             sensor.generic_asset.owner
-            for sensor in self.output_sensors
+            for sensor in output_sensors
             if sensor.generic_asset is not None
             and sensor.generic_asset.owner is not None
         }
@@ -327,7 +355,8 @@ class DataGenerator:
                 len(accounts),
                 sorted(account.id for account in accounts),
             )
-        return None
+            return None
+        return self.get_provider_account()
 
     def get_data_source_attributes(self) -> dict:
         """Describe this generator's source without creating a database record."""
@@ -369,7 +398,11 @@ class DataGenerator:
         for field in fields_to_remove:
             _parameters.pop(field, None)
 
+        # A reporter's input dumps these in kebab-case; a plugin's own input schema may still dump them in snake_case.
         fields_to_remove_input = [
+            "event-starts-after",
+            "event-ends-before",
+            "prior",
             "event_starts_after",
             "event_ends_before",
             "belief_time",
@@ -466,7 +499,9 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
     # The id of the user source (can link e.g. to fm_user table).
     # No DB-level FK so that deleting a user preserves the lineage reference in this column.
-    user_id = db.Column(db.Integer, nullable=True, unique=True)
+    # Not unique, as a user may record data under sources of several types, such as a user source and a forecaster source.
+    user_id = db.Column(db.Integer, nullable=True, index=True)
+    # So `User.data_source` lists all of a user's sources, oldest first; look up the one of a given type, rather than taking the first.
     user = db.relationship(
         "User",
         primaryjoin="DataSource.user_id == User.id",
@@ -536,7 +571,8 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
     ):
         if user is not None:
             name = user.username
-            type = "user"
+            # A user's source is of type user, unless it says what kind of data the user records under it, such as forecasts.
+            type = type or "user"
             self.user = user
             # Prefer the FK column directly (avoids triggering a lazy load/autoflush).
             # Fall back to the account relationship for users not yet flushed to the DB
@@ -558,6 +594,13 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
         tb.BeliefSourceDBMixin.__init__(self, name=name)
         db.Model.__init__(self, **kwargs)
+
+    def forget_data_generator(self) -> None:
+        """Drop the data generator set up for this data source, so that the next use sets it up again from what is stored.
+
+        Setting it up deserializes its config, so a sensor the config names that was deleted since only shows once it is set up again.
+        """
+        self._data_generator = None
 
     @property
     def data_generator(self) -> DataGenerator:
@@ -594,7 +637,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
                     self.model
                 ]
         if generator_class is None:
-            raise NotImplementedError(
+            raise DataGeneratorUnavailable(
                 f"Data generator '{self.type}/{self.model}' is unavailable. Install or enable its plugin on the server and worker."
             )
 

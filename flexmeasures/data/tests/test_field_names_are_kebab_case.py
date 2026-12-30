@@ -1,6 +1,6 @@
 """Tests that the fields users write, in report templates and in data generator schemas, are named in kebab-case, as API fields are.
 
-Data generators already have snake_case fields, which are listed below and kept working.
+Fields of data generators that were snake_case are listed below, until they take kebab-case.
 The list may only shrink: a new data generator, or a new field on an existing one, is named in kebab-case.
 """
 
@@ -13,45 +13,17 @@ from marshmallow import Schema, fields
 from flexmeasures.data.services.report_templates import list_report_templates
 
 # The snake_case fields data generators have today, as (schema class, field name).
-# A shared schema, such as the reporters' Input, is listed once, whichever data generator uses it.
-SNAKE_CASE_FIELDS = {
-    ("AggregatorParametersSchema", "belief_horizon"),
-    ("AggregatorParametersSchema", "check_output_resolution"),
-    ("Input", "belief_time"),
-    ("Input", "beliefs_after"),
-    ("Input", "event_ends_before"),
-    ("Input", "event_starts_after"),
-    ("Input", "exclude_source_types"),
-    ("Input", "horizons_at_least"),
-    ("Input", "horizons_at_most"),
-    ("Input", "most_recent_beliefs_only"),
-    ("Input", "most_recent_events_only"),
-    ("Input", "most_recent_only"),
-    ("Input", "one_deterministic_belief_per_event"),
-    ("Input", "one_deterministic_belief_per_event_per_source"),
-    ("Input", "source_account_ids"),
-    ("Input", "source_types"),
-    ("Input", "sum_multiple"),
-    ("Input", "use_latest_version_per_event"),
-    ("Input", "user_source_ids"),
-    ("PandasReporterConfigSchema", "required_input"),
-    ("PandasReporterConfigSchema", "required_output"),
-    ("PandasReporterParametersSchema", "belief_horizon"),
-    ("PandasReporterParametersSchema", "check_output_resolution"),
-    ("PandasReporterParametersSchema", "use_latest_version_only"),
-    ("ProfitOrLossReporterConfigSchema", "consumption_price_sensor"),
-    ("ProfitOrLossReporterConfigSchema", "loss_is_positive"),
-    ("ProfitOrLossReporterConfigSchema", "production_price_sensor"),
-    ("ProfitOrLossReporterParametersSchema", "belief_horizon"),
-    ("ProfitOrLossReporterParametersSchema", "check_output_resolution"),
-    ("Transformation", "df_input"),
-    ("Transformation", "df_output"),
-    ("Transformation", "skip_if_empty"),
-}
+# A shared schema, such as the PandasReporter's Transformation, is listed once, whichever data generator uses it.
+# FlexMeasures' own data generators have none left (see #2978), as their fields now take kebab-case and still accept the snake_case spelling they had.
+SNAKE_CASE_FIELDS: set[tuple[str, str]] = set()
 
 
-# The form maps keyed by the path of a placeholder, such as config.consumption_price_sensor, rather than by field names.
+# The form maps keyed by the path of a placeholder, such as config.consumption-price.sensor, rather than by field names.
 FORM_MAPS_KEYED_BY_PATH = ("labels", "units", "dimensions")
+
+# The config keys whose content a user names, rather than FlexMeasures:
+# the arguments of a pandas method in a transformation, such as min_count, and the weights of the aggregator, keyed by input names.
+CONFIG_KEYS_HOLDING_USER_NAMES = ("args", "kwargs", "weights")
 
 
 def _keys(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
@@ -91,6 +63,18 @@ def _snake_case_fields(
     return found
 
 
+def _without(obj: Any, keys: tuple[str, ...]) -> Any:
+    """A nested structure of dicts and lists, with the values of the given keys emptied, wherever they are."""
+    if isinstance(obj, dict):
+        return {
+            key: (None if key in keys else _without(value, keys))
+            for key, value in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_without(value, keys) for value in obj]
+    return obj
+
+
 def _defined_in_tests(cls: type) -> bool:
     """Whether a class comes from a test module or a conftest, rather than from FlexMeasures itself."""
     module_parts = cls.__module__.split(".")
@@ -98,9 +82,9 @@ def _defined_in_tests(cls: type) -> bool:
 
 
 def test_report_templates_name_their_own_fields_in_kebab_case():
-    """The form and parameters of each prepared template use kebab-case, except the existing snake_case fields of the reporters they fill in.
+    """The form, config and parameters of each prepared template use kebab-case, except the snake_case fields listed in SNAKE_CASE_FIELDS.
 
-    The config keeps the reporter's own keys, such as ``required_input``, and is not checked here,
+    The arguments of a pandas method, and the aggregator's weights, are named by pandas and by the template, so they are not checked,
     and the keys of ``form.labels``, ``form.units`` and ``form.dimensions`` are paths into the config or parameters, not fields of their own,
     so only the names of these maps are checked, not their keys.
     """
@@ -113,6 +97,10 @@ def test_report_templates_name_their_own_fields_in_kebab_case():
         }
         for section, content in (
             ("form", form),
+            (
+                "config",
+                _without(template.get("config", {}), CONFIG_KEYS_HOLDING_USER_NAMES),
+            ),
             ("parameters", template.get("parameters", {})),
         ):
             for path, key in _keys(content):

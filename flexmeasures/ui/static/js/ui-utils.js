@@ -357,7 +357,7 @@ export async function renderSensor(sensorId) {
                 <b>Name:</b> ${escapeHtml(sensorData.name)},
                 <div style="padding-top: 1px;"></div>
                 <b>Asset:</b> ${Asset === null ? "unknown" : escapeHtml(Asset.name)},
-                <b>Account:</b> ${Account?.name ? escapeHtml(Account.name) : "PUBLIC"}
+                <b>Organisation:</b> ${Account?.name ? escapeHtml(Account.name) : "PUBLIC"}
             </div>
         </div>
     `;
@@ -441,7 +441,7 @@ export function renderSensorSearchResults(
                             }">${sensor.id}</a>,
                             <b>Unit:</b> ${unitHtml(sensor.unit)},
                             <b>Asset:</b> ${Asset === null ? "unknown" : escapeHtml(Asset.name)},
-                            <b>Account:</b> ${
+                            <b>Organisation:</b> ${
                               Account?.name ? escapeHtml(Account.name) : "PUBLIC"
                             }
                         </p>
@@ -472,6 +472,60 @@ export function convertHtmlToElement(htmlString) {
   const tempDiv = document.createElement("div");
   tempDiv.innerHTML = htmlString.trim();
   return tempDiv.firstChild;
+}
+
+/**
+ * Save the automation notification subscriptions of the notifications dialogue.
+ *
+ * The dialogue's Save button must not submit its form: the subscriptions are saved as one
+ * resource, through the API, and the outcome is reported in a toast. The dialogue closes only
+ * once the server confirmed the save, so a refusal leaves the user's ticks in place to fix.
+ *
+ * @returns {void}
+ */
+export function initNotificationSubscriptions() {
+  document.querySelectorAll(".js-notifications-form").forEach((form) => {
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      // A ticked box of a subscription that no longer takes effect is disabled, and so is not submitted:
+      // the server keeps that subscription, which takes effect again once the user may monitor the organisation again.
+      const accountIds = Array.from(
+        form.querySelectorAll('input[name="account_id"]:checked:not(:disabled)'),
+      ).map((checkbox) => Number(checkbox.value));
+      fetch(apiBasePath + "/api/ui/users/" + form.dataset.userId + "/notifications", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRFToken": "{{ csrf_token }}",
+        },
+        body: JSON.stringify({ accounts: accountIds }),
+      })
+        .then(rejectIfNotOk)
+        .then((response) => response.json())
+        .then((subscriptions) => {
+          // Show the saved state, including subscriptions that take no effect, as the server sees it.
+          subscriptions.forEach((subscription) => {
+            const checkbox = form.querySelector(
+              `input[name="account_id"][value="${subscription.account}"]`,
+            );
+            if (checkbox) {
+              checkbox.checked = subscription.subscribed;
+              checkbox.disabled = !subscription.effective;
+            }
+          });
+          showToast("Subscriptions saved.", "success");
+          bootstrap.Modal.getOrCreateInstance(
+            form.closest(".modal"),
+          ).hide();
+        })
+        .catch((error) => {
+          showToast(
+            "Could not save your subscriptions: " + error.message,
+            "error",
+          );
+        });
+    });
+  });
 }
 
 /**
@@ -589,7 +643,7 @@ export function flattenErrorPayload(payload, parentKey = null) {
   ) {
     return [
       parentKey
-        ? `\n <b>${parentKey}</b>: ${String(payload)}`
+        ? `${parentKey}: ${String(payload)}`
         : String(payload),
     ];
   }
@@ -698,9 +752,6 @@ function confirmAndFetch(confirmMessage, url, options, onSuccess, errorPrefix) {
  * Copying an asset copies its automations too, but an automation that cannot be copied safely is skipped,
  * so say which ones those were and why, rather than let the user find out when a forecast never arrives.
  *
- * An automation's name is whatever a user typed, and `showToast` renders the message as HTML,
- * so the parts that come from the response are escaped here.
- *
  * @param {object} data - The copy endpoint's response body.
  * @returns {boolean} - Whether anything was reported, so the caller can leave the toast up long enough to read.
  */
@@ -713,9 +764,9 @@ export function reportSkippedAutomations(data) {
     .map(
       (automation) =>
         '"' +
-        escapeHtml(automation.name) +
+        automation.name +
         '" — ' +
-        escapeHtml(automation.reason),
+        automation.reason,
     )
     .join(" ");
   showToast(

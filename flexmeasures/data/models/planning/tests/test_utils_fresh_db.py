@@ -561,6 +561,49 @@ def test_get_power_values_applies_reference_bounds(fresh_db):
     assert list(values) == pytest.approx([0.0, 0.02])
 
 
+def test_get_power_values_prefers_overriding_sources_over_its_filters(fresh_db):
+    """Beliefs of an overriding source replace what the filters select, where they hold a value, though they do not pass the filters."""
+    from flexmeasures.data.models.planning.utils import get_power_values
+
+    start = pd.Timestamp("2025-06-01 08:00:00+02:00")
+    sensor = _sensor_with_readings(
+        fresh_db, "test-sensor-gpv-overriding", start, [10.0, 10.0]
+    )
+    nowcaster = DataSource(name="test-nowcaster-gpv", type="forecaster")
+    fresh_db.session.add(nowcaster)
+    fresh_db.session.flush()
+    # An older belief than the readings, so that it only wins by overriding.
+    fresh_db.session.add(
+        TimedBelief(
+            event_start=start,
+            belief_horizon=timedelta(hours=1),
+            event_value=30.0,
+            source=nowcaster,
+            sensor=sensor,
+        )
+    )
+    fresh_db.session.commit()
+
+    def values(reference):
+        return list(
+            get_power_values(
+                query_window=(start, start + timedelta(minutes=30)),
+                resolution=sensor.event_resolution,
+                beliefs_before=None,
+                sensor=reference,
+                consumption_is_positive=True,
+            )
+        )
+
+    reference = SensorReference(
+        sensor=sensor, source_types=["demo script"], upper="25 kW"
+    )
+    assert values(reference) == pytest.approx([0.01, 0.01])
+    reference.overriding_sources = [nowcaster]
+    # The overriding belief is cleaned by the reference's bounds, too.
+    assert values(reference) == pytest.approx([0.025, 0.01])
+
+
 def test_soc_at_start_applies_reference_bounds(fresh_db):
     """A state-of-charge reading outside the reference's bounds is clipped before it becomes the starting state of charge."""
     start = pd.Timestamp("2025-06-01 08:00:00+02:00")

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pytz import utc, timezone
 
 import pandas as pd
+from timely_beliefs import NominalDuration
 
 
 @pytest.mark.parametrize(
@@ -138,7 +139,7 @@ def test_resampling(setup_dummy_data, db):
         input=[dict(sensor=s3, source=db.session.get(DataSource, 1))],
         output=[dict(sensor=daily_report_sensor, source=db.session.get(DataSource, 1))],
         belief_time=tz.localize(datetime(2023, 12, 1)),
-        resolution=pd.Timedelta("1D"),
+        resolution=NominalDuration(days=1),
     )[0]["data"]
 
     assert result.event_starts[0] == pd.Timestamp(
@@ -152,12 +153,43 @@ def test_resampling(setup_dummy_data, db):
         input=[dict(sensor=s3, source=db.session.get(DataSource, 1))],
         output=[dict(sensor=daily_report_sensor, source=db.session.get(DataSource, 1))],
         belief_time=tz.localize(datetime(2023, 12, 1)),
-        resolution=pd.Timedelta("1D"),
+        resolution=NominalDuration(days=1),
     )[0]["data"]
 
     assert result.event_starts[0] == pd.Timestamp(
         year=2023, month=10, day=29, tz="Europe/Amsterdam"
     )
+
+
+@pytest.mark.parametrize("day, n_hours", [("2023-03-26", 23), ("2023-10-29", 25)])
+def test_a_day_with_a_clock_change_holds_all_its_hours(day, n_hours):
+    """Between hours and calendar days, energy is summed over (or divided by) the hours the day really has, and power keeps its level."""
+    calendar_day, hour = NominalDuration(days=1), timedelta(hours=1)
+    midnights = pd.date_range(day, periods=2, tz="Europe/Amsterdam")
+    hours = pd.date_range(
+        midnights[0], midnights[1] + calendar_day, freq="1h", inclusive="left"
+    )
+    hourly = pd.Series(1.0, index=hours)
+
+    daily = AggregatorReporter._resample(hourly, calendar_day, hour, "kWh")
+    assert list(daily.index) == list(midnights)
+    assert daily.tolist() == [n_hours, 24]
+
+    # The timezone of the output sensor decides, whichever timezone the data is in
+    in_utc = hourly.tz_convert("UTC")
+    for timezone_name, exp_starts in (
+        ("Europe/Amsterdam", midnights),
+        (None, pd.date_range(in_utc.index[0].floor("D"), periods=3, freq="D")),
+    ):
+        daily_too = AggregatorReporter._resample(
+            in_utc, calendar_day, hour, "kWh", timezone=timezone_name
+        )
+        assert list(daily_too.index) == list(exp_starts)
+
+    for unit, exp_values in (("kWh", hourly), ("kW", daily.repeat([n_hours, 24]))):
+        again = AggregatorReporter._resample(daily, hour, calendar_day, unit)
+        assert list(again.index) == list(hours)
+        assert again.tolist() == pytest.approx(exp_values.tolist())
 
 
 def test_source_transition(setup_dummy_data, db):
@@ -322,6 +354,43 @@ def test_aggregate_a_pv_group(setup_pv_group, db):
     assert result[0]["data"]["event_value"].values == pytest.approx(0.55)
 
 
+def test_queue_a_pv_group_report_without_input_or_output(
+    setup_pv_group, db, app, clean_redis
+):
+    """A group report names neither input nor output, and is still queued as a job, on the group's own sensor (#2915)."""
+    _, pv_group, aggregate_sensor, _, _, _, _, _ = setup_pv_group
+
+    reporter = AggregatorReporter(config={"group": {"asset": pv_group.id}})
+    result = reporter.compute(
+        as_job=True,
+        start=datetime(2026, 6, 1, tzinfo=utc),
+        end=datetime(2026, 6, 2, tzinfo=utc),
+        belief_horizon=timedelta(0),
+    )
+
+    job = app.queues["reporting"].fetch_job(result["job_id"])
+    assert job.meta["sensor_id"] == aggregate_sensor.id
+
+
+def test_refuse_to_queue_a_report_without_input_or_group(
+    setup_pv_group, db, app, clean_redis
+):
+    """A report that names no input and no group reads from nowhere, so it is refused before a job is queued, rather than failing in the worker."""
+    _, _, aggregate_sensor, _, _, _, _, _ = setup_pv_group
+
+    reporter = AggregatorReporter()
+    with pytest.raises(ValidationError, match="no sensor to read from"):
+        reporter.compute(
+            as_job=True,
+            start=datetime(2026, 6, 1, tzinfo=utc),
+            end=datetime(2026, 6, 2, tzinfo=utc),
+            output=[dict(sensor=aggregate_sensor)],
+            belief_horizon=timedelta(0),
+        )
+
+    assert app.queues["reporting"].count == 0
+
+
 def test_group_leaves_out_the_weather_sensor(setup_pv_group, db):
     """The temperature sensor sits in the group's subtree but declares no membership, so it is not aggregated."""
     _, pv_group, _, _, _, temperature, _, _ = setup_pv_group
@@ -393,6 +462,43 @@ def test_group_membership_is_what_drives_the_report(
         belief_horizon=timedelta(0),
     )[0]["data"]
     assert result["event_value"].values == pytest.approx(0.15)
+
+
+def test_a_member_counts_for_its_share(setup_pv_group, db, restore_flex_models):
+    """A member of which only a share of its power counts towards the group adds that share, as in the group's schedule.
+
+    The roof (400 kW) counts for a quarter, next to the carport (150 kW) in full.
+    The shares are recorded on the report's data source, as another share gives another aggregate, and left out where every member counts in full.
+    """
+    _, pv_group, _, roof_power, carport_power, _, roof, _ = setup_pv_group
+
+    def report():
+        reporter = AggregatorReporter(config={"group": {"asset": pv_group.id}})
+        result = reporter.compute(
+            start=datetime(2026, 6, 1, tzinfo=utc),
+            end=datetime(2026, 6, 2, tzinfo=utc),
+            belief_horizon=timedelta(0),
+        )[0]["data"]
+        source = reporter.data_source
+        return result, source, source.attributes["data_generator"]["config"]
+
+    _, full_source, config = report()
+    assert "resolved-shares" not in config
+
+    restore_flex_models(roof)
+    roof.flex_model = {
+        "inflexible-production": {"sensor": roof_power.id},
+        "group": [{"asset": pv_group.id, "share": "1/4"}],
+    }
+    db.session.commit()
+
+    result, source, config = report()
+    assert result["event_value"].values == pytest.approx(0.1 + 0.15)
+    assert source.id != full_source.id
+    assert dict(zip(config["resolved-members"], config["resolved-shares"])) == {
+        roof_power.id: 0.25,
+        carport_power.id: 1,
+    }
 
 
 def test_energy_output_sums_over_a_longer_event(setup_pv_group, db, temp_assets):
@@ -2238,7 +2344,7 @@ def test_aggregator_resamples_to_calendar_days_across_dst():
     )
     daily = AggregatorReporter._resample(
         hourly,
-        resolution=timedelta(days=1),
+        resolution=NominalDuration(days=1),
         sensor_resolution=timedelta(hours=1),
         unit="kWh",
     )

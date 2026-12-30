@@ -37,6 +37,8 @@ def automation_script(
     has_children: bool = False,
     include_children: bool = True,
     can_change_monitoring: bool = True,
+    can_assign_run_user: bool = True,
+    user_account_id: int = 1,
 ) -> str:
     """Render inline JavaScript with representative registered automation types."""
     template = TEMPLATE.read_text()
@@ -55,11 +57,17 @@ def automation_script(
     # The page reads a configured value through a filter the app registers, so both are supplied here.
     environment.filters["naturalized_timedelta"] = naturaldelta
     script = environment.from_string(source).render(
-        asset={"id": 3, "child_assets": [object()] if has_children else []},
+        asset={
+            "id": 3,
+            "account_id": 1,
+            "owner": {"name": "Toy Account"},
+            "child_assets": [object()] if has_children else [],
+        },
         include_child_assets=include_children,
         user_can_manage_automations=can_manage,
         user_can_create_children=can_run,
         user_can_change_monitoring=can_change_monitoring,
+        user_can_assign_run_user=can_assign_run_user,
         automation_types={
             "forecasting": "Forecasts",
             "scheduling": "Schedules",
@@ -68,7 +76,7 @@ def automation_script(
         always_shown_automation_types=["forecasting", "scheduling"],
         plugin_automation_types=PLUGIN_AUTOMATION_TYPES,
         config={"FLEXMEASURES_JOB_TTL": timedelta(days=7)},
-        current_user={"id": 2},
+        current_user={"id": 2, "account_id": user_account_id},
     )
     # An unrendered value would reach the browser as a syntax error, which reads as every check failing at once.
     assert (
@@ -330,6 +338,30 @@ def test_the_asset_column_appears_only_when_the_listing_spans_several_assets(ass
         assert (
             wants is expected
         ), f"{label} should{'' if expected else ' not'} span several assets"
+
+
+def test_the_listing_shows_each_automations_id_first(assert_js):
+    """As the listings of assets, organisations and sensors do, the first column holds the ID, while the table still opens on the most recently created."""
+    scripts = {
+        "spanning": automation_script(
+            can_manage=True, can_run=True, has_children=True, include_children=True
+        ),
+        "childless": automation_script(can_manage=False, can_run=False),
+    }
+    for label, script in scripts.items():
+        assert_js(f"""
+            // Capture the options the page hands DataTables, instead of drawing the table.
+            let options = null;
+            window.$ = () => ({{ready: () => {{}}, DataTable: (given) => {{ options = given; }}}});
+            window.$.fn = {{dataTable: {{isDataTable: () => false}}}};
+            const page = new Function({json.dumps(script)} + "\\nreturn {{ makeAutomationsTable }};")();
+            page.makeAutomationsTable("forecasting", []);
+            eq("{label}: the first column is the ID", options.columns[0].data, "id");
+            eq("{label}: titled as on the other listings", options.columns[0].title, "ID");
+            check("{label}: and it can be sorted on", options.columns[0].orderable !== false, options.columns[0]);
+            eq("{label}: the table still opens on Created At, newest first",
+               [options.columns[options.order[0][0]].data, options.order[0][1]], ["created-at", "desc"]);
+            """)
 
 
 def automation_tabs_html(

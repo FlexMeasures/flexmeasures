@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from datetime import timedelta
+from datetime import datetime, timedelta
 from difflib import get_close_matches
 import numbers
 import pytz
 from pytz.exceptions import UnknownTimeZoneError
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
     from flexmeasures.data.models.data_sources import DataSource
@@ -30,6 +30,7 @@ import marshmallow.validate as validate
 from pandas.api.types import is_numeric_dtype
 from pint.errors import PintError
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 from werkzeug.datastructures import FileStorage
 from marshmallow.validate import Validator
 
@@ -51,7 +52,12 @@ from flexmeasures.data.schemas.utils import (
     convert_to_quantity,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.utils.time_utils import get_timezone
+from flexmeasures.utils.time_utils import (
+    floor_to_event_start,
+    floor_to_resolution,
+    get_timezone,
+    to_scheduling_resolution,
+)
 from flexmeasures.utils.bound_utils import (
     apply_bounds_to_values,
     bound_validation_errors,
@@ -65,9 +71,13 @@ from flexmeasures.utils.unit_utils import (
     is_currency_unit,
     is_energy_unit,
 )
-from flexmeasures.data.schemas.attributes import JSON, validate_special_attributes
+from flexmeasures.data.schemas.attributes import (
+    JSONObject,
+    validate_special_attributes,
+)
 from flexmeasures.data.schemas.times import (
     DurationField,
+    EventResolutionField,
     AwareDateTimeField,
     validate_storable_belief_time,
 )
@@ -91,7 +101,7 @@ class TimedEventSchema(Schema):
     def __init__(
         self,
         timezone: str | None = None,
-        event_resolution: timedelta | None = None,
+        event_resolution: timedelta | NominalDuration | None = None,
         value_validator: Validator | None = None,
         to_unit: str | None = None,
         default_src_unit: str | None = None,
@@ -104,6 +114,8 @@ class TimedEventSchema(Schema):
         :param timezone:  Optionally, set a timezone to be able to interpret nominal durations.
         """
         self.timezone = timezone
+        if event_resolution is not None:
+            event_resolution = to_scheduling_resolution(event_resolution)
         self.event_resolution = event_resolution
         self.value_validator = value_validator
         super().__init__(*args, **kwargs)
@@ -238,15 +250,18 @@ class SensorSchemaMixin(Schema):
     timezone = ma.auto_field(
         validate=timezone_validator,
         metadata=dict(
-            description="The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions.",
+            description="The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions. Days, months and years start at midnight in this timezone, also when data is resampled to them. The timezone of a sensor with a resolution of `P1D` (or in months or years) can no longer be changed once it has data.",
             example="Europe/Amsterdam",
             enum=pytz.common_timezones,
         ),
     )
-    event_resolution = DurationField(
+    event_resolution = EventResolutionField(
         required=True,
         metadata=dict(
-            description="The duration of events recorded by the sensor.",
+            description="The duration of events recorded by the sensor, in ISO 8601 duration format. "
+            "Calendar units differ from time: `P1D` is a day on the calendar of the sensor's timezone, which lasts 23 or 25 hours when the clock changes, "
+            "whereas `PT24H` always lasts 24 hours. Likewise, `P1M` is a calendar month and `P1Y` a calendar year. "
+            "Use `PT0M` for a sensor that records instantaneous values.",
             example="PT15M",
         ),
     )
@@ -256,7 +271,7 @@ class SensorSchemaMixin(Schema):
             description="Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/).",
         ),
     )
-    attributes = JSON(
+    attributes = JSONObject(
         required=False,
         metadata=dict(
             description=(
@@ -418,6 +433,11 @@ def sensor_reference_keys() -> frozenset[str]:
     )
 
 
+def flex_config_sensor_reference_keys() -> frozenset[str]:
+    """Every key that may sit next to a sensor in a flex-config: those of a sensor reference, and the ``share`` of a membership of a group (see GroupMembershipSchema)."""
+    return sensor_reference_keys() | {"share"}
+
+
 def is_unset_sensor_reference(value: Any) -> bool:
     """Whether a value is a sensor reference whose sensor was unset, which deleting the sensor leaves behind.
 
@@ -429,7 +449,7 @@ def is_unset_sensor_reference(value: Any) -> bool:
         isinstance(value, dict)
         and "sensor" in value
         and value["sensor"] is None
-        and set(value) <= sensor_reference_keys()
+        and set(value) <= flex_config_sensor_reference_keys()
     )
 
 
@@ -1080,6 +1100,8 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         belief_time = fields.pop("prior", None)
         if belief_time is None and not belief_time_measured_instantly:
             belief_time = pd.Timestamp.now("UTC")
+        # Looked up here, so that a database error is not reported as an error in a file
+        source = get_or_create_source(self.source_user or current_user)
 
         errors = {}
         for i, file in enumerate(files):
@@ -1087,7 +1109,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                 bdf = tb.read_csv(
                     file,
                     sensor,
-                    source=get_or_create_source(self.source_user or current_user),
+                    source=source,
                     belief_time=belief_time,
                     belief_horizon=(
                         pd.Timedelta(days=0) if belief_time_measured_instantly else None
@@ -1102,7 +1124,9 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                 from_unit = fields.get("unit", sensor.unit)
 
                 # Start to infer the event resolution
-                if len(bdf) == 1:
+                if len(bdf) == 1 or follow_the_calendar(
+                    bdf.event_starts, sensor.event_resolution
+                ):
                     bdf.event_resolution = sensor.event_resolution
                 elif len(bdf) == 2:
                     # Pandas cannot infer an event frequency, but we can (try)
@@ -1151,26 +1175,70 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                         )
                 dfs.append(bdf)
             except Exception as e:
-                error_message = (
-                    f"Invalid content in file: {file.filename}. Failed with: {str(e)}"
-                )
+                error_message = f"Invalid content in file: {file.filename}. Failed with: {describe_file_error(e)}"
                 current_app.logger.info(
                     f"Upload failed for sensor {sensor.id}. {error_message}"
                 )
-                errors[i] = error_message
+                errors[i] = [error_message]
         if errors:
-            raise ValidationError(errors)
+            raise ValidationError({"uploaded-files": errors})
         fields["data"] = dfs
         fields["filenames"] = [file.filename for file in files]
         return fields
 
 
-def floor_bdf_event_starts(
-    bdf: tb.BeliefsDataFrame, event_resolution: timedelta
-) -> tb.BeliefsDataFrame:
-    floored_event_starts = bdf.index.get_level_values("event_start").floor(
-        event_resolution
+def follow_the_calendar(
+    event_starts: pd.DatetimeIndex, resolution: timedelta | NominalDuration
+) -> bool:
+    """Whether most events start where the one before them ends, given a resolution with calendar units.
+
+    Such events are not evenly spaced in time, so we cannot infer their resolution from the time between them.
+    Gaps are fine as long as each event starts with a period of the calendar.
+    """
+    if not isinstance(resolution, NominalDuration):
+        return False
+    starts = pd.DatetimeIndex(event_starts).unique().sort_values()
+    follows_up = starts[:-1] + resolution == starts[1:]
+    if follows_up.all():
+        return True
+    if not resolution.months or follows_up.mean() <= 0.5:
+        return False
+    return all(
+        start == floor_to_event_start(start, resolution, str(starts.tz))
+        for start in starts
     )
+
+
+def describe_file_error(error: Exception) -> str:
+    """Say what is wrong with an uploaded file, for a user who cannot see our code.
+
+    >>> describe_file_error(ValueError("event values should be numeric"))
+    'event values should be numeric'
+    >>> describe_file_error(ValueError("No such time. You might want to try: passing `format`"))
+    'No such time.'
+    """
+    if isinstance(error, KeyError):
+        # The message of a KeyError may be just the name of the column
+        return (
+            "a column is missing. The file should have the columns event_start (times) and event_value (numbers), "
+            "separated by commas in case of a CSV file."
+        )
+    # Leave out the advice pandas gives to programmers
+    return str(error).split(" You might want to try:")[0]
+
+
+def floor_bdf_event_starts(
+    bdf: tb.BeliefsDataFrame, event_resolution: timedelta | NominalDuration
+) -> tb.BeliefsDataFrame:
+    event_starts = bdf.index.get_level_values("event_start")
+    if isinstance(event_resolution, NominalDuration):
+        floored_event_starts = event_starts.map(
+            lambda start: floor_to_event_start(
+                start, event_resolution, bdf.sensor.timezone
+            )
+        )
+    else:
+        floored_event_starts = floor_to_resolution(event_starts, event_resolution)
 
     new_index = pd.MultiIndex.from_arrays(
         [
@@ -1237,6 +1305,15 @@ class SensorReference:
     lower: Any = field(default=None)
     upper: Any = field(default=None)
     snap: dict = field(default_factory=dict)
+    #: Sources whose beliefs take precedence over what the source filters select, for the events they hold a belief about,
+    #: whether or not they pass those filters.
+    #: Not part of the schema, so not something a flex config can say:
+    #: FlexMeasures sets it, so that a schedule reads the nowcasts it recorded right before (see `let_scheduler_read_nowcasts`).
+    #: Only read for inflexible devices (see `get_power_values`).
+    overriding_sources: list[DataSource] | None = field(default=None)
+    #: Only the beliefs of the overriding sources formed at or after this moment take precedence: the nowcasts recorded right before the schedule.
+    #: An earlier nowcast does not, so that it never outweighs a forecast recorded since, on events the latest nowcast leaves out.
+    overriding_beliefs_after: datetime | None = field(default=None)
 
     @property
     def has_bounds(self) -> bool:
@@ -1479,9 +1556,23 @@ class InflexibleDeviceSchema(SensorReferenceSchema):
 
 
 class SensorIdOrReferenceField(fields.Raw):
-    """Field accepting either a sensor ID or a sensor reference, which may filter by source and carry cleaning bounds."""
+    """Field accepting either a sensor ID or a sensor reference, which may filter by source and carry cleaning bounds.
 
-    def __init__(self, *args, **kwargs):
+    :param reference_fields:    The fields of `SensorReferenceSchema` a reference may carry here, by their attribute names.
+                                By default, all of them.
+    :param always_reference:    If True, a bare sensor ID loads as a `SensorReference` too, and the field always dumps a reference,
+                                leaving out the source filters it does not set,
+                                so that a sensor is dumped the same way, however it was given.
+                                By default, a sensor given without source filters and bounds loads as a `Sensor`, and dumps as its ID.
+    """
+
+    def __init__(
+        self,
+        *args,
+        reference_fields: Sequence[str] | None = None,
+        always_reference: bool = False,
+        **kwargs,
+    ):
         metadata = dict(kwargs.pop("metadata", {}))
         metadata.setdefault(
             "oneOf",
@@ -1493,18 +1584,27 @@ class SensorIdOrReferenceField(fields.Raw):
         kwargs["metadata"] = metadata
         super().__init__(*args, **kwargs)
         self.sensor_id_field = SensorIdField()
-        self.sensor_reference_schema = SensorReferenceSchema()
+        self.sensor_reference_schema = SensorReferenceSchema(only=reference_fields)
+        self.always_reference = always_reference
 
     def _deserialize(
         self, value: Any, attr, data, **kwargs
     ) -> Sensor | SensorReference:
         if not isinstance(value, dict):
-            return self.sensor_id_field.deserialize(value, attr, data, **kwargs)
+            sensor = self.sensor_id_field.deserialize(value, attr, data, **kwargs)
+            return SensorReference(sensor=sensor) if self.always_reference else sensor
 
-        sensor_reference = self.sensor_reference_schema.load(value)
+        try:
+            sensor_reference = self.sensor_reference_schema.load(value)
+        except ValidationError as error:
+            # Pass on the messages only: marshmallow would keep the fields that did load as this field's value,
+            # and hand that dict to the validators of this field, which expect a sensor or a sensor reference.
+            raise ValidationError(error.messages) from error
         # A bare sensor is enough unless the reference asks for filtering or cleaning.
-        if SENSOR_REFERENCE_SOURCE_FILTER_KEYS.isdisjoint(value) and not _sets_bounds(
-            value
+        if (
+            not self.always_reference
+            and SENSOR_REFERENCE_SOURCE_FILTER_KEYS.isdisjoint(value)
+            and not _sets_bounds(value)
         ):
             return sensor_reference["sensor"]
         return SensorReference(**sensor_reference)
@@ -1512,6 +1612,15 @@ class SensorIdOrReferenceField(fields.Raw):
     def _serialize(
         self, value: Sensor | SensorReference, attr, obj, **kwargs
     ) -> int | dict[str, Any]:
+        if self.always_reference:
+            if isinstance(value, Sensor):
+                value = SensorReference(sensor=value)
+            # A filter that is not set is left out, so that a reference without filters is dumped as when it was given as a bare ID.
+            return {
+                key: item
+                for key, item in self.sensor_reference_schema.dump(value).items()
+                if item is not None
+            }
         if isinstance(value, SensorReference):
             return self.sensor_reference_schema.dump(value)
         return self.sensor_id_field._serialize(value, attr, obj, **kwargs)

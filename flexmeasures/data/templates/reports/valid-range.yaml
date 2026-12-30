@@ -20,23 +20,23 @@ form:
     - parameters.input[0].sensor
     - parameters.output[0].sensor
 config:
-  required_input:
+  required-input:
     - name: measurements
-  required_output:
+  required-output:
     - name: valid
   transformations:
     # The lowest valid value, in the unit of the input sensor; values below it are left out.
-    - df_input: measurements
-      df_output: above-lower
+    - df-input: measurements
+      df-output: above-lower
       method: ge
       args: [FILL_IN]
     # The highest valid value, in the unit of the input sensor; values above it are left out.
-    - df_input: measurements
-      df_output: below-upper
+    - df-input: measurements
+      df-output: below-upper
       method: le
       args: [FILL_IN]
-    - df_input: measurements
-      df_output: valid
+    - df-input: measurements
+      df-output: valid
       method: where
       args: ["@above-lower"]
     - method: where

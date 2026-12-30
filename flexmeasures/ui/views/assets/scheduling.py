@@ -7,18 +7,19 @@ from zoneinfo import ZoneInfo
 from flask import url_for
 from marshmallow import ValidationError
 from sqlalchemy import or_, select
+from timely_beliefs.utils import add_resolution
 from flask_security import current_user
 
 from flexmeasures.data import db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Account
 from flexmeasures.data.models.planning.storage import (
     nearest_soc_belief,
     soc_lookup_radius,
     storage_asset_types,
 )
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.queries.utils import event_end
 from flexmeasures.data.schemas.units import QuantityField
 from flexmeasures.ui.utils.auth_utils import user_can_access
 from flexmeasures.utils.time_utils import server_now
@@ -46,7 +47,11 @@ def last_price_end(sensor, start_time, end_time, belief_time):
     )
     if beliefs.empty:
         return None
-    return beliefs.index.get_level_values("event_start").max() + resolution
+    return add_resolution(
+        beliefs.index.get_level_values("event_start").max(),
+        resolution,
+        sensor.timezone,
+    )
 
 
 def price_option(sensor, start_time, end_time, belief_time):
@@ -66,10 +71,9 @@ def readable_price_candidates(start_time, end_time):
     """Filter price candidates by readable organisation and event window in SQL."""
     account_ids = [current_user.account_id]
     if current_user.has_role("consultant"):
-        client_ids = select(Account.id).where(
-            Account.consultancy_account_id == current_user.account_id
+        account_ids.extend(
+            client.id for client in current_user.account.get_all_client_accounts()
         )
-        account_ids.extend(db.session.scalars(client_ids).all())
     scope = or_(
         GenericAsset.account_id.in_(account_ids), GenericAsset.account_id.is_(None)
     )
@@ -94,7 +98,7 @@ def readable_price_candidates(start_time, end_time):
             scope,
             Sensor.unit.in_(price_units),
             TimedBelief.event_start < end_time,
-            TimedBelief.event_start + Sensor.event_resolution > start_time,
+            event_end(TimedBelief.event_start, Sensor) > start_time,
         )
         .distinct()
     )

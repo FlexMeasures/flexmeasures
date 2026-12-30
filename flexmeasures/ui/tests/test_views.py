@@ -1,4 +1,5 @@
 from flask import url_for
+from flask_login import current_user
 
 from flexmeasures.ui.tests.utils import logout
 
@@ -43,7 +44,7 @@ def test_assets_responds(client, requests_mock, as_prosumer_user1):
     )
     assets_page = client.get(url_for("AssetCrudUI:index"), follow_redirects=True)
     assert assets_page.status_code == 200
-    assert b"Asset overview" in assets_page.data
+    assert b'<h2 class="fm-listing-title">Assets</h2>' in assets_page.data
 
 
 def test_logout(client, as_prosumer_user1):
@@ -160,3 +161,19 @@ def test_dashboard_keeps_group_names_out_of_layer_control_script(
         db.session.delete(asset)
         db.session.delete(account)
         db.session.commit()
+
+
+def test_menu_names_a_members_own_organisation(client, as_prosumer_user1):
+    """A user who sees only their own organisation finds it in the menu under its name."""
+    page = client.get(url_for("AssetCrudUI:index"), follow_redirects=True).data.decode()
+    own = current_user.account
+    assert f'href="/accounts/{own.id}"' in page
+    assert own.name in page
+    assert "My Organisation" not in page
+    assert "My Account" not in page
+
+
+def test_menu_lists_organisations_for_admins(client, as_admin):
+    page = client.get(url_for("AssetCrudUI:index"), follow_redirects=True).data.decode()
+    assert 'href="/accounts"' in page
+    assert "Organisations" in page

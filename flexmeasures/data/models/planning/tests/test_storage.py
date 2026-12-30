@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 import pytz
@@ -7,6 +8,7 @@ import pytest
 import numpy as np
 from marshmallow import ValidationError
 import pandas as pd
+from timely_beliefs import NominalDuration
 
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.planning import Scheduler
@@ -18,6 +20,7 @@ from flexmeasures.data.models.planning.soc_projection import (
 )
 from flexmeasures.data.models.planning.storage import (
     StorageScheduler,
+    duration_of_events_around,
     validate_power_constraints,
 )
 from flexmeasures.data.models.planning.utils import initialize_df, initialize_index
@@ -1993,6 +1996,42 @@ def test_deserialize_storage_soc_at_start_rejects_stale_state_of_charge_sensor(
         scheduler.deserialize_config()
 
 
+@pytest.mark.parametrize(
+    "capacities",
+    [
+        {"consumption-capacity": "0 kW", "production-capacity": "0 kW"},
+        {"power-capacity": "0 kW"},
+    ],
+)
+def test_deserialize_storage_soc_at_start_accepts_no_recent_state_of_charge_when_idle(
+    add_charging_station_assets, setup_markets, capacities
+):
+    """A device pinned at zero power throughout the schedule needs no recent state-of-charge reading, and gets no stock constraints."""
+    start = pd.Timestamp("2015-01-01T06:00:00+01:00")
+    end = start + timedelta(hours=12)
+    charging_station = add_charging_station_assets["Test charging station"]
+    power_sensor = next(s for s in charging_station.sensors if s.name == "power")
+    soc_sensor = add_charging_station_assets["uni-soc"]
+
+    scheduler = StorageScheduler(
+        power_sensor,
+        start,
+        end,
+        power_sensor.event_resolution,
+        flex_model={
+            "state-of-charge": {"sensor": soc_sensor.id},
+            "soc-min": "0 MWh",
+            "soc-max": "5 MWh",
+            **capacities,
+        },
+        flex_context={"consumption-price": {"sensor": setup_markets["epex_da"].id}},
+    )
+
+    scheduler.deserialize_config()
+
+    assert scheduler.flex_model.get("soc_at_start") is None
+
+
 def test_deserialize_storage_soc_at_start_rejects_missing_state_of_charge_sensor(
     add_charging_station_assets, setup_markets
 ):
@@ -2850,6 +2889,153 @@ def test_multi_device_validation_survives_stockless_device(add_battery_assets, d
 
     with pytest.raises(ValueError, match="Constraint validation"):
         scheduler.compute()
+
+
+def test_multi_device_accepts_state_of_charge_time_series(add_battery_assets, db):
+    """A device in a multi-device flex-model may give its state of charge as a time series.
+
+    This used to crash with ``AttributeError: 'list' object has no attribute 'get'``,
+    because only a sensor reference (a dict) has a ``sensor`` key.
+    The first device has to reach 1 MWh by the end of the day, without losses,
+    so it charges exactly what its state of charge at the start (0.5 MWh) lacks.
+    """
+    template = add_battery_assets["Test battery"]
+    asset = GenericAsset(
+        name="Test soc time series site",
+        generic_asset_type=template.generic_asset_type,
+        owner=template.owner,
+    )
+    sensors = [
+        Sensor(
+            name=f"power {i}",
+            generic_asset=asset,
+            event_resolution=timedelta(minutes=15),
+            unit="MW",
+        )
+        for i in range(2)
+    ]
+    db.session.add_all([asset, *sensors])
+    db.session.flush()
+    tz = pytz.timezone("Europe/Amsterdam")
+    start = tz.localize(datetime(2015, 1, 1))
+    end = tz.localize(datetime(2015, 1, 2))
+
+    scheduler = StorageScheduler(
+        asset,
+        start,
+        end,
+        timedelta(minutes=15),
+        flex_model=[
+            {
+                "sensor": sensors[0].id,
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "power-capacity": "0.04 MW",
+                "charging-efficiency": "100%",
+                "storage-efficiency": "100%",
+                "state-of-charge": [
+                    {
+                        "start": "2015-01-01T00:00:00+01:00",
+                        "end": "2015-01-01T00:00:00+01:00",
+                        "value": "0.5 MWh",
+                    }
+                ],
+                "soc-targets": [
+                    {
+                        "start": "2015-01-02T00:00:00+01:00",
+                        "end": "2015-01-02T00:00:00+01:00",
+                        "value": "1 MWh",
+                    }
+                ],
+            },
+            {
+                "sensor": sensors[1].id,
+                "soc-at-start": "0 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "power-capacity": "0.04 MW",
+            },
+        ],
+        flex_context={
+            "consumption-price": "10 EUR/MWh",
+            "production-price": "5 EUR/MWh",
+            "site-power-capacity": "2 MW",
+        },
+        return_multiple=True,
+    )
+
+    results = scheduler.compute()
+
+    for sensor in sensors:
+        schedule = _storage_schedule_for_sensor(results, sensor)
+        assert len(schedule) == 96
+    # The time series sets the first device's state of charge at the start (0.5 MWh),
+    # so it charges the other 0.5 MWh (in MW per quarter-hour) to reach its 1 MWh target.
+    charged_mwh = _storage_schedule_for_sensor(results, sensors[0]).sum() / 4
+    assert charged_mwh == pytest.approx(0.5)
+
+
+def test_multi_device_accepts_state_of_charge_time_series_on_stock_only_entry(
+    add_battery_assets, db
+):
+    """An entry without a power sensor may give its state of charge as a time series, too.
+
+    Finding the entry's asset used to crash with
+    ``TypeError: list indices must be integers or slices, not str``,
+    because only a sensor reference (a dict) points to an asset.
+    """
+    template = add_battery_assets["Test battery"]
+    asset = GenericAsset(
+        name="Test soc time series stock-only site",
+        generic_asset_type=template.generic_asset_type,
+        owner=template.owner,
+    )
+    sensor = Sensor(
+        name="power",
+        generic_asset=asset,
+        event_resolution=timedelta(minutes=15),
+        unit="MW",
+    )
+    db.session.add_all([asset, sensor])
+    db.session.flush()
+    tz = pytz.timezone("Europe/Amsterdam")
+
+    scheduler = StorageScheduler(
+        asset,
+        tz.localize(datetime(2015, 1, 1)),
+        tz.localize(datetime(2015, 1, 2)),
+        timedelta(minutes=15),
+        flex_model=[
+            {
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "state-of-charge": [
+                    {
+                        "start": "2015-01-01T00:00:00+01:00",
+                        "end": "2015-01-01T00:00:00+01:00",
+                        "value": "0.5 MWh",
+                    }
+                ],
+            },
+            {
+                "sensor": sensor.id,
+                "soc-at-start": "0 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "1 MWh",
+                "power-capacity": "0.04 MW",
+            },
+        ],
+        flex_context={
+            "consumption-price": "10 EUR/MWh",
+            "production-price": "5 EUR/MWh",
+            "site-power-capacity": "2 MW",
+        },
+        return_multiple=True,
+    )
+
+    results = scheduler.compute()
+
+    assert len(_storage_schedule_for_sensor(results, sensor)) == 96
 
 
 def _evse_power_sensor(db, asset, resolution, name):
@@ -3775,3 +3961,19 @@ def test_top_level_fields_count_for_the_listed_electricity_context(
     assert costs["electricity any consumption breach"] == pytest.approx(
         expected_cost, rel=1e-3
     )
+
+
+def test_energy_scheduled_per_calendar_day():
+    """Power scheduled per hour turns into the energy per day by the length of the day that each hour falls in."""
+    sensor = SimpleNamespace(
+        event_resolution=NominalDuration(days=1), timezone="Europe/Amsterdam"
+    )
+    schedule = pd.Series(
+        1.0,
+        index=pd.date_range("2026-03-28T23:00Z", "2026-03-30T22:00Z", freq="1h"),
+    )
+    hours = duration_of_events_around(schedule, sensor) / pd.Timedelta(hours=1)
+    # From midnight to midnight: the day the clocks go forward, and the next one
+    assert hours.tolist() == [23] * 23 + [24] * 25
+    sensor.event_resolution = timedelta(hours=24)
+    assert duration_of_events_around(schedule, sensor) == timedelta(hours=24)

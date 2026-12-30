@@ -440,7 +440,10 @@ def test_a_failed_schedule_run_is_reported_by_monitoring(
     clean_scheduling_redis,
     monkeypatch,
 ):
-    """A schedule run whose job failed on the worker shows up in the host's monitoring digest, with the job's error."""
+    """A schedule run whose job failed on the worker shows up in the monitoring digests, with the job's error.
+
+    The host digest lists it, and so does the digest of the asset organisation's account admin, who is subscribed to their own organisation by default.
+    """
     from flexmeasures.cli.monitor import monitor_automations
     from flexmeasures.data.services import scheduling
     from flexmeasures.data.services.automations import (
@@ -469,11 +472,17 @@ def test_a_failed_schedule_run_is_reported_by_monitoring(
         )
 
     assert result.exit_code == 0, result.output
-    assert len(outbox) == 1
-    body = outbox[0].body
-    assert f"Automation {automation.id} 'Nightly schedules' (scheduling)" in body
-    assert "failed once (execution failed: 1)" in body
-    assert "last error: ValueError: The database is read-only today." in body
+    assert len(outbox) == 2
+    host_digest = next(message for message in outbox if message.bcc)
+    admin_digest = next(
+        message
+        for message in outbox
+        if message.recipients == ["test_prosumer_user_2@seita.nl"]
+    )
+    for body in (host_digest.body, admin_digest.body):
+        assert f"Automation {automation.id} 'Nightly schedules' (scheduling)" in body
+        assert "failed once (execution failed: 1)" in body
+        assert "last error: ValueError: The database is read-only today." in body
 
 
 def test_a_schedule_job_queued_outside_a_run_is_not_recorded(
