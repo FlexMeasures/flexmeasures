@@ -173,14 +173,25 @@ def get_test_schema(app: Flask, request: pytest.FixtureRequest) -> SQLAlchemy:
 
 @pytest.fixture(scope="module")
 def db(app, request):
-    """Empty test db per module."""
+    """Empty test db (and Redis) per module."""
+    empty_test_redis(app)
     return truncate_test_db(get_test_schema(app, request))
 
 
 @pytest.fixture(scope="function")
 def fresh_db(app, request):
-    """Empty test db per function."""
+    """Empty test db (and Redis) per function."""
+    empty_test_redis(app)
     return truncate_test_db(get_test_schema(app, request))
+
+
+def empty_test_redis(app: Flask):
+    """Forget the jobs of earlier tests, whenever the test database starts from blank.
+
+    Emptying the database restarts its ids, so jobs indexed under, say, an earlier sensor 1 would otherwise show up as jobs of the new sensor 1.
+    The Redis of a testing app is a fake one, which lives in the memory of the test process.
+    """
+    app.redis_connection.flushdb()
 
 
 def truncate_test_db(_db: SQLAlchemy) -> SQLAlchemy:
