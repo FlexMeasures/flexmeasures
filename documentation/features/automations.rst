@@ -481,10 +481,10 @@ A dispatch that keeps failing usually fails for a reason no retry fixes, such as
 and the run's record says what went wrong on each attempt.
 An automation can set both itself (see :ref:`automation_retry_settings`).
 
-The runs of the built-in automation types are retried this way, and those of a plugin's type if its plugin declares that safe (see :ref:`plugin_automation_types`).
-A plugin that queues its jobs in a way of its own, rather than leaving that to FlexMeasures, does not, as a second attempt could queue the same work twice.
-Neither are the runs of a type whose plugin is no longer installed.
-Each names its jobs after the run it belongs to, rather than letting them take a fresh identity on every dispatch,
+The runs of the built-in automation types are retried this way, and those of a plugin's type if its plugin declares that safe with ``safe_to_requeue=True`` (see :ref:`plugin_automation_types`).
+A plugin that queues its jobs in a way of its own, rather than leaving that to FlexMeasures, should only declare that if a second attempt cannot queue the same work twice.
+The runs of a type whose plugin is no longer installed are not retried.
+FlexMeasures names each job after the run it belongs to, rather than letting them take a fresh identity on every dispatch,
 which is what lets a second attempt tell the jobs the first one queued from the ones it still owes:
 a schedule run that queued two of its three devices queues the third, and schedules no device twice.
 A schedule start the automation left to the run time is resolved on the first attempt and stored with the run's parameters,
@@ -557,7 +557,8 @@ Each automation has four settings for this, in the API, in ``flexmeasures add au
      - growing
      - How long to wait between two tries to queue a run's jobs. By default, the wait grows after each try: none after the first, then 1, 2, 4 minutes, and so on, up to an hour.
 
-``max-dispatch-attempts`` and ``dispatch-retry-delay`` apply to a plugin's type that declares its runs safe to queue again, also when it does not declare its jobs safe to retry, as queueing a run again never queues a job twice.
+An automation of a plugin's type can only set these if the plugin declares that safe, separately for each pair (see :ref:`plugin_automation_types`):
+``max-job-retries`` and ``job-retry-delay`` with ``safe_to_retry=True``, and ``max-dispatch-attempts`` and ``dispatch-retry-delay`` with ``safe_to_requeue=True``.
 
 A delay that is set is waited before every retry, so that ``PT10M`` retries at least 10 minutes apart.
 In ``flexmeasures edit automation``, pass ``default`` to put a setting back to its default.

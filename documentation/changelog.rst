@@ -187,7 +187,7 @@ v1.2.0 | December 18, 2026
              - The configs stored on the data sources of ``PandasReporter`` and ``ProfitOrLossReporter`` reports are respelled in kebab-case, so these reporters keep recording under the same data source.
                Where that makes two data sources identical (for instance, when a reporter already ran on the new code before the upgrade), they are merged as in the upgrade to v1.1: the one that recorded most recently keeps its ID, and the upgrade prints which data source was merged into which.
                Afterwards, ``flexmeasures jobs check-source-references`` lists report jobs still waiting in Redis that refer to a merged data source.
-             - The runs of report automations and plugin automations are now also queued again when queueing them failed, so the ones that failed before the upgrade have their attempts counted as used up, and are left as they are.
+             - The runs of report automations, and of plugin automations whose plugin declares that safe, are now also queued again when queueing them failed, so the ones that failed before the upgrade have their attempts counted as used up, and are left as they are.
 
 .. important:: **What to do**
 
