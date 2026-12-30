@@ -491,6 +491,7 @@ A few things to note:
 - The handler's ``queue`` must be one of ``forecasting``, ``scheduling``, ``ingestion`` or ``reporting``.
 - ``safe_to_retry=True`` declares that a job of this type can be run again after it failed, also when it failed halfway,
   which lets its automations set ``max-job-retries`` (see :ref:`automation_retry_settings`).
+  A job that lost its worker or a connection is then retried even if its automation sets no retries.
   Leave it out (it is off by default) for a generator that does more than return results, such as one that sends a command to a device,
   as running it again could send that command twice.
 - ``safe_to_requeue=True`` declares that a run of this type can be queued again after queueing it failed,

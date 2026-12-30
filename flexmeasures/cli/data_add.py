@@ -1982,6 +1982,7 @@ def add_forecast(  # noqa: C901
     default=0,
     show_default=True,
     help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
+    " A job that lost its worker, or its connection to the database or Redis, is retried once or twice in any case."
     " An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
 )
 @click.option(

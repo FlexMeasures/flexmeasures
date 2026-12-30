@@ -61,7 +61,8 @@ RETRY_SETTING_DESCRIPTIONS = {
     " Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour."
     " An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
     "max_job_retries": "How often a failed job of a scheduled run is queued again, before the run counts as failed"
-    f" (0 to {MAX_JOB_RETRIES}). Defaults to 0, which does not retry failed jobs."
+    f" (0 to {MAX_JOB_RETRIES}). Defaults to 0, which does not retry jobs that failed by themselves."
+    " A job that lost its worker is retried once in any case, and one that lost its connection to the database or Redis twice."
     " Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due."
     " An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
     "job_retry_delay": "How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day, such as PT10M."

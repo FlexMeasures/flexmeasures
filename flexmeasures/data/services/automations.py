@@ -53,6 +53,7 @@ from flexmeasures.auth.loaders import (
     OUTPUT_SENSOR_FIELDS as SHARED_OUTPUT_SENSOR_FIELDS,
 )
 from flexmeasures.data.models.data_sources import DataSource
+from flexmeasures.data.models.planning.exceptions import UpstreamSchedulingFailure
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.sensors import SensorReference
 from flexmeasures.data.schemas.times import ResolutionField
@@ -66,6 +67,11 @@ from flexmeasures.data.services.automation_status import (
     note_dispatch_queued,
     note_run_executed_and_commit,
     refresh_automation_status,
+)
+from flexmeasures.data.services.platform_failures import (
+    LOST_WORKER,
+    max_retries_after_platform_failure,
+    name_error_type,
 )
 from flexmeasures.data.services.report_templates import refuse_unfilled_placeholders
 from flexmeasures.data.services.utils import failed_job_reason
@@ -1333,6 +1339,19 @@ def retries_failed_jobs(automation_type: str) -> bool:
     return handler is not None and handler.safe_to_retry
 
 
+def _max_job_retries_after_failure(job: AutomationRunJob) -> int:
+    """How often a failed job may be retried, given the error it failed on.
+
+    The automation's ``max_job_retries`` is about the failures of the job itself.
+    A job that failed because of the platform, such as a lost worker, is retried in any case (see `max_retries_after_platform_failure`).
+    All retries of a job share one count, whatever it failed on.
+    """
+    return max(
+        job.run.automation.max_job_retries,
+        max_retries_after_platform_failure(job.last_error_type, job.last_error_message),
+    )
+
+
 def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
     """Say why the failed jobs of this run are not (or no longer) retried, or return None if they may be.
 
@@ -1340,12 +1359,27 @@ def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
     Retries stop once the automation's next run is due, as that run computes the same results anew,
     and a schedule computed for an older run must not overwrite a newer one.
     They also stop once the automation is deactivated.
+    How often a job may be retried depends on the error it failed on (see `_max_job_retries_after_failure`).
     """
     automation = run.automation
+    statuses = {job.logical_job_key: job.status for job in run.job_intents}
+    # A job that failed for an earlier one waits for that one, so it is the earlier one that decides.
+    # The failure of the earlier one may still have to be recorded, as a job that lost its worker or the database cannot do so itself:
+    # the runner records it on its next tick, and until then nothing is decided.
+    failed = [
+        job
+        for job in run.job_intents
+        if job.status == "failed"
+        and not (
+            job.last_error_type == UpstreamSchedulingFailure.__name__
+            and any(statuses.get(key) != "succeeded" for key in job.depends_on or [])
+        )
+    ]
+    max_retries = {job: _max_job_retries_after_failure(job) for job in failed}
     if (
         run.trigger != "schedule"
         or not retries_failed_jobs(run.automation_type)
-        or automation.max_job_retries <= 0
+        or 0 in max_retries.values()
     ):
         return "its automation does not retry failed jobs"
     if not automation.active:
@@ -1356,9 +1390,9 @@ def _job_retries_end_reason(run: AutomationRun, now: datetime) -> str | None:
         return "its automation's recurrence does not say when its next run is due"
     if next_run <= floor_to_minute(now):
         return "its automation's next run is due"
-    failed = [job for job in run.job_intents if job.status == "failed"]
-    if any(job.retry_count >= automation.max_job_retries for job in failed):
-        return f"a job failed after {pluralize('retry', automation.max_job_retries, include_count=True)}, the most its automation allows"
+    for job, most in max_retries.items():
+        if job.retry_count >= most:
+            return f"a job failed after {pluralize('retry', job.retry_count, include_count=True)}, and may be retried {pluralize('time', most, include_count=True)} at most"
     return None
 
 
@@ -1396,10 +1430,15 @@ def _fetch_rq_job(job: AutomationRunJob) -> Job:
     )
 
 
-def _mark_job_retried(job: AutomationRunJob) -> None:
-    """Record on a job of a run that it was put back in its queue (not committed yet)."""
+def _mark_job_retried(job: AutomationRunJob, waits: bool = False) -> None:
+    """Record on a job of a run that it was put back in its queue (not committed yet).
+
+    :param waits:   whether the job waits for another job that is retried.
+                    If it only failed because that one did, this counts as none of its own retries.
+    """
+    if not (waits and job.last_error_type == UpstreamSchedulingFailure.__name__):
+        job.retry_count += 1
     job.status = "queued"
-    job.retry_count += 1
     job.retry_due_at = None
     job.started_at = None
     job.finished_at = None
@@ -1462,8 +1501,9 @@ def _requeue_failed_job(
     rq_job.meta.pop("exception", None)
     rq_job.save_meta()
     queue.failed_job_registry.requeue(rq_job)
-    for retried in (job, *dependents):
-        _mark_job_retried(retried)
+    _mark_job_retried(job)
+    for dependent in dependents:
+        _mark_job_retried(dependent, waits=True)
     return True
 
 
@@ -1559,7 +1599,7 @@ def _end_job_retries(run: AutomationRun, now: datetime) -> None:
 def retry_failed_automation_jobs(now: datetime | None = None) -> None:
     """Queue again the failed jobs of automation runs that are due for a retry, or give up on them once their retries ended.
 
-    An automation retries a failed job up to its ``max_job_retries``, waiting its ``job_retry_delay`` before each retry,
+    An automation retries a failed job up to its ``max_job_retries``, or a few times in any case if the platform failed it, waiting its ``job_retry_delay`` before each retry,
     and only until its next run is due (see `_job_retries_end_reason`).
     Only the failed jobs and the jobs that failed because of them are queued again; jobs that succeeded are not run twice.
     The jobs that failed because of an earlier job wait for it again, and RQ queues them once it succeeded.
@@ -1681,7 +1721,7 @@ def record_automation_job_failed(
     _record_automation_job_failure(
         run_id,
         logical_job_key,
-        error.__class__.__name__,
+        name_error_type(type(error)),
         str(error),
         keeps_run_error=getattr(error, "reports_an_earlier_failure", False),
     )
@@ -1878,13 +1918,17 @@ def record_automation_run_without_jobs(run_id: int) -> None:
 def _error_of_failed_job(job: Job) -> tuple[str | None, str]:
     """Return the type and message of the error a job already failed on, which its queue's exception handler stored (see `store_job_exception`).
 
-    A job that failed without such a summary is described as well as its traceback allows, without a type.
+    A job that failed without such a summary is described as well as its traceback allows, without a type,
+    unless RQ found that its worker disappeared, which it only says in that traceback (see `StartedJobRegistry.cleanup`).
     """
     # The job was handed over when it was queued, before the worker stored anything on it.
     exception = job.get_meta(refresh=True).get("exception")
     if isinstance(exception, dict) and exception.get("type"):
         return exception["type"], exception.get("message", "")
-    return None, failed_job_reason(job) or "unknown error"
+    reason = failed_job_reason(job) or "unknown error"
+    if f"due to {LOST_WORKER}" in reason:
+        return LOST_WORKER, "The worker running the job disappeared."
+    return None, reason
 
 
 def record_outcome_on_automation_run(job_function):
@@ -4261,8 +4305,13 @@ def describe_retry_settings(automation: Automation) -> tuple[str, str]:
         dispatch = f"up to {attempts}, waiting longer after each"
     else:
         dispatch = f"up to {attempts}, {humanize.naturaldelta(automation.dispatch_retry_delay)} apart"
-    if automation.max_job_retries <= 0 or not retries_failed_jobs(automation.type):
+    if not retries_failed_jobs(automation.type):
         return dispatch, "not retried"
+    if automation.max_job_retries <= 0:
+        return (
+            dispatch,
+            "only retried after losing its worker or a connection, until the next run is due",
+        )
     retries = pluralize("retry", automation.max_job_retries, include_count=True)
     return (
         dispatch,

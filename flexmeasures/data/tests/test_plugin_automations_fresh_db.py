@@ -677,6 +677,38 @@ def test_a_plugin_type_does_not_retry_unless_it_declares_that_safe(
     assert run.job_intents[0].retry_due_at is None
 
 
+@pytest.mark.parametrize("safe_to_retry", [True, False])
+def test_a_plugin_job_that_lost_its_worker_is_only_retried_if_its_type_declares_that_safe(
+    fresh_db, app, ingestion_plugin, ingestion_assets, freeze_server_now, safe_to_retry
+):
+    """A worker may disappear halfway through a job, so a type that did not declare its jobs safe to retry is not retried even then."""
+    from datetime import datetime, timezone
+
+    from rq.exceptions import AbandonedJobError
+
+    from flexmeasures.data.models.automations import AutomationRun
+    from flexmeasures.data.services.automations import record_automation_job_failed
+
+    freeze_server_now(datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc))
+    app.automation_handlers["mock-ingestion"] = replace(
+        app.automation_handlers["mock-ingestion"], safe_to_retry=safe_to_retry
+    )
+    root, sensors = ingestion_assets
+    automation = make_automation(fresh_db, root, sensors[0], parameters={"value": 3})
+    assert automation.max_job_retries == 0
+    run = _claimed_run(fresh_db, automation)
+    run_id = run.id
+    run_automation(automation, automation_run=run)
+
+    record_automation_job_failed(
+        run_id, run.job_intents[0].logical_job_key, AbandonedJobError()
+    )
+
+    run = fresh_db.session.get(AutomationRun, run_id)
+    assert run.execution_state == ("running" if safe_to_retry else "failed")
+    assert (run.job_intents[0].retry_due_at is not None) == safe_to_retry
+
+
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_a_job_that_ended_before_it_was_recorded_as_queued_keeps_its_outcome(
     fresh_db, app, ingestion_plugin, ingestion_assets, monkeypatch, outcome

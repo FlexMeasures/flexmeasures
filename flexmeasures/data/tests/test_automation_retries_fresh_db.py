@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import psycopg
 import pytest
 from rq import SimpleWorker
 from rq.job import Job, JobStatus
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.models.automations import (
@@ -376,7 +378,9 @@ def test_a_job_that_failed_for_an_earlier_one_runs_once_that_one_succeeded(
     queue = app.queues["scheduling"]
     fresh_db.session.refresh(jobs["device-1"])
     fresh_db.session.refresh(jobs["device-2"])
-    assert jobs["device-1"].retry_count == jobs["device-2"].retry_count == 1
+    assert jobs["device-1"].retry_count == 1
+    # device-2 never ran, so it keeps all of its own retries.
+    assert jobs["device-2"].retry_count == 0
     assert _rq_status(app, jobs["device-1"]) == "queued"
     assert (
         _rq_status(app, jobs["device-2"]) == "deferred"
@@ -665,3 +669,214 @@ def test_a_type_whose_plugin_is_missing_is_not_retried(app, fresh_db):
     validate_retry_settings(
         "gone-plugin", {"max_job_retries": 0, "max_dispatch_attempts": None}
     )
+
+
+@pytest.fixture()
+def forecast_automation_without_retries(
+    app, fresh_db, clean_redis, setup_fresh_test_forecast_data, freeze_server_now
+):
+    """A forecast automation that sets no retries, so that only failures of the platform are retried."""
+    return _add_forecast_automation(
+        app, fresh_db, setup_fresh_test_forecast_data["solar-sensor"], freeze_server_now
+    )
+
+
+def _deadlock() -> DBAPIError:
+    return DBAPIError.instance(
+        "INSERT",
+        {},
+        psycopg.errors.DeadlockDetected("deadlock detected"),
+        psycopg.Error,
+    )
+
+
+def _lose_worker_of(app, intent: AutomationRunJob) -> None:
+    """Leave a job as a worker does that disappeared while running it: started, with a heartbeat that lapsed long ago."""
+    from flexmeasures.data.services.automations import record_automation_job_started
+
+    record_automation_job_started(intent.run_id, intent.logical_job_key)
+    queue = app.queues[intent.queue]
+    queue.remove(intent.rq_job_id)
+    queue.fetch_job(intent.rq_job_id).set_status(JobStatus.STARTED)
+    app.redis_connection.zadd(
+        queue.started_job_registry.key, {f"{intent.rq_job_id}:execution": 1}
+    )
+
+
+def test_a_job_that_lost_its_worker_is_retried_once_without_retries_set(
+    app, fresh_db, forecast_automation_without_retries, freeze_server_now
+):
+    """A job whose worker disappeared is queued again once, and fails its run if that happens again.
+
+    The runner finds out itself, from the heartbeat that lapsed.
+    """
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    job = _intents(run)[sorted(_intents(run))[0]]
+
+    _lose_worker_of(app, job)
+    _run_automations(app)
+    fresh_db.session.refresh(run)
+    fresh_db.session.refresh(job)
+    assert job.last_error_type == "AbandonedJobError"
+    assert job.status == "failed"
+    assert job.retry_due_at == DUE_AT + timedelta(minutes=1)
+    assert run.execution_state == "running"
+
+    freeze_server_now(DUE_AT + timedelta(minutes=1))
+    _run_automations(app)
+    fresh_db.session.refresh(job)
+    assert job.status == "queued"
+    assert job.retry_count == 1
+    assert _rq_status(app, job) == "queued"
+
+    _lose_worker_of(app, job)
+    _run_automations(app)
+    fresh_db.session.refresh(run)
+    fresh_db.session.refresh(job)
+    assert job.status == "failed"
+    assert job.retry_due_at is None
+    assert run.execution_state == "failed"
+
+
+def test_a_deadlocked_job_is_retried_twice_without_retries_set(
+    app, fresh_db, forecast_automation_without_retries, freeze_server_now, mocker
+):
+    """A job that keeps running into a deadlock is queued again twice, and then fails its run."""
+    from flexmeasures.data.models.forecasting.pipelines.train_predict import (
+        TrainPredictPipeline,
+    )
+
+    mocker.patch.object(TrainPredictPipeline, "run_cycle", side_effect=_deadlock())
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    job = _intents(run)[sorted(_intents(run))[0]]
+    for retry in (1, 2):
+        _perform(app, job)
+        fresh_db.session.refresh(run)
+        assert run.execution_state == "running"
+        freeze_server_now(DUE_AT + timedelta(minutes=retry))
+        _run_automations(app)
+        fresh_db.session.refresh(job)
+        assert job.status == "queued"
+        assert job.retry_count == retry
+
+    _perform(app, job)
+
+    fresh_db.session.refresh(run)
+    fresh_db.session.refresh(job)
+    assert job.retry_due_at is None
+    assert run.execution_state == "failed"
+
+
+def test_a_job_that_could_not_record_its_lost_connection_is_retried(
+    app, fresh_db, forecast_automation_without_retries
+):
+    """With the database out of reach, a job only leaves its error in Redis, from which the runner can still tell what happened."""
+    from flexmeasures.data.services.automations import record_automation_job_started
+    from flexmeasures.data.services.utils import store_job_exception
+
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    job = _intents(run)[sorted(_intents(run))[0]]
+    record_automation_job_started(run.id, job.logical_job_key)
+    rq_job = app.queues[job.queue].fetch_job(job.rq_job_id)
+    error = DBAPIError.instance(
+        "SELECT", {}, psycopg.OperationalError("connection refused"), psycopg.Error
+    )
+    store_job_exception(rq_job, type(error), error)
+    rq_job.set_status(JobStatus.FAILED)
+
+    _run_automations(app)
+
+    fresh_db.session.refresh(run)
+    fresh_db.session.refresh(job)
+    assert job.last_error_type == "OperationalError"
+    assert job.retry_due_at is not None
+    assert run.execution_state == "running"
+
+
+def test_a_failure_of_the_platform_is_not_retried_next_to_a_failure_of_a_job_itself(
+    app, fresh_db, forecast_automation_without_retries, mocker
+):
+    """A run only succeeds once each of its jobs did, so a job that failed by itself also ends the retries of a deadlocked one."""
+    from flexmeasures.data.models.forecasting.pipelines.train_predict import (
+        TrainPredictPipeline,
+    )
+
+    mocker.patch.object(
+        TrainPredictPipeline, "run_cycle", side_effect=[_deadlock(), ValueError("no")]
+    )
+    _run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    jobs = _intents(run)
+    first_cycle, second_cycle = sorted(key for key in jobs if key.startswith("cycle"))
+    _perform(app, jobs[first_cycle])
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "running"
+
+    _perform(app, jobs[second_cycle])
+
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "failed"
+    assert all(job.retry_due_at is None for job in jobs.values())
+
+
+@pytest.mark.parametrize("dependent_first", [False, True])
+@pytest.mark.parametrize("retried", [True, False])
+def test_the_job_that_failed_first_decides_whether_a_chain_is_retried(
+    app, fresh_db, forecast_automation_without_retries, retried, dependent_first
+):
+    """In a chain, the job that failed first decides whether to retry; the jobs that failed because of it wait for it again.
+
+    That also holds if theirs is the first failure to be recorded, as when the job before them lost its worker, and could not record its own.
+    """
+    from flexmeasures.data.models.planning.exceptions import UpstreamSchedulingFailure
+    from flexmeasures.data.services.automations import (
+        ensure_automation_run_job_intents,
+        record_automation_job_failed,
+    )
+
+    run = AutomationRun(
+        automation=forecast_automation_without_retries,
+        scheduled_at=DUE_AT,
+        revision=forecast_automation_without_retries.revision,
+        automation_type="scheduling",
+        generator_id=forecast_automation_without_retries.generator_id,
+        dispatch_state="queued",
+        execution_state="running",
+        parameters={},
+        plan={},
+    )
+    fresh_db.session.add(run)
+    fresh_db.session.commit()
+    keys = ["device-0", "device-1"]
+    ensure_automation_run_job_intents(
+        run.id,
+        [
+            {
+                "logical_job_key": key,
+                "rq_job_id": f"chain-{key}",
+                "queue": "scheduling",
+                "kind": "schedule",
+                "depends_on": keys[:index],
+            }
+            for index, key in enumerate(keys)
+        ],
+    )
+
+    failures = [
+        ("device-0", _deadlock() if retried else ValueError("no data")),
+        ("device-1", UpstreamSchedulingFailure("device 0 failed")),
+    ]
+    if dependent_first:
+        failures.reverse()
+    record_automation_job_failed(run.id, *failures[0])
+    fresh_db.session.refresh(run)
+    if retried or dependent_first:
+        assert run.execution_state == "running"
+    record_automation_job_failed(run.id, *failures[1])
+
+    fresh_db.session.refresh(run)
+    assert run.execution_state == ("running" if retried else "failed")
+    assert all((job.retry_due_at is not None) == retried for job in run.job_intents)

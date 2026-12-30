@@ -43,7 +43,7 @@ class AutomationHandler:
     Credentials belong in server settings, never configuration or parameters persisted by this handler.
 
     Set ``safe_to_retry`` if a job of this type that failed can be run again without harm, also when it failed halfway,
-    which lets its automations retry failed jobs (see ``max-job-retries``).
+    which lets its automations retry failed jobs (see ``max-job-retries``), and always retries a job that the platform failed, such as by losing its worker.
     A job that only fetches data and records it is safe to run again, as its results are saved all together or not at all.
     A job that acts on the outside world, such as by sending a command to a device, may not be, so this is off by default.
 
