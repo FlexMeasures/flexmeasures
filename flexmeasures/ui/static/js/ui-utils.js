@@ -475,7 +475,7 @@ export function convertHtmlToElement(htmlString) {
 }
 
 /**
- * Save the automation notification subscriptions of the notifications dialogue.
+ * Save the notification subscriptions of the notifications dialogue.
  *
  * The dialogue's Save button must not submit its form: the subscriptions are saved as one
  * resource, through the API, and the outcome is reported in a toast. The dialogue closes only
@@ -492,25 +492,39 @@ export function initNotificationSubscriptions() {
       const accountIds = Array.from(
         form.querySelectorAll('input[name="account_id"]:checked:not(:disabled)'),
       ).map((checkbox) => Number(checkbox.value));
+      const systemNotificationTypeIds = Array.from(
+        form.querySelectorAll('input[name="system_notification_type_id"]:checked'),
+      ).map((checkbox) => Number(checkbox.value));
       fetch(apiBasePath + "/api/ui/users/" + form.dataset.userId + "/notifications", {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
           "X-CSRFToken": "{{ csrf_token }}",
         },
-        body: JSON.stringify({ accounts: accountIds }),
+        body: JSON.stringify({
+          accounts: accountIds,
+          "system-notification-types": systemNotificationTypeIds,
+        }),
       })
         .then(rejectIfNotOk)
         .then((response) => response.json())
         .then((subscriptions) => {
           // Show the saved state, including subscriptions that take no effect, as the server sees it.
-          subscriptions.forEach((subscription) => {
+          subscriptions.accounts.forEach((subscription) => {
             const checkbox = form.querySelector(
               `input[name="account_id"][value="${subscription.account}"]`,
             );
             if (checkbox) {
               checkbox.checked = subscription.subscribed;
               checkbox.disabled = !subscription.effective;
+            }
+          });
+          subscriptions["system-notification-types"].forEach((subscription) => {
+            const checkbox = form.querySelector(
+              `input[name="system_notification_type_id"][value="${subscription.type}"]`,
+            );
+            if (checkbox) {
+              checkbox.checked = subscription.subscribed;
             }
           });
           showToast("Subscriptions saved.", "success");

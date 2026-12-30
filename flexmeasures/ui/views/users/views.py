@@ -13,6 +13,9 @@ from flexmeasures.data.models.user import User, Role, Account
 from flexmeasures.data.services.automation_monitoring import (
     get_notification_subscriptions,
 )
+from flexmeasures.data.services.system_notifications import (
+    get_system_notification_choices,
+)
 from flexmeasures.data.services.users import (
     get_user_by_id_or_raise_notfound,
 )
@@ -88,6 +91,11 @@ def render_user(user: User | None, msg: str | None = None):
         msg=msg,
         notification_subscriptions=(
             get_notification_subscriptions(user)
+            if user is not None and can_edit_user_details
+            else []
+        ),
+        system_notification_choices=(
+            get_system_notification_choices(user)
             if user is not None and can_edit_user_details
             else []
         ),

@@ -1,5 +1,5 @@
 """
-Endpoints that manage a user's automation notification subscriptions, for the notifications dialogue of the UI.
+Endpoints that manage a user's notification subscriptions, for the notifications dialogue of the UI.
 
 They answer JSON, so that the dialogue can save without leaving the page, and report the outcome in a toast.
 """
@@ -19,6 +19,10 @@ from flexmeasures.data.services.automation_monitoring import (
     get_notification_subscriptions,
     set_monitored_accounts,
 )
+from flexmeasures.data.services.system_notifications import (
+    get_system_notification_choices,
+    set_system_notification_types,
+)
 from flexmeasures.data.services.users import (
     create_user_audit_log,
     get_user_by_id_or_raise_notfound,
@@ -32,7 +36,7 @@ def is_a_set_of_unique_account_ids(account_ids: list[int]) -> None:
 
 
 class NotificationSubscriptionsSchema(Schema):
-    """The accounts whose failed automations a user wants to hear about, replacing their current subscriptions."""
+    """The accounts whose failed automations, and the types of system notifications, a user wants to hear about, replacing their current subscriptions."""
 
     account_ids = fields.List(
         fields.Int(),
@@ -42,6 +46,15 @@ class NotificationSubscriptionsSchema(Schema):
         metadata=dict(
             description="The IDs of the accounts whose failed automations the user subscribes to.",
             example=[1, 3],
+        ),
+    )
+    system_notification_type_ids = fields.List(
+        fields.Int(),
+        data_key="system-notification-types",
+        load_default=None,
+        metadata=dict(
+            description="The IDs of the types of system notifications the user subscribes to. If left out, these subscriptions stay as they are.",
+            example=[1, 2],
         ),
     )
 
@@ -61,8 +74,13 @@ class UserNotificationsAPI(FlaskView):
     @route("/<id>/notifications", methods=["PATCH"])
     @use_kwargs(NotificationSubscriptionsSchema, location="json")
     @as_json
-    def notifications(self, id: str, account_ids: list[int]):
-        """Replace the subscriptions of the user with these accounts, and answer with the subscriptions that are saved.
+    def notifications(
+        self,
+        id: str,
+        account_ids: list[int],
+        system_notification_type_ids: list[int] | None = None,
+    ):
+        """Replace the subscriptions of the user with these, and answer with the subscriptions that are saved.
 
         A user may set their own subscriptions, and an account admin those of the users in their account.
         Organisations the user may not monitor are refused, with the service's own message.
@@ -73,19 +91,25 @@ class UserNotificationsAPI(FlaskView):
         )
         try:
             set_monitored_accounts(user, account_ids)
+            if system_notification_type_ids is not None:
+                set_system_notification_types(user, system_notification_type_ids)
         except ValueError as exc:
             raise UnprocessableEntity(str(exc))
         db.session.add(
-            create_user_audit_log(
-                "updated their automation monitoring subscriptions", user
-            )
+            create_user_audit_log("updated their notification subscriptions", user)
         )
         db.session.commit()
-        return [
-            {
-                "account": subscription.account.id,
-                "subscribed": subscription.subscribed,
-                "effective": subscription.effective,
-            }
-            for subscription in get_notification_subscriptions(user)
-        ]
+        return {
+            "accounts": [
+                {
+                    "account": subscription.account.id,
+                    "subscribed": subscription.subscribed,
+                    "effective": subscription.effective,
+                }
+                for subscription in get_notification_subscriptions(user)
+            ],
+            "system-notification-types": [
+                {"type": choice.type.id, "subscribed": choice.subscribed}
+                for choice in get_system_notification_choices(user)
+            ],
+        }
