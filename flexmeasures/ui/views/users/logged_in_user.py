@@ -11,6 +11,9 @@ from flexmeasures.data.models.user import Account
 from flexmeasures.data.services.automation_monitoring import (
     get_notification_subscriptions,
 )
+from flexmeasures.data.services.system_notifications import (
+    get_system_notification_choices,
+)
 from flexmeasures.ui.views import flexmeasures_ui
 from flexmeasures.data.services.accounts import (
     get_number_of_assets_in_account,
@@ -55,5 +58,6 @@ def logged_in_user_view():
         can_view_account_auditlog=user_can_view_account_auditlog,
         can_view_user_auditlog=user_view_user_auditlog,
         notification_subscriptions=get_notification_subscriptions(current_user),
+        system_notification_choices=get_system_notification_choices(current_user),
         breadcrumb_info=get_breadcrumb_info(current_user),
     )

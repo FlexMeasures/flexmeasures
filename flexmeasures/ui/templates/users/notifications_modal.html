@@ -1,6 +1,7 @@
 {#
 The notifications dialogue, shared by the logged-in user's own page and the user pages an account admin may edit.
-Expects: notifications_user (the user whose subscriptions are shown), notification_subscriptions (its rows),
+Expects: notifications_user (the user whose subscriptions are shown), notification_subscriptions (its rows on automations),
+system_notification_choices (its rows on notifications from the host),
 and own_page (whether the viewer is that user).
 #}
 <div class="modal fade" id="notificationsModal" tabindex="-1" aria-labelledby="notificationsModalLabel"
@@ -8,11 +9,24 @@ and own_page (whether the viewer is that user).
   <div class="modal-dialog">
     <div class="modal-content">
       <div class="modal-header">
-        <h5 class="modal-title pe-2" id="notificationsModalLabel">Automation error notifications{% if not own_page %} for {{ notifications_user.username }}{% endif %}</h5>
+        <h5 class="modal-title pe-2" id="notificationsModalLabel">Notifications{% if not own_page %} for {{ notifications_user.username }}{% endif %}</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
       </div>
       <form class="js-notifications-form" data-user-id="{{ notifications_user.id }}">
         <div class="modal-body">
+          {% if system_notification_choices %}
+          <h6>Announcements</h6>
+          <p>Choose which announcements about the platform {{ "you" if own_page else "this user" }} want{{ "" if own_page else "s" }} to receive by email.</p>
+          {% for choice in system_notification_choices %}
+          <div class="mb-3 form-check">
+            <input type="checkbox" class="form-check-input" id="system_notification_type_{{ choice.type.id }}" name="system_notification_type_id"
+                   value="{{ choice.type.id }}" {% if choice.subscribed %}checked{% endif %}>
+            <label class="form-check-label" for="system_notification_type_{{ choice.type.id }}">{{ choice.type.name }}</label>
+            <span class="fa fa-info-circle" data-bs-toggle="tooltip" title="{{ choice.type.description }}" aria-label="{{ choice.type.description }}" role="img"></span>
+          </div>
+          {% endfor %}
+          <h6>Automation errors</h6>
+          {% endif %}
           <p>Choose the organisations whose automation failures {{ "you" if own_page else "this user" }} want{{ "" if own_page else "s" }} to hear about in a digest email.</p>
           {% if notification_subscriptions | selectattr("effective", "equalto", false) | list %}
           <p class="alert alert-warning">The ticked organisations have no effect until {{ "you" if own_page else "this user" }} may monitor them again, for instance with the consultant role; no more can be added until then.</p>

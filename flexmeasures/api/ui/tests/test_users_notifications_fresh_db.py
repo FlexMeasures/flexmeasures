@@ -43,7 +43,7 @@ def test_saving_your_own_subscriptions(
     )
 
     assert response.status_code == 200
-    assert response.json == [
+    assert response.json["accounts"] == [
         {"account": account_id, "subscribed": True, "effective": True}
     ]
     assert get_monitored_account_ids(reload_user(fresh_db, requesting_user.email)) == {
@@ -66,7 +66,7 @@ def test_saving_an_empty_set_unsubscribes(
     )
 
     assert response.status_code == 200
-    assert response.json == [
+    assert response.json["accounts"] == [
         {
             "account": requesting_user.account_id,
             "subscribed": False,
@@ -196,11 +196,11 @@ def test_saving_subscriptions_is_visible_in_the_organisations_audit_log(
     record = fresh_db.session.scalars(
         select(AuditLog).where(
             AuditLog.affected_user_id == requesting_user.id,
-            AuditLog.event.ilike("%automation monitoring subscriptions%"),
+            AuditLog.event.ilike("%notification subscriptions%"),
         )
     ).one()
     assert record.affected_account_id == requesting_user.account_id
-    assert "automation monitoring subscriptions" in record.event
+    assert "notification subscriptions" in record.event
 
 
 @pytest.mark.parametrize(
@@ -216,3 +216,55 @@ def test_an_unknown_user_is_not_found(
     )
 
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_saving_system_notification_types(
+    client,
+    fresh_db,
+    setup_roles_users_fresh_db,
+    system_notification_types_fresh_db,
+    requesting_user,
+):
+    """A user subscribes to a type of system notification, and a request that leaves the types out keeps that subscription."""
+    downtime_id, releases_id = [
+        notification_type.id for notification_type in system_notification_types_fresh_db
+    ]
+    url = url_for("UserNotificationsAPI:notifications", id=requesting_user.id)
+    expected = [
+        {"type": downtime_id, "subscribed": False},
+        {"type": releases_id, "subscribed": True},
+    ]
+
+    response = client.patch(
+        url, json={"accounts": [], "system-notification-types": [releases_id]}
+    )
+    assert response.status_code == 200
+    assert response.json["system-notification-types"] == expected
+
+    response = client.patch(url, json={"accounts": []})
+    assert response.json["system-notification-types"] == expected
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_an_unknown_system_notification_type_saves_nothing(
+    client, fresh_db, setup_roles_users_fresh_db, requesting_user
+):
+    """The request is refused as a whole, so the accounts in it are not saved either."""
+    response = client.patch(
+        url_for("UserNotificationsAPI:notifications", id=requesting_user.id),
+        json={
+            "accounts": [requesting_user.account_id],
+            "system-notification-types": [987654],
+        },
+    )
+
+    assert response.status_code == 422
+    fresh_db.session.rollback()
+    assert (
+        get_monitored_account_ids(reload_user(fresh_db, requesting_user.email)) == set()
+    )

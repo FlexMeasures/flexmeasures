@@ -50,6 +50,7 @@ def configure_db_for(app: Flask):
             forecasting,
             automations,
             connector_registrations,
+            system_notifications,
         )  # noqa: F401
 
         # This would create db structure based on models, but you should use `flask db upgrade` for that.

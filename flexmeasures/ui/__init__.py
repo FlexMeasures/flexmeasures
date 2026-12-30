@@ -85,6 +85,7 @@ def register_at(app: Flask):
     from flexmeasures.ui.views.accounts import AccountCrudUI
     from flexmeasures.ui.views.sensors import SensorUI
     from flexmeasures.ui.views.connectors import ConnectorUI
+    from flexmeasures.ui.views.notifications import NotificationUI
     from flexmeasures.ui.utils.color_defaults import get_color_settings
 
     AssetCrudUI.register(app)
@@ -92,6 +93,7 @@ def register_at(app: Flask):
     SensorUI.register(app)
     AccountCrudUI.register(app)
     ConnectorUI.register(app)
+    NotificationUI.register(app)
 
     import flexmeasures.ui.views  # noqa: F401 this is necessary to load the views
 

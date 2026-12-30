@@ -558,10 +558,10 @@ form.dataset.userId = "7";
 modal.appendChild(form);
 document.body.appendChild(modal);
 
-function addBox(value, checked, disabled) {
+function addBox(value, checked, disabled, name = "account_id") {
     const box = document.createElement("input");
     box.type = "checkbox";
-    box.name = "account_id";
+    box.name = name;
     box.value = value;
     box.checked = checked;
     box.disabled = disabled;
@@ -594,22 +594,25 @@ def test_saving_subscriptions_sends_only_the_ticked_enabled_boxes(assert_js):
         addBox("1", true, false);
         const stale = addBox("2", true, true); // ticked, but takes no effect, so not submitted
         const unticked = addBox("3", false, false);
-        const calls = stubFetch(new Response(JSON.stringify([
+        addBox("1", true, false, "system_notification_type_id");
+        const type = addBox("2", false, false, "system_notification_type_id");
+        const calls = stubFetch(new Response(JSON.stringify({"accounts": [
             {"account": 1, "subscribed": true, "effective": true},
             {"account": 2, "subscribed": true, "effective": false},
             {"account": 3, "subscribed": true, "effective": true},
-        ]), {status: 200, headers: {"content-type": "application/json"}}));
+        ], "system-notification-types": [{"type": 1, "subscribed": true}, {"type": 2, "subscribed": true}]}), {status: 200, headers: {"content-type": "application/json"}}));
         form.dispatchEvent(new Event("submit", {cancelable: true}));
         await flush();
 
         eq("one call is made", calls.length, 1);
         check("the call goes to the user's notifications endpoint", calls[0].url.endsWith("/api/ui/users/7/notifications"), calls[0].url);
         eq("as a PATCH", calls[0].options.method, "PATCH");
-        eq("only the ticked, enabled boxes are sent", JSON.parse(calls[0].options.body), {"accounts": [1]});
+        eq("only the ticked, enabled boxes are sent", JSON.parse(calls[0].options.body), {"accounts": [1], "system-notification-types": [1]});
         check("the modal closes once the save is confirmed", modalHidden === true);
         eq("a success toast is shown", toasts, [{message: "Subscriptions saved.", type: "success"}]);
         check("the stale tick stays ticked and disabled, as the server answered", stale.checked === true && stale.disabled === true);
         check("the newly subscribed box is ticked, as the server answered", unticked.checked === true);
+        check("so is the newly subscribed type of notification", type.checked === true);
         """)
 
 
