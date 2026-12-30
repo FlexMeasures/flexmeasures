@@ -149,19 +149,36 @@ def test_nested_output_reference_resolves_power_sensor():
     assert device.stock_key == soc.id
 
 
-def test_asset_only_entry_is_a_device_without_power_sensor():
-    """An entry with neither a sensor nor a state-of-charge reference is still a device."""
+@pytest.mark.parametrize("ignored_position", [0, 1, 2])
+def test_entry_that_records_nothing_is_ignored(ignored_position):
+    """An entry with only settings, such as a power capacity stored on an asset, is not a device, wherever it is listed."""
     fake_asset = object()
+    settings_only = {"asset": fake_asset, "power_capacity_in_mw": 0.001}
+    device_entries = [{"sensor": make_sensor(1)}, {"sensor": make_sensor(2)}]
+    flex_model = device_entries.copy()
+    flex_model.insert(ignored_position, settings_only)
 
+    inventory = DeviceInventory.from_flex_config(flex_model)
+
+    assert inventory.device_flex_models == device_entries
+    assert [device.index for device in inventory.devices] == [0, 1]
+    (ignored,) = inventory.ignored_entries
+    assert ignored.role == DeviceRole.IGNORED
+    assert ignored.index is None
+    assert ignored.asset is fake_asset
+
+
+def test_converter_port_without_sensor_is_a_device():
+    """A converter port that records nothing is still a device, as the converter's other ports depend on it."""
     inventory = DeviceInventory.from_flex_config(
-        [{"asset": fake_asset, "power_capacity_in_mw": 0.001}]
+        [
+            {"sensor": make_sensor(1), "coupling": "chp"},
+            {"asset": object(), "commodity": "gas", "coupling": "chp"},
+        ]
     )
 
-    assert inventory.num_flexible == 1
-    device = inventory.devices[0]
-    assert device.role == DeviceRole.DEVICE
-    assert device.power_sensor is None
-    assert device.asset is fake_asset
+    assert inventory.num_flexible == 2
+    assert inventory.ignored_entries == []
 
 
 def test_commodity_enumeration_includes_inflexible_tail():
