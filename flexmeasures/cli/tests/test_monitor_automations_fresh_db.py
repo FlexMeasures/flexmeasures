@@ -287,7 +287,7 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         add(7, dispatch_state="failed", dispatch_completed_at=None),
         # So will a schedule run, and a report run.
         add(
-            12,
+            16,
             automation_type="reporting",
             dispatch_state="failed",
             dispatch_completed_at=None,
