@@ -20,6 +20,7 @@ from flexmeasures.data.models.planning.devices import (
 )
 from flexmeasures.data.models.reporting import Reporter, read_input_beliefs
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.services.time_series import unique_sources
 from flexmeasures.data.schemas.reporting.aggregation import (
     AggregatorConfigSchema,
     AggregatorParametersSchema,
@@ -1069,15 +1070,15 @@ class AggregatorReporter(Reporter):
         if narrowed:
             return
 
-        unique_sources = df.lineage.sources
+        sources = unique_sources(df)
         properties = ["name", "type", "model"]
-        if len(unique_sources) > 1 and not all(
-            getattr(other, prop) == getattr(unique_sources[0], prop)
+        if len(sources) > 1 and not all(
+            getattr(other, prop) == getattr(sources[0], prop)
             for prop in properties
-            for other in unique_sources
+            for other in sources
         ):
             raise ValueError(
                 f"Missing attribute 'sources' for input sensor {sensor.id}: {sensor.name} (to identify one specific source)."
                 f" The field `sources` is required when having data with multiple sources within the time window, to ensure only required data is used in the reporter."
-                f" We found data from the following sources: {[other.id for other in unique_sources]}."
+                f" We found data from the following sources: {[other.id for other in sources]}."
             )

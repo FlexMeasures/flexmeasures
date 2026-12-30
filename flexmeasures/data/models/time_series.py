@@ -37,6 +37,7 @@ from flexmeasures.data.queries.utils import get_source_criteria
 from flexmeasures.data.services.time_series import (
     aggregate_values,
     resample_events,
+    unique_sources,
 )
 from flexmeasures.utils.entity_address_utils import (
     EntityAddressException,
@@ -1376,7 +1377,7 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
                 # so it does not need this pass first.
                 bdf = keep_latest_version(bdf=bdf)
             if one_deterministic_belief_per_event:
-                if bdf.lineage.number_of_sources <= 1 and _is_deterministic(bdf):
+                if len(unique_sources(bdf)) <= 1 and _is_deterministic(bdf):
                     # Fast track, no need to loop over beliefs
                     pass
                 else:
