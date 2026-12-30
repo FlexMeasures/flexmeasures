@@ -50,6 +50,18 @@ def in_utc(timestamp: str) -> datetime:
     return moment.astimezone(timezone.utc)
 
 
+# What is stored of each annotation, with its times in UTC, and what it is about.
+ANNOTATIONS = """
+    SELECT a.id, a.content, a.type,
+           (a.start AT TIME ZONE 'UTC')::text, (a."end" AT TIME ZONE 'UTC')::text, (a.belief_time AT TIME ZONE 'UTC')::text,
+           a.source_id, o.account_id, g.generic_asset_id, s.sensor_id
+    FROM annotation a
+    LEFT JOIN annotations_accounts o ON o.annotation_id = a.id
+    LEFT JOIN annotations_assets g ON g.annotation_id = a.id
+    LEFT JOIN annotations_sensors s ON s.annotation_id = a.id
+    ORDER BY a.id, o.account_id, g.generic_asset_id, s.sensor_id
+"""
+
 # The latest release, and the last patch release of the previous minor version, each with the date to resolve its dependencies by.
 # That date also applies to the release itself, so it cannot be before the day the release came out.
 RELEASES = {"1.1.6": "2026-12-29", "1.2.2": "2026-12-29"}
@@ -177,11 +189,14 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
         (host.home / name).write_text(json.dumps(content))
         return name
 
+    def in_database(query):
+        """What is in the database, for what the app does not show as it is stored."""
+        return host.sql(host.env["SQLALCHEMY_DATABASE_URI"], query)
+
     def sources(sensor):
         """The IDs of the data sources that the sensor's data is recorded under."""
-        return host.sql(
-            host.env["SQLALCHEMY_DATABASE_URI"],
-            f"SELECT DISTINCT source_id FROM timed_belief WHERE sensor_id = {sensor}",
+        return in_database(
+            f"SELECT DISTINCT source_id FROM timed_belief WHERE sensor_id = {sensor}"
         )
 
     report(costs)
@@ -241,6 +256,21 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
         }
         call("POST", f"{path}/annotations", annotation)
 
+    def check_graphs_get_annotations():
+        """The graphs of the battery get its annotations and those of its organisation, and the graphs of its sensor get the sensor's.
+
+        These answers are formatted for charts, so they can change without the stored annotations changing.
+        """
+        day = f"start={start:%Y-%m-%dT%H:%M:%SZ}&end={start + timedelta(days=1):%Y-%m-%dT%H:%M:%SZ}"
+        of_asset = call("GET", f"/assets/{battery_asset}/chart_annotations?{day}")
+        of_sensor = call_ui("GET", f"/sensor/{battery}/chart_annotations?{day}")
+        for text, answer in (
+            ("Office closed", of_asset),
+            ("Battery inspection", of_asset),
+            ("Meter replaced", of_sensor),
+        ):
+            assert text in str(answer), (text, answer)
+
     # Choose which failed automations to hear about, which v1.1 does not offer yet.
     # The owner hears about them by default, so only opting out is stored.
     has_monitoring = not host.release.startswith("1.1.")
@@ -266,7 +296,6 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
         runs = details["run-stats"]
         run = runs["latest-run"]
         organisation = call("GET", f"/accounts/{account}")
-        day = f"start={start:%Y-%m-%dT%H:%M:%SZ}&end={start + timedelta(days=1):%Y-%m-%dT%H:%M:%SZ}"
         found = {
             "prices": values(price, "EUR/kWh"),
             "schedule": values(battery, "kW"),
@@ -297,12 +326,8 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
                 for u in call("GET", f"/users?account_id={account}")
             },
             "colors": {key: organisation[key] for key in colors},
-            "annotations of the asset and its organisation": call(
-                "GET", f"/assets/{battery_asset}/chart_annotations?{day}"
-            ),
-            "annotations of the sensor": call_ui(
-                "GET", f"/sensor/{battery}/chart_annotations?{day}"
-            ),
+            # The app shows annotations as formatted for charts, so read what is stored.
+            "annotations": in_database(ANNOTATIONS),
             "log of the organisation": log(f"/accounts/{account}"),
             "log of the user": log(f"/users/{colleague}"),
             "log of the asset": log(f"/assets/{building_asset}"),
@@ -310,9 +335,8 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
         if has_monitoring:
             found["monitored"] = details["monitored"]
             # The app only shows the subscriptions within a page, so read what is stored.
-            found["subscriptions"] = host.sql(
-                host.env["SQLALCHEMY_DATABASE_URI"],
-                "SELECT user_id, account_id, subscribed FROM automation_monitoring",
+            found["subscriptions"] = in_database(
+                "SELECT user_id, account_id, subscribed FROM automation_monitoring"
             )
         return found
 
@@ -323,14 +347,17 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     assert before["automation"]["cron"] == "15 2 * * *"
     assert before["number of runs"] == 1
     for what, text in (
-        ("annotations of the asset and its organisation", "Office closed"),
-        ("annotations of the asset and its organisation", "Battery inspection"),
-        ("annotations of the sensor", "Meter replaced"),
         ("log of the organisation", "Organisation updated"),
         ("log of the user", "Active status changed"),
         ("log of the asset", "costs of tomorrow"),
     ):
         assert text in str(before[what]), (what, before[what])
+    assert [(row[1], *row[7:]) for row in before["annotations"]] == [
+        ("Office closed", account, None, None),
+        ("Battery inspection", None, battery_asset, None),
+        ("Meter replaced", None, None, battery),
+    ]
+    check_graphs_get_annotations()
     if has_monitoring:
         assert before["monitored"] is False
         assert before["subscriptions"] == [(owner, account, False)]
@@ -353,6 +380,7 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
         if after[what] != before[what]
     ]
     assert not changed, "The upgrade changed\n" + "\n".join(changed)
+    check_graphs_get_annotations()
 
     # The same report still computes the same, and is recorded under the source it already had.
     costs_after_upgrade = add_sensor("battery costs, after the upgrade", "EUR")
