@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from darts import TimeSeries
 from marshmallow import ValidationError
 from sqlalchemy import delete as sa_delete, func, inspect as sa_inspect, select
+from timely_beliefs import NominalDuration
 from timely_beliefs.sensors.func_store.knowledge_horizons import x_days_ago_at_y_oclock
 
 from flexmeasures.data.models.forecasting.custom_models import (
@@ -405,6 +406,264 @@ def _load_regressor_values(target_sensor, regressor) -> pd.Series:
     loaded_data = pipeline.load_data_all_beliefs()
     assert not loaded_data.duplicated(subset=["event_start", "belief_time"]).any()
     return loaded_data[pipeline.future_regressors[0]]
+
+
+@pytest.mark.parametrize(
+    "first_day, window_start, now, window_end",
+    [
+        # A winter week, starting and ending halfway through a day
+        ("2024-12-30", "2024-12-31 18:00", "2025-01-03 07:15", "2025-01-06 07:15"),
+        # A window starting right after a day of 23 hours, of which the daily reading's nominal 24 hours reach into the window
+        ("2025-03-28", "2025-03-31 00:00", "2025-04-04 07:15", "2025-04-07 07:15"),
+    ],
+    ids=["mid-day", "after-short-day"],
+)
+@pytest.mark.parametrize(
+    "resolution", [NominalDuration(days=1), timedelta(days=1)], ids=["P1D", "PT24H"]
+)
+def test_daily_regressor_holds_for_the_whole_day(
+    setup_fresh_test_forecast_data,
+    fresh_db,
+    resolution,
+    first_day,
+    window_start,
+    now,
+    window_end,
+):
+    """The model sees a daily reading on every 15-minute row of its day, also on days that are only partly in the window."""
+    timezone = "Europe/Amsterdam"
+    window_start, now, window_end = (
+        pd.Timestamp(t, tz=timezone) for t in (window_start, now, window_end)
+    )
+    asset = setup_fresh_test_forecast_data["solar-sensor"].generic_asset
+    target_sensor = Sensor(
+        name="quarter-hourly load",
+        generic_asset=asset,
+        unit="kW",
+        event_resolution=timedelta(minutes=15),
+        timezone=timezone,
+    )
+    daily_sensor = Sensor(
+        name="day number",
+        generic_asset=asset,
+        unit="",
+        event_resolution=resolution,
+        timezone=timezone,
+    )
+    source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    fresh_db.session.add_all([target_sensor, daily_sensor])
+    days = pd.date_range(first_day, periods=14, freq="D", tz=timezone)
+    # The day number does not go up steadily, so that a value of a neighbouring day or an interpolated one stands out
+    value_per_day = {day: float(day.day**2) for day in days}
+    fresh_db.session.add_all(
+        [
+            TimedBelief(
+                sensor=daily_sensor,
+                event_start=day,
+                belief_time=days[0] - pd.Timedelta(days=7),
+                event_value=value,
+                source=source,
+            )
+            for day, value in value_per_day.items()
+        ]
+        + [
+            TimedBelief(
+                sensor=target_sensor,
+                event_start=event_start,
+                belief_horizon=timedelta(0),
+                event_value=1.0,
+                source=source,
+            )
+            for event_start in pd.date_range(
+                window_start, now, freq="15min", inclusive="left"
+            )
+        ]
+    )
+    fresh_db.session.commit()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[daily_sensor],
+        past_regressors=[],
+        n_steps_to_predict=1,
+        max_forecast_horizon=(window_end - now) // pd.Timedelta(minutes=15),
+        forecast_frequency=1,
+        event_starts_after=window_start,
+        event_ends_before=now,
+        predict_start=now,
+    )
+    _, future_covariates, _, _ = pipeline.split_data_all_beliefs(
+        pipeline.load_data_all_beliefs(), is_predict_pipeline=True
+    )
+
+    seen = future_covariates[0]
+    event_starts = seen.time_index.tz_localize("UTC").tz_convert(timezone)
+    assert event_starts[0] == window_start
+    assert event_starts[-1] >= window_end
+    np.testing.assert_array_equal(
+        seen.values().ravel(),
+        [value_per_day[event_start.normalize()] for event_start in event_starts],
+    )
+
+
+@pytest.mark.parametrize("as_reference", [False, True])
+@pytest.mark.parametrize(
+    "resolution, attributes, expected",
+    [
+        (timedelta(hours=1), {}, "hold"),
+        (timedelta(hours=1), {"interpolate": "monotone"}, "curve"),
+        (timedelta(0), {}, "line"),
+    ],
+)
+def test_hourly_regressor_is_spread_as_its_sensor_says(
+    setup_fresh_test_forecast_data,
+    fresh_db,
+    as_reference,
+    resolution,
+    attributes,
+    expected,
+):
+    """The model sees hourly readings held or on a curve, and hourly instants on straight lines, also if the regressor is a reference to the sensor."""
+    timezone = "Europe/Amsterdam"
+    window_start = pd.Timestamp("2025-01-01 00:30", tz=timezone)
+    now = pd.Timestamp("2025-01-03 00:00", tz=timezone)
+    asset = setup_fresh_test_forecast_data["solar-sensor"].generic_asset
+    target_sensor, hourly_sensor = (
+        Sensor(
+            name=name,
+            generic_asset=asset,
+            unit="kW",
+            event_resolution=sensor_resolution,
+            timezone=timezone,
+            attributes=sensor_attributes,
+        )
+        for name, sensor_resolution, sensor_attributes in (
+            ("quarter-hourly load", timedelta(minutes=15), {}),
+            ("hourly weather", resolution, attributes),
+        )
+    )
+    source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    fresh_db.session.add_all([target_sensor, hourly_sensor])
+    hours = pd.date_range("2025-01-01", periods=80, freq="h", tz=timezone)
+    readings = pd.Series([float(hour.hour**2) for hour in hours], index=hours)
+    fresh_db.session.add_all(
+        [
+            TimedBelief(
+                sensor=hourly_sensor,
+                event_start=hour,
+                belief_time=hours[0] - pd.Timedelta(days=1),
+                event_value=value,
+                source=source,
+            )
+            for hour, value in readings.items()
+        ]
+        + [
+            TimedBelief(
+                sensor=target_sensor,
+                event_start=event_start,
+                belief_horizon=timedelta(0),
+                event_value=1.0,
+                source=source,
+            )
+            for event_start in pd.date_range(
+                window_start, now, freq="15min", inclusive="left"
+            )
+        ]
+    )
+    fresh_db.session.commit()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[
+            SensorReference(sensor=hourly_sensor) if as_reference else hourly_sensor
+        ],
+        past_regressors=[],
+        n_steps_to_predict=1,
+        max_forecast_horizon=96,
+        forecast_frequency=1,
+        event_starts_after=window_start,
+        event_ends_before=now,
+        predict_start=now,
+    )
+    _, future_covariates, _, _ = pipeline.split_data_all_beliefs(
+        pipeline.load_data_all_beliefs(), is_predict_pipeline=True
+    )
+    seen = future_covariates[0].to_series()
+    seen.index = seen.index.tz_localize("UTC").tz_convert(timezone)
+    assert seen.index[0] == window_start
+
+    first_full_hour = pd.Timestamp("2025-01-01 01:00", tz=timezone)
+    full_hours = seen[first_full_hour : now + timedelta(hours=23, minutes=45)]
+    averages = full_hours.resample("h").mean()
+    recorded = readings[averages.index]
+    steps_within_hours = full_hours.groupby(full_hours.index.floor("h")).nunique()
+    if expected == "line":
+        at_the_hour = full_hours[full_hours.index.minute == 0]
+        np.testing.assert_allclose(at_the_hour, recorded)
+        np.testing.assert_allclose(
+            full_hours[pd.Timestamp("2025-01-02 10:30", tz=timezone)],
+            (10**2 + 11**2) / 2,
+        )
+    else:
+        np.testing.assert_allclose(averages, recorded, atol=1e-9)
+        assert (steps_within_hours.max() > 1) == (expected == "curve")
+
+
+def test_calendar_day_regressor_of_a_24_hour_target(
+    setup_fresh_test_forecast_data, fresh_db, caplog
+):
+    """A regressor per calendar day can be compared with a target per 24 hours, and its readings are not repeated."""
+    asset = setup_fresh_test_forecast_data["solar-sensor"].generic_asset
+    target_sensor, daily_sensor = (
+        Sensor(
+            name=name,
+            generic_asset=asset,
+            unit="kW",
+            event_resolution=resolution,
+            timezone="UTC",
+        )
+        for name, resolution in (
+            ("load per 24 hours", timedelta(hours=24)),
+            ("regressor per day", NominalDuration(days=1)),
+        )
+    )
+    source = fresh_db.session.execute(
+        select(DataSource).filter_by(name="Seita", type="demo script")
+    ).scalar_one()
+    days = pd.date_range("2025-01-01", periods=6, freq="D", tz="UTC")
+    fresh_db.session.add_all([target_sensor, daily_sensor])
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            event_start=day,
+            belief_horizon=timedelta(0),
+            event_value=float(day.day),
+            source=source,
+        )
+        for sensor in (target_sensor, daily_sensor)
+        for day in days
+    )
+    fresh_db.session.commit()
+
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[],
+        past_regressors=[daily_sensor],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=days[1],
+        event_ends_before=days[-1],
+    )
+    with caplog.at_level(logging.WARNING):
+        loaded = pipeline.load_data_all_beliefs()
+    assert "Error during custom resample" not in caplog.text
+    seen = loaded.set_index("event_start")[pipeline.past_regressors[0]].dropna()
+    assert seen.tolist() == [float(start.day) for start in seen.index]
 
 
 def test_load_data_all_beliefs_resolves_source_collisions_by_list_order(
@@ -2215,6 +2474,60 @@ def test_past_regressor_known_until_before_the_predictions_is_delayed_not_held_f
     # The meter, known up to the predictions, is not shifted.
     assert past.loc[pd.Timestamp("2025-01-08T09:00:00"), meter_column] == 209.0
     assert past.loc[pd.Timestamp("2025-01-08T00:00:00"), meter_column] == 200.0
+
+
+@pytest.mark.parametrize(
+    "resolution", [NominalDuration(days=1), timedelta(days=1)], ids=["P1D", "PT24H"]
+)
+def test_daily_past_regressor_is_delayed_by_whole_target_steps(resolution):
+    """A daily past regressor known up to 10 hours before the predictions start is shifted 10 hours later, also if it records per calendar day.
+
+    Its last reading then holds for the 24 hours right before the predictions.
+    """
+    target_sensor, daily_sensor = (
+        type(
+            "SensorStub",
+            (),
+            {
+                "name": name,
+                "id": sensor_id,
+                "event_resolution": event_resolution,
+                "get_attribute": lambda self, attribute, default=None: default,
+            },
+        )()
+        for name, sensor_id, event_resolution in (
+            ("target", 1, timedelta(hours=1)),
+            ("daily", 2, resolution),
+        )
+    )
+    pipeline = BasePipeline(
+        target_sensor=target_sensor,
+        future_regressors=[],
+        past_regressors=[daily_sensor],
+        n_steps_to_predict=1,
+        max_forecast_horizon=1,
+        forecast_frequency=1,
+        event_starts_after=datetime(2025, 1, 6, 0),
+        event_ends_before=datetime(2025, 1, 9, 10),
+    )
+    (daily_column,) = pipeline.past_regressors
+    hours = pd.date_range("2025-01-06T00:00:00", "2025-01-09T09:00:00", freq="h")
+    # The last known reading is that of 8 January, which ends 10 hours before the predictions start.
+    readings = {pd.Timestamp(2025, 1, day): 100.0 * day for day in (6, 7, 8)}
+    df = pd.DataFrame(
+        {
+            "event_start": hours,
+            "belief_time": pd.Timestamp("2025-01-09T10:00:00"),
+            pipeline.target: np.arange(float(len(hours))),
+            daily_column: [readings.get(hour, np.nan) for hour in hours],
+        }
+    )
+
+    past_covariates, *_ = pipeline.split_data_all_beliefs(df)
+
+    past = past_covariates[0].to_series()
+    assert (past["2025-01-08T10:00":"2025-01-09T09:00"] == 800.0).all()
+    assert (past["2025-01-07T10:00":"2025-01-08T09:00"] == 700.0).all()
 
 
 def test_a_target_known_until_before_the_predictions_is_forecast_from_its_last_known_value(

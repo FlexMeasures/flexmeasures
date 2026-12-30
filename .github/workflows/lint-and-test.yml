@@ -5,10 +5,20 @@ on:
     types:
       - opened
       - synchronize
+# A new commit in a pull request cancels the run for its previous commit.
+# Push runs each get a group of their own, so they never cancel each other, nor a pull request's run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 jobs:
   check:
     runs-on: ubuntu-latest
     name: Check (on Python 3.12)
+    permissions:
+      contents: read
+      actions: read  # to look up the pull request runs of a commit
+    outputs:
+      run_tests: ${{ steps.duplicate.outputs.run_tests }}
     steps:
       - uses: actions/checkout@v6
       - name: "Set up Python"
@@ -29,17 +39,38 @@ jobs:
       # pre-commit itself comes from the locked dev group, so CI does not follow its latest release.
       - name: Run pre-commit hooks
         run: uv run --no-sync pre-commit run --all-files --show-diff-on-failure --color=always
+      # A push to a branch with a pull request triggers this workflow twice: for the push and for the pull request.
+      # The push run then leaves the tests to the pull request's run.
+      # We look for that run, rather than for an open pull request, because GitHub starts none for a pull request with merge conflicts.
+      # We look only now, after the hooks, to also find the run of a pull request opened right after the push.
+      # When in doubt (the lookup fails), run the tests.
+      - name: Leave the tests to the pull request's run, if this commit has one
+        id: duplicate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALWAYS_TEST: ${{ github.event_name != 'push' || github.ref_type == 'tag' || github.ref_name == 'main' || endsWith(github.ref_name, '.x') }}
+        run: |
+          run_tests=true
+          if [ "$ALWAYS_TEST" != "true" ]; then
+            count=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/lint-and-test.yml/runs" \
+              -f event=pull_request -f head_sha="$GITHUB_SHA" --jq .total_count) || count=0
+            echo "Pull request runs for $GITHUB_SHA: $count"
+            if [ "$count" -gt 0 ]; then run_tests=false; fi
+          fi
+          echo "run_tests=$run_tests" | tee -a "$GITHUB_OUTPUT"
 
   test:
     needs: check
+    if: needs.check.outputs.run_tests == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         py_version: [ "3.11", "3.12", "3.13", "3.14" ]
         include:
-        # Include coverage for Python 3.12
-          - py_version: 3.12
+        # Record coverage on Python 3.14 only.
+        # There, coverage.py can use sys.monitoring for branch coverage, which slows the tests down far less than its tracer does on older versions.
+          - py_version: "3.14"
             coverage: yes
     name: "Test (on Python ${{ matrix.py_version }})"
     steps:
@@ -65,11 +96,21 @@ jobs:
         # so a cache hit costs no downloads, and the step fails if a download does not match its hash.
         run: uv run python -m flexmeasures.ui.utils.fetch_vendor_assets
 
-      - name: Run all tests AND record coverage
+      - name: Create a test database for each parallel test worker
+        # As copies of the test database, so that they have its extensions.
+        run: |
+          for i in $(seq 0 $((TEST_WORKERS - 1))); do
+            createdb --template=flexmeasures_test "flexmeasures_test_gw$i"
+          done
+
+      - name: Run all tests (and record coverage, on one Python version)
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
         # but only to ignore some modules with doctests that do not (yet) pass (e.g. requiring app contexts)
+        # Each file stays on one worker (loadfile), as the tests in a file may share a database.
         run: |
           uv run pytest -v \
+          -n "$TEST_WORKERS" --dist loadfile \
+          --durations=25 \
           --doctest-modules \
           --ignore documentation \
           --ignore wsgi.py \
@@ -84,15 +125,14 @@ jobs:
           --ignore flexmeasures/data/migrations \
           --ignore flexmeasures/data/scripts \
           -k "not get_object_or_literal and not get_or_create_model" \
-          --cov=flexmeasures \
-          --cov-branch \
-          --cov-report=lcov
+          ${{ matrix.coverage == 'yes' && '--cov=flexmeasures --cov-branch --cov-report=lcov' || '' }}
       - name: Coveralls
         uses: coverallsapp/github-action@v2
         with:
           fail-on-error: false
         if: ${{ matrix.coverage == 'yes' }}
     env:
+      TEST_WORKERS: 4  # one per core of the runner
       PGHOST: 127.0.0.1
       PGPORT: 5432
       PGUSER: flexmeasures_test
@@ -112,6 +152,86 @@ jobs:
         ports:
           - 5432:5432
         # needed because the postgres container does not provide a healthcheck
+        options: >-
+          --health-cmd "pg_isready -U flexmeasures_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+  # The test job above runs plain PostgreSQL, where the TimescaleDB tests are skipped.
+  # This one runs them on TimescaleDB, at the lowest version FlexMeasures supports and at a recent one,
+  # and runs the migrations down and up again on a compressed hypertable,
+  # as migrations that build or drop indexes CONCURRENTLY fail there.
+  test-timescaledb:
+    needs: check
+    if: needs.check.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        timescaledb: [ "2.19.0-pg17", "2.22.1-pg17" ]
+    name: "Test on TimescaleDB ${{ matrix.timescaledb }}"
+    steps:
+      - name: Check out src from Git
+        uses: actions/checkout@v6
+
+      - name: Set up test environment
+        uses: ./.github/actions/setup-test-env
+        with:
+          python-version: "3.12"
+
+      - name: Run the TimescaleDB tests
+        run: uv run pytest -v flexmeasures/cli/tests/test_db_ops_fresh_db.py
+
+      - name: Run the migrations down and up again on a compressed hypertable, and go back to a plain table
+        env:
+          PGDATABASE: flexmeasures_migrations
+          SQLALCHEMY_TEST_DATABASE_URI: postgresql://flexmeasures_test:flexmeasures_test@127.0.0.1:5432/flexmeasures_migrations
+        run: |
+          set -euo pipefail
+          createdb flexmeasures_migrations
+          psql -c "CREATE EXTENSION cube; CREATE EXTENSION earthdistance;"
+          uv run flexmeasures db upgrade
+          uv run flexmeasures add toy-account
+          # 120 days of hourly beliefs on the toy account's three sensors, so that several chunks get compressed.
+          psql -c "INSERT INTO timed_belief (sensor_id, source_id, event_start, belief_horizon, cumulative_probability, event_value)
+                   SELECT sensor.id, data_source.id, t, interval '0', 0.5, random()
+                     FROM sensor, data_source,
+                          generate_series(date_trunc('hour', now()) - interval '120 days', date_trunc('hour', now()), interval '1 hour') AS t;"
+          contents() {
+            psql -At -c "SELECT count(*), sum(event_value::numeric) FROM timed_belief"
+          }
+          structure() {
+            psql -At -c "SELECT indexdef FROM pg_indexes WHERE tablename = 'timed_belief' ORDER BY 1" \
+                     -c "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'timed_belief'::regclass AND contype IN ('p', 'f') ORDER BY 1" \
+                     -c "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid = 'timed_belief'::regclass AND NOT tgisinternal ORDER BY 1"
+          }
+          contents > contents_before.txt
+          structure > structure_before.txt
+          uv run flexmeasures db-ops enable-timescaledb --force --chunk-time-interval "7 days"
+          # Down past d4a7c1e93b52 and b7e5a2c40f18, which change timed_belief's primary key and indexes, and up again.
+          uv run flexmeasures db downgrade 3bc1e29ca1f4
+          uv run flexmeasures db upgrade
+          uv run flexmeasures db-ops disable-timescaledb --force
+          contents | diff contents_before.txt -
+          structure | diff structure_before.txt -
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: flexmeasures_test
+      PGDB: flexmeasures_test
+      PGPASSWORD: flexmeasures_test
+      FLEXMEASURES_ENV: testing
+      SQLALCHEMY_DATABASE_URI: postgresql://flexmeasures_test:flexmeasures_test@127.0.0.1:5432/flexmeasures_test
+    services:
+      postgres:
+        image: timescale/timescaledb:${{ matrix.timescaledb }}
+        env:
+          POSTGRES_USER: flexmeasures_test
+          POSTGRES_PASSWORD: flexmeasures_test
+          POSTGRES_DB: flexmeasures_test
+        ports:
+          - 5432:5432
         options: >-
           --health-cmd "pg_isready -U flexmeasures_test"
           --health-interval 10s

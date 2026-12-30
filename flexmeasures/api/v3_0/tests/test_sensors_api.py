@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from datetime import timedelta
 import pytest
 import math
 import io
 import json
 import pandas as pd
+from timely_beliefs import NominalDuration
 
 from flask import current_app, url_for
 from sqlalchemy import select, func
@@ -366,6 +368,60 @@ def test_post_a_sensor(client, setup_api_test_data, requesting_user, db):
         user=requesting_user,
         asset=sensor.generic_asset,
     )
+
+
+@pytest.mark.parametrize(
+    "event_resolution, expected",
+    [
+        ("P1D", NominalDuration(days=1)),
+        ("PT24H", timedelta(hours=24)),
+        ("P1W", NominalDuration(days=7)),
+        ("P1M", NominalDuration(months=1)),
+        ("P1Y", NominalDuration(months=12)),
+        ("PT0M", timedelta(0)),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_post_a_sensor_keeps_its_resolution(
+    client, setup_api_test_data, requesting_user, db, event_resolution, expected
+):
+    """A calendar day is not stored, nor shown, as 24 hours, or the other way around."""
+    post_data = get_sensor_post_data()
+    post_data["name"] = f"energy per {event_resolution}"
+    post_data["event_resolution"] = event_resolution
+    del post_data["attributes"]
+    response = client.post(url_for("SensorAPI:post"), json=post_data)
+    print("Server responded with:\n%s" % response.json)
+    assert response.status_code == 201
+    sensor_id = response.json["id"]
+    db.session.expire_all()  # load it from the database again
+    sensor = db.session.get(Sensor, sensor_id)
+    assert sensor.event_resolution == expected
+    response = client.get(url_for("SensorAPI:fetch_one", id=sensor_id))
+    shown = {"P1W": "P7D", "PT0M": "P0D"}.get(event_resolution, event_resolution)
+    assert response.json["event_resolution"] == shown
+
+
+@pytest.mark.parametrize(
+    "event_resolution, message",
+    [
+        ("-PT1H", "negative resolution"),
+        ("P0.5D", "whole, positive number of days"),
+        ("P1DT12H", "either calendar units (such as P1D) or time (such as PT36H)"),
+        ("PT30S", "multiples of 1 minute"),
+        ("1 day", "Cannot parse"),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_post_a_sensor_with_unusable_resolution(
+    client, setup_api_test_data, requesting_user, event_resolution, message
+):
+    post_data = get_sensor_post_data()
+    post_data["name"] = "unusable"
+    post_data["event_resolution"] = event_resolution
+    response = client.post(url_for("SensorAPI:post"), json=post_data)
+    assert response.status_code == 422
+    assert message in response.json["message"]["json"]["event_resolution"][0]
 
 
 @pytest.mark.parametrize(
