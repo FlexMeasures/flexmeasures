@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 import numpy as np
+from timely_beliefs import NominalDuration
+from timely_beliefs.utils import resolution_to_bins
 from flask import current_app
 from marshmallow import ValidationError
 
@@ -20,6 +22,19 @@ from flexmeasures.data.models.planning import (
     SchedulerOutputType,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.end_value import (
+    RELATIVE_BREACH_PRICE,
+    STOCK_VALUE_NAME,
+    TypicalClock,
+    TypicalPeriod,
+    TypicalStock,
+    reachable_levels,
+    stock_value_commitments,
+    typical_bounds,
+    typical_deviations,
+    value_of_unchanged_stock,
+    value_stocks,
+)
 from flexmeasures.data.models.planning.devices import (
     DeviceInventory,
     _resolve_stock_key,
@@ -27,7 +42,23 @@ from flexmeasures.data.models.planning.devices import (
     resolve_group_reference,
 )
 from flexmeasures.data.models.planning.linear_optimization import device_scheduler
-from flexmeasures.data.models.planning.scheduling_problem import time_limit_warning
+from flexmeasures.data.models.planning.curve_chain import ConvexPWL
+from flexmeasures.data.models.planning.mode_exchanges import (
+    COST_SLACK,
+    STOCK_NOISE,
+    STOCK_TOLERANCE,
+    ModeOption,
+    StockCost,
+    convex_pieces,
+    cost_scale,
+    costs_of_later_slots,
+    least_cost,
+)
+from flexmeasures.data.models.planning.scheduling_problem import (
+    PowerBand,
+    banded_stock_change_interval,
+    time_limit_warning,
+)
 from flexmeasures.data.models.planning.utils import (
     add_tiny_price_slope,
     ensure_prices_are_not_empty,
@@ -54,6 +85,7 @@ from flexmeasures.data.schemas.scheduling import (
     SharedSchema,
 )
 from flexmeasures.data.models.planning.soc_projection import (
+    efficiencies_at_fastest_stock_change,
     project_off_tick_soc_at_start,
     project_off_tick_soc_constraints,
 )
@@ -68,9 +100,14 @@ from flexmeasures.utils.calculations import (
     apply_stock_changes_and_losses,
     integrate_time_series,
 )
+from flexmeasures.utils.time_utils import ceil_to_resolution
 from flexmeasures.utils.time_utils import get_max_planning_horizon
 from flexmeasures.utils.time_utils import determine_minimum_resampling_resolution
-from flexmeasures.utils.time_utils import to_calendar_offset
+from flexmeasures.utils.time_utils import (
+    floor_to_event_start,
+    to_scheduling_resolution,
+    typical_length,
+)
 from flexmeasures.utils.unit_utils import (
     ur,
     convert_units,
@@ -144,6 +181,43 @@ def nearest_soc_belief(
     return nearest.loc[nearest["event_start"].idxmax()]
 
 
+def _join_ranges(
+    ranges: list[tuple[float, float]], tolerance: float
+) -> list[tuple[float, float]]:
+    """Sorted ranges, with those that touch or overlap (within the tolerance) joined into one."""
+    joined: list[tuple[float, float]] = []
+    for low, high in ranges:
+        if joined and low <= joined[-1][1] + tolerance:
+            joined[-1] = (joined[-1][0], max(joined[-1][1], high))
+        else:
+            joined.append((low, high))
+    return joined
+
+
+def duration_of_events_around(
+    schedule: pd.Series, sensor: Sensor
+) -> timedelta | pd.TimedeltaIndex:
+    """How long the sensor's event lasts that each value of the schedule falls in.
+
+    This is what turns a power into the energy recorded for the event.
+    For a sensor recording the energy per calendar day, the answer differs on days with a clock change.
+    """
+    resolution = sensor.event_resolution
+    if not isinstance(resolution, NominalDuration):
+        return resolution
+    event_starts = pd.DatetimeIndex(
+        [floor_to_event_start(t, resolution, sensor.timezone) for t in schedule.index]
+    )
+    return resolution.anchor(event_starts)
+
+
+def resample_schedule(schedule: pd.Series, sensor: Sensor) -> pd.Series:
+    """Resample a schedule to the resolution of the sensor it is recorded on, by the calendar of that sensor."""
+    if isinstance(sensor.event_resolution, NominalDuration):
+        schedule = schedule.tz_convert(sensor.timezone)
+    return schedule.resample(resolution_to_bins(sensor.event_resolution)).mean()
+
+
 class MetaStorageScheduler(Scheduler):
     """This class defines the constraints of a schedule for a storage device from the
     flex-model, flex-context, and sensor and asset attributes"""
@@ -158,6 +232,10 @@ class MetaStorageScheduler(Scheduler):
     #: containing per-slot values for the reaction rule: the device's setpoint as a function of the deviation ``m_uncontrolled - reference``, as a response curve,
     #: where ``m_uncontrolled`` is the measured uncontrolled power at the connection, see :ref:`reaction_rules`.
     include_reaction: bool = False
+
+    #: What a kWh is worth at the end of the schedule, per stock, as reported with the schedule (see ``_describe_stock_value``).
+    #: Empty if no stock was given a value.
+    stock_values: list[dict] | tuple = ()
 
     COLUMNS = [
         "equals",
@@ -180,6 +258,43 @@ class MetaStorageScheduler(Scheduler):
         """
 
         return self.compute()
+
+    @staticmethod
+    def _power_bands_with_efficiencies(
+        operation_modes: list[dict],
+        charging_efficiency: pd.Series | float,
+        discharging_efficiency: pd.Series | float,
+        index: pd.DatetimeIndex,
+        **query,
+    ) -> list[PowerBand]:
+        """The power bands of a device with an operation mode that states an efficiency of its own.
+
+        Every band gets both efficiencies, as one value per scheduling step:
+        a mode's own, or the device's where the mode states none, or where a time series or sensor it states has no value.
+        They are tuples rather than arrays, because pandas compares the ``attrs`` they are carried on.
+        """
+
+        def per_step(own, device_level: pd.Series | float) -> tuple[float, ...]:
+            values = pd.Series(device_level, index=index, dtype=float)
+            if own is not None:
+                own_values = get_continuous_series_sensor_or_quantity(
+                    variable_quantity=own, unit="dimensionless", **query
+                )
+                values = own_values.astype(float).fillna(values)
+            return tuple(values.tolist())
+
+        return [
+            PowerBand(
+                *OperationModeSchema.signed_band(mode),
+                up_efficiency=per_step(
+                    mode.get("charging_efficiency"), charging_efficiency
+                ),
+                down_efficiency=per_step(
+                    mode.get("discharging_efficiency"), discharging_efficiency
+                ),
+            )
+            for mode in operation_modes
+        ]
 
     def _get_commodity_contexts(
         self, commodities: Iterable[str] = ()
@@ -295,6 +410,7 @@ class MetaStorageScheduler(Scheduler):
         # group references (raising a ValueError).
         self._group_models = inventory.group_entries
         self._group_to_devices = inventory.group_to_devices
+        self._group_device_shares = inventory.group_device_shares
 
         if not skip_validation:
             dangling = inventory.referenced_group_keys - set(
@@ -368,9 +484,11 @@ class MetaStorageScheduler(Scheduler):
                 self.flex_model = [self.flex_model]
             if resolution is None:
                 # in case of no sensors with a non-instantaneous resolution, schedule with a 15-minute resolution
-                resolution = determine_minimum_resampling_resolution(
-                    [s.event_resolution for s in sensors if s is not None],
-                    fallback_resolution=self.default_resolution,
+                resolution = to_scheduling_resolution(
+                    determine_minimum_resampling_resolution(
+                        [s.event_resolution for s in sensors if s is not None],
+                        fallback_resolution=self.default_resolution,
+                    )
                 )
 
         # Work on copies of the device flex-models (aligned with the device indices,
@@ -530,6 +648,8 @@ class MetaStorageScheduler(Scheduler):
         # FlowCommitments on top of these hard constraints.
         ems_constraints: list[pd.DataFrame] = []
         ems_constraint_groups: list[list[int]] = []
+        # Per entry of ems_constraint_groups, the share of each device's power that counts, or None where every device counts in full.
+        ems_constraint_shares: list[dict[int, float] | None] = []
         # A label per entry of ems_constraint_groups: the commodity for a whole connection, the group's reference (``asset:<id>`` or ``sensor:<id>``) for a group.
         ems_constraint_group_labels: list[str] = []
 
@@ -547,6 +667,8 @@ class MetaStorageScheduler(Scheduler):
 
         commodity_contexts = self._get_commodity_contexts(commodity_to_devices)
         price_frames_by_commodity = {}
+        # Per commodity, the consumption price and the production price, as given
+        energy_prices = {}
 
         for commodity, devices in commodity_to_devices.items():
             # Skip commodities without any devices (e.g. no electricity devices in an
@@ -601,6 +723,7 @@ class MetaStorageScheduler(Scheduler):
                 continue
 
             # Energy prices for this commodity.
+            energy_prices[commodity] = (consumption_price, production_price)
             up_deviation_prices = get_continuous_series_sensor_or_quantity(
                 variable_quantity=consumption_price,
                 unit=self.flex_context["shared_currency_unit"] + "/MWh",
@@ -892,6 +1015,7 @@ class MetaStorageScheduler(Scheduler):
                 commodity_ems_constraints["derivative min"] = ems_production_capacity
             ems_constraints.append(commodity_ems_constraints)
             ems_constraint_groups.append(list(devices))
+            ems_constraint_shares.append(None)
             ems_constraint_group_labels.append(commodity)
 
         # Intermediate power constraints on groups of devices (sub-EMS's), declared via
@@ -907,6 +1031,7 @@ class MetaStorageScheduler(Scheduler):
             group_label = f"{group_key[0]}:{group_key[1]}"
             group_commodity = inventory.by_index(leaf_members[0]).commodity
             group_devices = device_list_series(leaf_members, index)
+            group_shares = self._partial_shares(self._group_device_shares[group_key])
 
             group_power_capacity = get_continuous_series_sensor_or_quantity(
                 variable_quantity=group_entry.get("power_capacity_in_mw"),
@@ -935,7 +1060,7 @@ class MetaStorageScheduler(Scheduler):
                 resolve_overlaps="min",
             )
 
-            # Hard bound: the group's summed power may never exceed its (physical)
+            # Hard bound: the group's summed power (each member counting for its share) may never exceed its (physical)
             # power capacity, in either direction.
             group_ems_constraints = initialize_df(
                 StorageScheduler.COLUMNS, start, end, resolution
@@ -944,6 +1069,7 @@ class MetaStorageScheduler(Scheduler):
             group_ems_constraints["derivative min"] = -group_power_capacity
             ems_constraints.append(group_ems_constraints)
             ems_constraint_groups.append(list(leaf_members))
+            ems_constraint_shares.append(group_shares)
             ems_constraint_group_labels.append(group_label)
 
             currency_unit = self.flex_context["shared_currency_unit"]
@@ -982,6 +1108,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -993,6 +1120,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -1027,6 +1155,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -1038,6 +1167,7 @@ class MetaStorageScheduler(Scheduler):
                         index=index,
                         device=group_devices,
                         device_group=f"group:{group_label}",
+                        device_share=group_shares,
                         commodity=group_commodity,
                     )
                 )
@@ -1166,7 +1296,8 @@ class MetaStorageScheduler(Scheduler):
             # in signed MW (positive is consumption), for the device scheduler.
             if operation_modes[d]:
                 device_constraints[d].attrs["operation_modes"] = [
-                    OperationModeSchema.signed_band(mode) for mode in operation_modes[d]
+                    PowerBand(*OperationModeSchema.signed_band(mode))
+                    for mode in operation_modes[d]
                 ]
 
             if sensor_d is not None and sensor_d.get_attribute(
@@ -1355,6 +1486,30 @@ class MetaStorageScheduler(Scheduler):
                 charging_efficiency[d] = roundtrip_efficiency**0.5
                 discharging_efficiency[d] = roundtrip_efficiency**0.5
 
+            # An operation mode may convert at an efficiency of its own, instead of the device's.
+            # The efficiencies at which the device could move its stock the fastest say what it can reach between scheduling ticks.
+            fastest_charging_efficiency = charging_efficiency[d]
+            fastest_discharging_efficiency = discharging_efficiency[d]
+            if any(
+                "charging_efficiency" in mode or "discharging_efficiency" in mode
+                for mode in operation_modes[d] or []
+            ):
+                bands = self._power_bands_with_efficiencies(
+                    operation_modes[d],
+                    charging_efficiency[d],
+                    discharging_efficiency[d],
+                    index=device_constraints[d].index,
+                    query_window=(start, end),
+                    resolution=resolution,
+                    beliefs_before=belief_time,
+                )
+                device_constraints[d].attrs["operation_modes"] = bands
+                fastest_charging_efficiency, fastest_discharging_efficiency = (
+                    efficiencies_at_fastest_stock_change(
+                        bands, consumption_capacity_d, production_capacity_d
+                    )
+                )
+
             # Project off-tick point-like SoC constraints onto the scheduling ticks
             # before they are turned into soft commitments or hard constraints,
             # so that both paths consume on-tick events.
@@ -1379,8 +1534,8 @@ class MetaStorageScheduler(Scheduler):
                         resolution,
                         soc_min[d],
                         soc_max[d],
-                        charging_efficiency=charging_efficiency[d],
-                        discharging_efficiency=discharging_efficiency[d],
+                        charging_efficiency=fastest_charging_efficiency,
+                        discharging_efficiency=fastest_discharging_efficiency,
                     )
                 (
                     soc_targets[d],
@@ -1395,8 +1550,8 @@ class MetaStorageScheduler(Scheduler):
                     resolution,
                     soc_min[d],
                     soc_max[d],
-                    charging_efficiency=charging_efficiency[d],
-                    discharging_efficiency=discharging_efficiency[d],
+                    charging_efficiency=fastest_charging_efficiency,
+                    discharging_efficiency=fastest_discharging_efficiency,
                 )
 
             # The limits as given, before relaxation turns any of them into priced commitments:
@@ -1766,33 +1921,34 @@ class MetaStorageScheduler(Scheduler):
             elif storage_efficiency[d] is not None:
                 device_constraints[d]["efficiency"] = storage_efficiency[d]
 
-            # Convert efficiency from sensor resolution to scheduling resolution
+            # Convert efficiency from sensor resolution to scheduling resolution,
+            # taking a calendar day to be 24 hours, as the efficiency of a day does not say how long that day was.
             if device_constraints[d]["efficiency"].dropna().eq(1).all():
                 # Only missing or unit efficiency; no resampling needed.
                 pass
             elif isinstance(storage_efficiency[d], (Sensor, SensorReference)):
                 # Resample from the resolution of the storage-efficiency sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / storage_efficiency[d].event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    storage_efficiency[d].event_resolution
                 )
             elif sensor_d is not None and sensor_d.event_resolution != timedelta(0):
                 # Resample from the resolution of the power sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / sensor_d.event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    sensor_d.event_resolution
                 )
             elif isinstance(consumption[d], (Sensor, SensorReference)) and consumption[
                 d
             ].event_resolution != timedelta(0):
                 # Resample from the resolution of the consumption sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / consumption[d].event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    consumption[d].event_resolution
                 )
             elif isinstance(production[d], (Sensor, SensorReference)) and production[
                 d
             ].event_resolution != timedelta(0):
                 # Resample from the resolution of the production sensor
-                device_constraints[d]["efficiency"] **= (
-                    resolution / production[d].event_resolution
+                device_constraints[d]["efficiency"] **= resolution / typical_length(
+                    production[d].event_resolution
                 )
             else:
                 raise ValueError(
@@ -1875,7 +2031,19 @@ class MetaStorageScheduler(Scheduler):
         self.original_stock_deltas = original_stock_deltas
         # Device indices each EMS constraint DataFrame applies to (one group per commodity).
         self.ems_constraint_groups = ems_constraint_groups
+        self.ems_constraint_shares = ems_constraint_shares
         self.ems_constraint_group_labels = ems_constraint_group_labels
+        commitments += self._value_stocks_at_end(
+            start,
+            end,
+            resolution,
+            belief_time,
+            soc_at_start,
+            device_constraints,
+            ems_constraints,
+            commitments,
+            energy_prices,
+        )
         return (
             sensors,
             start,
@@ -1886,6 +2054,216 @@ class MetaStorageScheduler(Scheduler):
             ems_constraints,
             commitments,
         )
+
+    @staticmethod
+    def _partial_shares(shares: dict[int, float]) -> dict[int, float] | None:
+        """The given shares of a group's devices, or None where every device counts in full."""
+        return shares if any(share != 1 for share in shares.values()) else None
+
+    def _value_stocks_at_end(
+        self,
+        start: pd.Timestamp,
+        end: pd.Timestamp,
+        resolution: timedelta,
+        belief_time: datetime | None,
+        soc_at_start: list[float | None],
+        device_constraints: list[pd.DataFrame],
+        ems_constraints: list[pd.DataFrame],
+        commitments: list[FlowCommitment | StockCommitment],
+        energy_prices: dict[str, tuple],
+    ) -> list[StockCommitment]:
+        """Value the energy left in each stock at the end of the schedule, so the schedule does not sell or use it all just because it ends.
+
+        See the ``end_value`` module for how the values come about.
+
+        :param soc_at_start:  per device, the starting stock in MWh (set for the first device of each stock only).
+        :param energy_prices: per commodity with energy prices, the consumption price and the production price, as given in the flex-context.
+        """
+        self.stock_values = []
+        clock = TypicalClock(end, pd.Timedelta(resolution))
+        after = (end, end + clock.number_of_steps * clock.step)
+        currency = self.flex_context["shared_currency_unit"]
+
+        def price_after(price) -> np.ndarray:
+            return clock.continue_known(
+                get_continuous_series_sensor_or_quantity(
+                    variable_quantity=price,
+                    unit=currency + "/MWh",
+                    query_window=(end - clock.steps_per_day * clock.step, after[1]),
+                    resolution=resolution,
+                    beliefs_before=belief_time,
+                )
+            )
+
+        def levels_after(soc_values, how: str) -> np.ndarray:
+            """The limits on the stock at the end of each step after the schedule."""
+            if soc_values is None or isinstance(soc_values, pd.Series):
+                return np.full(clock.number_of_steps, np.nan)
+            values = get_continuous_series_sensor_or_quantity(
+                variable_quantity=soc_values,
+                unit="MWh",
+                query_window=(after[0] + resolution, after[1] + resolution),
+                resolution=resolution,
+                beliefs_before=belief_time,
+                as_instantaneous_events=True,
+                resolve_overlaps=how,
+            ).to_numpy(dtype=float)
+            steps = values.reshape(clock.number_of_steps, clock.slots_per_step)
+            return getattr(np, f"f{how}").reduce(steps, axis=1)
+
+        slots_per_hour = timedelta(hours=1) / resolution
+        bounds, bounds_after, modes_after = typical_bounds(device_constraints, clock)
+        stocks = {}
+        changeable = {}
+        for stock_key, devices in self.stock_groups.items():
+            d0 = devices[0]
+            if soc_at_start[d0] is None:
+                continue
+            stock_model = self.stock_models.get(stock_key) or {}
+            low, high = reachable_levels(
+                soc_at_start[d0], devices, bounds, 1 / slots_per_hour
+            )
+            soc_min = stock_model.get("soc_min")
+            soc_max = stock_model.get("soc_max")
+            if soc_min is None:
+                soc_min = default_soc_min(stock_model)
+            soc_min = -np.inf if soc_min is None else soc_min
+            soc_max = np.inf if soc_max is None else soc_max
+            targets = stock_model.get("soc_targets")
+            stocks[stock_key] = TypicalStock(
+                devices=devices,
+                level_min=max(low, soc_min),
+                level_max=min(high, soc_max),
+                minima=np.fmax.reduce(
+                    [
+                        np.full(clock.number_of_steps, soc_min),
+                        levels_after(stock_model.get("soc_minima"), "max"),
+                        levels_after(targets, "max"),
+                    ]
+                ),
+                maxima=np.fmin.reduce(
+                    [
+                        np.full(clock.number_of_steps, soc_max),
+                        levels_after(stock_model.get("soc_maxima"), "min"),
+                        levels_after(targets, "min"),
+                    ]
+                ),
+            )
+            stock = stocks[stock_key]
+            if not np.isfinite([stock.level_min, stock.level_max]).all():
+                # Without limits on the stock or on the power of its devices, there is no telling what more of it is worth.
+                stocks.pop(stock_key)
+            elif stock.level_max - stock.level_min > 1e-9:
+                changeable[stock_key] = d0
+            else:
+                stock.level_max = stock.level_min
+        if not changeable:
+            return []
+
+        prices_after = {
+            commodity: (price_after(consumption_price), price_after(production_price))
+            for commodity, (
+                consumption_price,
+                production_price,
+            ) in energy_prices.items()
+        }
+        max_price = max(
+            (
+                np.nanmax(np.abs(p), initial=0)
+                for ps in prices_after.values()
+                for p in ps
+            ),
+            default=0,
+        )
+        if max_price == 0:
+            # Energy costs nothing after the schedule.
+            return []
+        breach_price = RELATIVE_BREACH_PRICE * max_price
+
+        values = value_stocks(
+            TypicalPeriod(
+                step=clock.hours,
+                breach_price=breach_price,
+                bounds=bounds_after,
+                stocks=stocks,
+                deviations=typical_deviations(
+                    commitments,
+                    clock,
+                    self.device_inventory.commodity_to_devices,
+                    breach_price,
+                    prices_after,
+                ),
+                power_limits=[
+                    (
+                        devices,
+                        clock.repeat_last_day(constraints["derivative min"]),
+                        clock.repeat_last_day(constraints["derivative max"]),
+                        shares,
+                    )
+                    for devices, constraints, shares in zip(
+                        self.ems_constraint_groups,
+                        ems_constraints,
+                        self.ems_constraint_shares,
+                    )
+                ],
+                coupling_groups=self.coupling_groups,
+                balance_groups=self.balance_groups,
+                modes=modes_after,
+            )
+        )
+        if values is None:
+            current_app.logger.warning(
+                "Could not determine what the energy left in storage at the end of the schedule is worth, so the schedule gives it no value."
+            )
+            return []
+        self.stock_values = [
+            self._describe_stock_value(stock_key, d0, *values[stock_key])
+            for stock_key, d0 in changeable.items()
+        ]
+        index = initialize_index(start, end, resolution)
+        return [
+            commitment
+            for stock_key, d0 in changeable.items()
+            for commitment in stock_value_commitments(
+                stock_key, d0, soc_at_start[d0], *values[stock_key], index=index
+            )
+        ]
+
+    def _describe_stock_value(
+        self, stock_key: int, d0: int, breakpoints: np.ndarray, values: np.ndarray
+    ) -> dict:
+        """What the energy left in a stock is worth per kWh, for each range of fill levels, as reported with the schedule.
+
+        :param stock_key:   The key of the stock.
+        :param d0:          The first device of the stock.
+        :param breakpoints: The fill levels between which each value applies, in MWh.
+        :param values:      The value of each range, per MWh.
+        """
+        currency = self.flex_context["shared_currency_unit"]
+        asset = self.device_inventory.devices[d0].asset
+        # Synthetic keys, of stocks without a state-of-charge sensor, are negative.
+        sensor_id = stock_key if stock_key >= 0 else None
+        # Neighbouring ranges of the same value count as one.
+        ranges: list[list[float]] = []
+        for low, high, value in zip(breakpoints, breakpoints[1:], values):
+            low, high = (round(float(level) * 1000, 6) for level in (low, high))
+            value = round(float(value) / 1000, 6)
+            if ranges and ranges[-1][2] == value:
+                ranges[-1][1] = high
+            else:
+                ranges.append([low, high, value])
+        return {
+            "asset": asset.id if asset is not None else None,
+            "state-of-charge": {"sensor": sensor_id} if sensor_id is not None else None,
+            "values": [
+                {
+                    "from": f"{low:.10g} kWh",
+                    "to": f"{high:.10g} kWh",
+                    "value": f"{value:.10g} {currency}/kWh",
+                }
+                for low, high, value in ranges
+            ],
+        }
 
     def _resolve_commitment_scope(
         self, scoped_sensors, scoped_group
@@ -1901,6 +2279,8 @@ class MetaStorageScheduler(Scheduler):
 
         The commitment then binds the *net signed* aggregate of these devices' flow (consumption positive, production negative),
         so consumers add, producers subtract, and any inflexible (fixed) member contributes its fixed signed power.
+        Under a ``group`` scope, a device that belongs to the group for a share of its power contributes that share (see :meth:`_build_scoped_commitment`),
+        whereas a device listed under ``sensors`` always contributes its full power.
 
         :returns: A ``(sorted device indices, human-readable scope description)`` pair.
         """
@@ -1966,7 +2346,18 @@ class MetaStorageScheduler(Scheduler):
         # one shared label makes the engine bind the aggregate flow.
         # The label is unique per commitment, so two scoped commitments never merge, even if they share a name.
         group_label = f"scoped-commitment-{commitment_index}"
+        # Scoped by group, the commitment binds the group's flow, in which each member counts for its share.
+        device_share = (
+            self._partial_shares(
+                self.device_inventory.group_device_shares[
+                    resolve_group_reference(scoped_group)
+                ]
+            )
+            if scoped_group is not None
+            else None
+        )
         return FlowCommitment(
+            device_share=device_share,
             device=pd.Series([scoped_devices] * len(index), index=index),
             device_group=pd.Series({d: group_label for d in scoped_devices}),
             provenance="custom",
@@ -2496,7 +2887,7 @@ class MetaStorageScheduler(Scheduler):
         """
         resolution = self.resolution
         if resolution is None and sensor is not None:
-            resolution = sensor.event_resolution
+            resolution = to_scheduling_resolution(sensor.event_resolution)
         if resolution is None:
             resolution = self.default_resolution
         return soc_lookup_radius(resolution, slack_steps)
@@ -2761,11 +3152,13 @@ class MetaStorageScheduler(Scheduler):
             # projection moves the target to the next scheduling tick. Ceil to the
             # scheduling resolution, so the projected target still falls within the
             # schedule (instead of being disregarded as beyond its end).
-            resolution = self.resolution or sensor.event_resolution
+            resolution = self.resolution or to_scheduling_resolution(
+                sensor.event_resolution
+            )
             if resolution not in (None, timedelta(0)):
-                max_target_datetime = (
-                    pd.Timestamp(max_target_datetime).ceil(resolution).to_pydatetime()
-                )
+                max_target_datetime = ceil_to_resolution(
+                    pd.Timestamp(max_target_datetime), resolution
+                ).to_pydatetime()
             if max_target_datetime > self.end:
                 max_server_horizon = get_max_planning_horizon(sensor.event_resolution)
                 if max_server_horizon:
@@ -2964,7 +3357,9 @@ class MetaStorageScheduler(Scheduler):
                 deserialized[field] = schema.fields[field].deserialize(
                     flex_model[data_key], data_key, flex_model
                 )
-        resolution = self.resolution or (sensor.event_resolution if sensor else None)
+        resolution = self.resolution or (
+            to_scheduling_resolution(sensor.event_resolution) if sensor else None
+        )
         return self._is_pinned_idle(
             deserialized, (self.start, self.end), resolution, self.belief_time
         )
@@ -3067,7 +3462,7 @@ class MetaStorageScheduler(Scheduler):
 
 
 class StorageScheduler(MetaStorageScheduler):
-    __version__ = "10"
+    __version__ = "11"
     __author__ = "Seita"
 
     @staticmethod
@@ -3118,6 +3513,36 @@ class StorageScheduler(MetaStorageScheduler):
                 f" at a soc-delta-breach-price of {price:.6g} {currency_unit}/MWh."
                 " The state-of-charge schedule reflects this."
             )
+        return device_constraints
+
+    @staticmethod
+    def _apply_planned_mode_efficiencies(
+        device_constraints: list[pd.DataFrame], model
+    ) -> list[pd.DataFrame]:
+        """Set each device's conversion efficiencies to those of the operation mode the plan runs it in, at every time step.
+
+        Only devices with an operation mode that states an efficiency of its own are affected.
+        The state-of-charge schedule is then built from the efficiencies the plan converts at, so it shows the stock the plan expects.
+        The mode comes from the solver rather than from the planned power, as modes with overlapping power ranges may convert differently.
+        The device constraints are copied where they change, so the originals are left as they were.
+        """
+        device_constraints = list(device_constraints)
+        for d, constraints in enumerate(device_constraints):
+            bands = StorageScheduler._bands_with_own_efficiency(constraints)
+            if not bands:
+                continue
+            planned = [
+                max(range(len(bands)), key=lambda b: model.device_band[d, b, j].value)
+                for j in model.j
+            ]
+            constraints = constraints.copy()
+            constraints["derivative up efficiency"] = [
+                bands[b].up_efficiency[j] for j, b in enumerate(planned)
+            ]
+            constraints["derivative down efficiency"] = [
+                bands[b].down_efficiency[j] for j, b in enumerate(planned)
+            ]
+            device_constraints[d] = constraints
         return device_constraints
 
     @staticmethod
@@ -3601,7 +4026,9 @@ class StorageScheduler(MetaStorageScheduler):
                 power_series,
                 "MW",
                 consumption_sensor.unit,
-                event_resolution=consumption_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series, consumption_sensor
+                ),
             )
         elif production_sensor is not None and consumption_sensor is None:
             # Full power profile on the production sensor in native scheduler convention.
@@ -3610,7 +4037,9 @@ class StorageScheduler(MetaStorageScheduler):
                 power_series,
                 "MW",
                 production_sensor.unit,
-                event_resolution=production_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series, production_sensor
+                ),
             )
         else:
             # Both sensors defined: clip to non-negative (consumption) and non-positive (production) parts.
@@ -3619,13 +4048,17 @@ class StorageScheduler(MetaStorageScheduler):
                 power_series.clip(lower=0),
                 "MW",
                 consumption_sensor.unit,
-                event_resolution=consumption_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series.clip(lower=0), consumption_sensor
+                ),
             )
             schedules[production_sensor] = convert_units(
                 power_series.clip(upper=0),
                 "MW",
                 production_sensor.unit,
-                event_resolution=production_sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    power_series.clip(upper=0), production_sensor
+                ),
             )
 
     def _reconstruct_commodity_to_devices(self) -> dict[str, list[int]]:
@@ -3774,7 +4207,7 @@ class StorageScheduler(MetaStorageScheduler):
     def _add_group_schedules(
         self, storage_schedule: dict, ems_schedule: list[pd.Series]
     ) -> dict:
-        """Compute each group's aggregate power schedule.
+        """Compute each group's aggregate power schedule, in which each member counts for its share.
 
         - Sensor-referenced groups: the aggregate is recorded under the group's own power
           sensor (as before), added in-place to ``storage_schedule`` (still in MW,
@@ -3793,14 +4226,14 @@ class StorageScheduler(MetaStorageScheduler):
         :returns: Dict mapping each group output sensor to its power schedule.
         """
         group_models = getattr(self, "_group_models", None) or {}
-        group_to_devices = getattr(self, "_group_to_devices", None) or {}
+        group_device_shares = getattr(self, "_group_device_shares", None) or {}
         group_output_schedules: dict = {}
-        for group_key, leaf_members in group_to_devices.items():
+        for group_key, member_shares in group_device_shares.items():
             group_entry = group_models.get(group_key)
-            if group_entry is None or not leaf_members:
+            if group_entry is None or not member_shares:
                 continue
             group_aggregate = pd.concat(
-                [ems_schedule[d] for d in leaf_members],
+                [ems_schedule[d] * share for d, share in member_shares.items()],
                 axis=1,
             ).sum(axis=1)
 
@@ -3831,6 +4264,34 @@ class StorageScheduler(MetaStorageScheduler):
         """
         return np.clip(power, 0, None) * eta_up + np.clip(power, None, 0) / eta_down
 
+    @staticmethod
+    def _stock_change_to_flow(
+        change: np.ndarray, eta_up: np.ndarray, eta_down: np.ndarray
+    ) -> np.ndarray:
+        """Map a per-slot stock change to the device power (MW, consumption positive) that brings it about.
+
+        The inverse of :meth:`_flow_to_stock_change`.
+        """
+        return np.where(change >= 0, change / eta_up, change * eta_down)
+
+    @staticmethod
+    def _own_power_bounds(constraints: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, the least and greatest power the device's own constraints allow (MW, infinite where they set none)."""
+        dmax = constraints["derivative max"].astype(float).to_numpy()
+        dmin = constraints["derivative min"].astype(float).to_numpy()
+        deq = constraints["derivative equals"].astype(float).to_numpy()
+        hi = np.where(np.isnan(dmax), np.inf, dmax)
+        lo = np.where(np.isnan(dmin), -np.inf, dmin)
+        hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
+        lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
+        return lo, hi
+
+    @staticmethod
+    def _bands_with_own_efficiency(constraints: pd.DataFrame) -> list[PowerBand]:
+        """The device's operation modes if any of them converts at an efficiency of its own, or else an empty list."""
+        bands = constraints.attrs.get("operation_modes") or []
+        return bands if any(band.has_own_efficiency for band in bands) else []
+
     def _stock_reachability_band(
         self,
         d: int,
@@ -3855,6 +4316,31 @@ class StorageScheduler(MetaStorageScheduler):
         Storage-efficiency decay is propagated consistently with ``apply_stock_changes_and_losses`` (``how="linear"``).
 
         :returns: (lo, hi) arrays of power bounds in MW (may be ±inf where unconstrained).
+        """
+        y_min, y_max = self._reachable_stock_changes(
+            d, ems_schedule, device_constraints, initial_stock, power_lo, power_hi
+        )
+        # Invert the piecewise-linear flow-to-stock map to obtain power bounds.
+        eta_up_d, eta_down_d = (
+            device_constraints[d][column].astype(float).fillna(1).to_numpy()
+            for column in ("derivative up efficiency", "derivative down efficiency")
+        )
+        lo = self._stock_change_to_flow(y_min, eta_up_d, eta_down_d)
+        hi = self._stock_change_to_flow(y_max, eta_up_d, eta_down_d)
+        return lo, hi
+
+    def _reachable_stock_changes(
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        initial_stock: list[float],
+        power_lo: np.ndarray,
+        power_hi: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per slot, the least and greatest stock change that device ``d``'s own flow may bring about, such that its stock constraints stay reachable.
+
+        See :meth:`_stock_reachability_band`, which expresses them as power.
         """
         n = len(ems_schedule[d])
 
@@ -3928,14 +4414,19 @@ class StorageScheduler(MetaStorageScheduler):
                 .to_numpy(),
             )
 
-        # Device d's stock-change range in a continuation slot, given its power band.
+        # Device d's stock-change range in a continuation slot, given its power band,
+        # in which it may run in any of its operation modes.
+        bands = self._bands_with_own_efficiency(device_constraints[d])
         with np.errstate(invalid="ignore"):
-            change_min = (
-                self._flow_to_stock_change(power_lo, eta_up_d, eta_down_d) + other
-            )
-            change_max = (
-                self._flow_to_stock_change(power_hi, eta_up_d, eta_down_d) + other
-            )
+            if bands:
+                change_min, change_max = banded_stock_change_interval(
+                    bands, power_lo, power_hi
+                )
+            else:
+                change_min = self._flow_to_stock_change(power_lo, eta_up_d, eta_down_d)
+                change_max = self._flow_to_stock_change(power_hi, eta_up_d, eta_down_d)
+            change_min = change_min + other
+            change_max = change_max + other
 
         # Planned absolute stock trajectory of the group.
         planned_changes = other + self._flow_to_stock_change(
@@ -3970,11 +4461,7 @@ class StorageScheduler(MetaStorageScheduler):
         with np.errstate(invalid="ignore"):
             y_max = (a_max - previous_stock * effs) / ceff - other
             y_min = (a_min - previous_stock * effs) / ceff - other
-
-        # Invert the piecewise-linear flow-to-stock map to obtain power bounds.
-        hi = np.where(y_max >= 0, y_max / eta_up_d, y_max * eta_down_d)
-        lo = np.where(y_min >= 0, y_min / eta_up_d, y_min * eta_down_d)
-        return lo, hi
+        return y_min, y_max
 
     @staticmethod
     def _direction_bounds(
@@ -4030,7 +4517,7 @@ class StorageScheduler(MetaStorageScheduler):
         p: float,
         lo: float,
         hi: float,
-        modes: list[tuple[float, float]] | None,
+        modes: list[PowerBand] | list[tuple[float, float]] | None,
         directions: set[str],
         tolerance: float,
     ) -> list[tuple[float, float]]:
@@ -4046,7 +4533,7 @@ class StorageScheduler(MetaStorageScheduler):
         candidate_ranges = [(lo, hi)]
         if modes:
             candidate_ranges = [
-                (max(mode_lo, lo), min(mode_hi, hi)) for mode_lo, mode_hi in modes
+                (max(mode_lo, lo), min(mode_hi, hi)) for mode_lo, mode_hi, *_ in modes
             ]
         ranges = sorted(
             StorageScheduler._cut_to_directions(
@@ -4078,13 +4565,7 @@ class StorageScheduler(MetaStorageScheduler):
             for range_lo, range_hi in ranges
         ]
         # Merge ranges that touch, such as an off mode and a mode starting at zero.
-        merged: list[tuple[float, float]] = []
-        for range_lo, range_hi in ranges:
-            if merged and range_lo <= merged[-1][1] + tolerance:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], range_hi))
-            else:
-                merged.append((range_lo, range_hi))
-        return merged
+        return _join_ranges(ranges, tolerance)
 
     @staticmethod
     def _mode_shaped_miss(
@@ -4172,6 +4653,7 @@ class StorageScheduler(MetaStorageScheduler):
         device_kinks: list[tuple[float, float]] = (),
         energy_value: tuple[float, float, float, float] | None = None,
         downstream: list[dict] = (),
+        own_costs: list[ConvexPWL] | None = None,
     ) -> tuple[list[float], list[float]]:
         """A device's setpoint as a function of the deviation ``dev = m_uncontrolled - reference`` it sees, as breakpoints ``(deviations, powers)``.
 
@@ -4206,11 +4688,14 @@ class StorageScheduler(MetaStorageScheduler):
                                           With them (and ``energy_value``), the connection's cost is replaced by the least cost the later devices can make of it (see :func:`chain_costs`),
                                           so the device absorbs only what they cannot absorb for less, and its curve is its share of the chain's joint optimum.
                                           Without them, the other devices are taken to keep their plans.
+        :param own_costs:                 Per range, what each power in it costs the device itself, next to the connection's cost (see :meth:`_device_setpoint_costs`):
+                                          for a device whose operation modes convert at efficiencies of their own, which no value per MW beyond its plan can express.
+                                          With them (and ``energy_value``, for the connection's marginal prices), ``value_up`` and ``value_down`` are not used, and ranges may touch or overlap.
         :returns:                         The breakpoints, as a list of deviations (ascending) and a list of powers (MW).
         """
         if StorageScheduler.CHECK_CURVE_SEGMENTS:
             StorageScheduler._check_curve_costs(
-                ranges, kinks, device_kinks, energy_value, downstream
+                ranges, kinks, device_kinks, energy_value, downstream, own_costs
             )
         # The hard site capacities, as the highest and lowest connection power they allow, before the kinks at the plan are replaced below.
         hard_max = min(
@@ -4251,6 +4736,9 @@ class StorageScheduler(MetaStorageScheduler):
             ]
             tilt_up = reference_price - value_up
             tilt_down = reference_price - value_down
+            if own_costs is not None:
+                # The device's own costs take the place of its values of energy, so only the reference price is left to make up for.
+                tilt_up = tilt_down = reference_price
         kinks = [kink for kink in kinks if np.isfinite(kink[0]) and kink[1] > 0]
         device_kinks = [
             kink for kink in device_kinks if np.isfinite(kink[0]) and kink[1] > 0
@@ -4268,8 +4756,6 @@ class StorageScheduler(MetaStorageScheduler):
                 tolerance,
             )
             if StorageScheduler.CHECK_CURVE_SEGMENTS:
-                from flexmeasures.data.models.planning.curve_chain import ConvexPWL
-
                 if not all(isinstance(cost, ConvexPWL) for cost in chain):
                     raise TypeError(
                         f"The later devices' least costs must be convex piecewise-linear (ConvexPWL), whose breakpoints the curve enumerates: {chain}."
@@ -4371,7 +4857,12 @@ class StorageScheduler(MetaStorageScheduler):
         for i, c in keys:
             lo, hi = ranges[i]
             static_candidates.append(
-                np.array([lo, hi, p] + [kink[0] for kink in device_kinks], dtype=float)
+                np.array(
+                    [lo, hi, p]
+                    + [kink[0] for kink in device_kinks]
+                    + (list(own_costs[i].xs) if own_costs is not None else []),
+                    dtype=float,
+                )
             )
             moving_candidates.append(
                 np.array(
@@ -4406,14 +4897,25 @@ class StorageScheduler(MetaStorageScheduler):
         # so that a device leaves a mode right where it starts to cross a hard capacity, rather than up to a tolerance past it.
         breach_noise = 1e-9 * max(1.0, power_scale)
 
+        # How many times their rounding errors two costs may differ and still count as equal.
+        # That leaves headroom for the roundings the errors leave out (summing several terms, interpolating a chain's breakpoints, which carry rounding errors of their own).
+        # It is bounded on both sides: with the segment check on, as in the tests, the curve, reaction and linearity tests pass with any factor from 4 to 1e3;
+        # at 2, a near-tie is missed as a breakpoint, and at 1e4, costs that really differ are tied, and either way a segment is not straight.
+        rounding_headroom = 16
+
         def options_many(
             deviations: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break, its breach of a hard site capacity and its cost's rounding error, as arrays ``(cost, tie, power, breach, error)`` of shape (deviations, keys).
+            within: tuple[np.ndarray, np.ndarray] | None = None,
+        ) -> tuple[
+            np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ]:
+            """Per deviation and per range (and combination of the later devices' ranges), its best power, that power's cost, its tie-break, its breach of a hard site capacity, its cost's rounding error and which candidate it is (see `candidate_powers`), as arrays ``(cost, tie, power, breach, error, candidate)`` of shape (deviations, keys).
 
             The best power crosses a hard site capacity least; among those, the cost is convex and piecewise linear in the device's power,
             so its minimum within a range lies at a range end, at a kink, at a hard capacity, or (where it is flat) nearest the plan.
             Costs within their rounding errors of each other count as equal (see `ties_within_error`), and so do breaches within float noise of each other.
+
+            With ``within``, a lowest and highest power per deviation, only the powers between those count: a range without any costs infinitely much.
             """
             x = np.asarray(deviations, dtype=float)[:, None] + offset
             costs = np.empty((x.shape[0], len(keys)))
@@ -4421,9 +4923,13 @@ class StorageScheduler(MetaStorageScheduler):
             powers = np.empty_like(costs)
             breaches = np.empty_like(costs)
             errors = np.empty_like(costs)
+            picks = np.empty(costs.shape, dtype=int)
             rows = np.arange(x.shape[0])
             for key, (i, c) in enumerate(keys):
                 lo, hi = ranges[i]
+                if within is not None:
+                    lo = np.maximum(lo, within[0])[:, None]
+                    hi = np.minimum(hi, within[1])[:, None]
                 unclipped = np.concatenate(
                     [
                         np.broadcast_to(
@@ -4474,6 +4980,10 @@ class StorageScheduler(MetaStorageScheduler):
                         abs(tilt_up),
                         np.where(power < p, abs(tilt_down), 0.0),
                     )
+                if own_costs is not None:
+                    own_cost, own_slopes = pwl_costs(own_costs[i], power)
+                    cost = cost + own_cost
+                    device_slopes = device_slopes + own_slopes
                 # Each slope that adds to a cost multiplies the rounding error of its power, and summing the terms rounds the cost itself.
                 finite = np.isfinite(cost)
                 error = np.where(
@@ -4492,7 +5002,28 @@ class StorageScheduler(MetaStorageScheduler):
                 powers[:, key] = power[rows, j]
                 breaches[:, key] = breach[rows, j]
                 errors[:, key] = error[rows, j]
-            return costs, ties, powers, breaches, errors
+                picks[:, key] = j
+                if within is not None:
+                    outside = (lo > hi)[:, 0]
+                    costs[outside, key] = breaches[outside, key] = np.inf
+                    errors[outside, key] = 0.0
+            return costs, ties, powers, breaches, errors, picks
+
+        def candidate_powers(
+            deviations: np.ndarray, chosen: np.ndarray, picks: np.ndarray
+        ) -> np.ndarray:
+            """Per deviation, the power of one candidate (a column of the candidates in `options_many`) of one key, clipped to the key's range."""
+            powers = np.empty(len(deviations))
+            for k, (deviation, key, pick) in enumerate(zip(deviations, chosen, picks)):
+                static = static_candidates[key]
+                if pick < len(static):
+                    power = static[pick]
+                else:
+                    power = moving_candidates[key][pick - len(static)] - (
+                        deviation + offset
+                    )
+                powers[k] = np.clip(power, *ranges[key_range[key]])
+            return powers
 
         def ties_within_error(
             costs: np.ndarray, errors: np.ndarray, ties: np.ndarray
@@ -4505,10 +5036,7 @@ class StorageScheduler(MetaStorageScheduler):
             """
             rows = np.arange(costs.shape[0])
             lowest = np.argmin(costs, axis=1)
-            # The factor 16 is headroom for the roundings the bound leaves out (summing several terms, interpolating a chain's breakpoints, which carry rounding errors of their own).
-            # It is bounded on both sides: with the segment check on, as in the tests, the curve, reaction and linearity tests pass with any factor from 4 to 1e3;
-            # at 2, a near-tie is missed as a breakpoint, and at 1e4, costs that really differ are tied, and either way a segment is not straight.
-            margin = 16 * (errors + errors[rows, lowest][:, None])
+            margin = rounding_headroom * (errors + errors[rows, lowest][:, None])
             within = costs <= costs[rows, lowest][:, None] + margin
             return np.argmin(np.where(within, ties, np.inf), axis=1)
 
@@ -4541,7 +5069,8 @@ class StorageScheduler(MetaStorageScheduler):
             positions,
             [p]
             + [edge for lo, hi in ranges for edge in (lo, hi)]
-            + [kink[0] for kink in device_kinks],
+            + [kink[0] for kink in device_kinks]
+            + [x for own_cost in own_costs or [] for x in own_cost.xs],
             offset,
         )
         # Between candidates every range's power and cost are linear in the deviation, so where two ranges' costs cross, the choice flips.
@@ -4557,8 +5086,8 @@ class StorageScheduler(MetaStorageScheduler):
             # Probed just inside each interval, where no other range ties at an end; a crossing lies on the line through the probes.
             starts = starts + 1e-9 * span
             ends = ends - 1e-9 * span
-            c0, _, _, b0, _ = options_many(starts)
-            c1, _, _, b1, _ = options_many(ends)
+            c0, _, _, b0, *_ = options_many(starts)
+            c1, _, _, b1, *_ = options_many(ends)
             # Where two ranges' costs cross, and where two ranges that both cross a hard site capacity cross it equally far.
             for v0, v1 in ((c0, c1), (b0, b1)):
                 for a in range(len(keys)):
@@ -4583,44 +5112,55 @@ class StorageScheduler(MetaStorageScheduler):
         rights = np.array([d1 for _, d1 in segments])
         widths = rights - lefts
         rows = np.arange(len(segments))
-        mid_costs, mid_ties, mid_powers, mid_breaches, mid_errors = options_many(
+        mid_costs, mid_ties, _, mid_breaches, mid_errors, mid_picks = options_many(
             lefts + 0.5 * widths
         )
         chosen = best_keys(mid_costs, mid_ties, mid_breaches, mid_errors)
-        # The chosen range's power at two inner points, as right at an end its best power may tie with another.
-        powers_a = options_many(lefts + 0.25 * widths)[2][rows, chosen]
-        powers_b = options_many(lefts + 0.75 * widths)[2][rows, chosen]
-        # The chosen range's power is linear within each segment, as the points above bound every breakpoint of the convex piecewise-linear costs:
-        # extend it to both ends from the inner points, clipped to the range.
-        slopes = (powers_b - powers_a) / (0.5 * widths)
-        bounds = np.array([ranges[key_range[int(i)]] for i in chosen]).reshape(-1, 2)
-        first_powers = np.clip(
-            powers_a - 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
-        )
-        last_powers = np.clip(
-            powers_b + 0.25 * widths * slopes, bounds[:, 0], bounds[:, 1]
-        )
+        # Within a segment, the power and cost of each candidate are linear, as the points above bound every breakpoint of the convex piecewise-linear costs.
+        # The least cost of a range is then linear, too, so the candidate that is best at the midpoint is among the best along the whole segment: follow that one to both ends.
+        # (Looking up the best power at two points instead, and drawing a line through them, goes wrong where candidates tie:
+        # rounding errors can then make the two points pick different candidates, and the line through those is best at neither end.)
+        picks = mid_picks[rows, chosen]
+        first_powers = candidate_powers(lefts, chosen, picks)
+        last_powers = candidate_powers(rights, chosen, picks)
         if StorageScheduler.CHECK_CURVE_SEGMENTS:
-            # Each segment as served must give the best power at its midpoint and just inside both ends, within a few times the tolerance;
+
+            def best_option(at: np.ndarray, within=None) -> tuple[np.ndarray, ...]:
+                """Per deviation, the best power of all ranges (or of those within some powers, see `options_many`), as arrays ``(cost, power, breach, error)``."""
+                costs, ties, powers, breaches, errors, _ = options_many(at, within)
+                best = best_keys(costs, ties, breaches, errors)
+                return tuple(v[rows, best] for v in (costs, powers, breaches, errors))
+
+            # Each segment as served must give a best power at its midpoint and just inside both ends, within a few times the tolerance;
             # otherwise a breakpoint is missing from the ones enumerated above.
             # Just inside an end means a few times the tolerance in (past a jump that a breach within the tolerance moves by as much),
             # or a millionth of the segment, past a jump that rounding errors in large costs (such as the sentinel slope of a hard capacity) move by as much.
             # A segment shorter than four such insets is not checked.
+            # Several powers can cost the same (curtailing a PV panel by as much as a charger would take, say), and then any of them is right.
+            # So this compares costs, not powers: the best power near the served one may cost no more than the best power of all, beyond rounding errors.
+            # Beyond rounding errors means three times what makes a tie: a candidate that costs up to that much more than the best at the midpoint counts as tied there,
+            # and can cost up to twice that much more at an end, as costs are linear along the segment; the third is for the rounding errors at the end itself.
+            # It is the best power near the served one, as at a steep kink (a breach price, say), a power within the tolerance of the best one can still cost clearly more.
             inset = np.maximum(4 * tolerance, 1e-6 * widths)
-            checks = [(lefts + 0.5 * widths, chosen, mid_powers)]
-            for at in (lefts + inset, rights - inset):
-                costs, ties, powers_at, breaches, errors = options_many(at)
-                checks.append((at, best_keys(costs, ties, breaches, errors), powers_at))
-            for at, best, powers_at in checks:
+            for at in (lefts + 0.5 * widths, lefts + inset, rights - inset):
                 line = (
                     first_powers + (last_powers - first_powers) * (at - lefts) / widths
                 )
-                offsets = np.abs(powers_at[rows, best] - line)
-                offsets[widths <= 4 * inset] = 0.0
-                if np.any(offsets > 4 * tolerance):
-                    k = int(np.argmax(offsets))
+                best_cost, best_power, best_breach, best_error = best_option(at)
+                cost, _, breach, error = best_option(
+                    at, within=(line - 4 * tolerance, line + 4 * tolerance)
+                )
+                excess = cost - best_cost
+                missed = (breach > best_breach + breach_noise) | (
+                    excess > 3 * rounding_headroom * (error + best_error)
+                )
+                missed[widths <= 4 * inset] = False
+                if np.any(missed):
+                    k = int(
+                        np.argmax(np.where(missed, np.abs(best_power - line), -1.0))
+                    )
                     raise ResponseCurveSegmentError(
-                        f"The response segment from deviation {lefts[k]} to {rights[k]} (setpoints {first_powers[k]} to {last_powers[k]}) is off the best setpoint by {offsets[k]} at deviation {at[k]}: "
+                        f"The response segment from deviation {lefts[k]} to {rights[k]} (setpoints {first_powers[k]} to {last_powers[k]}) is off the best setpoint by {abs(best_power[k] - line[k])} at deviation {at[k]}, and costs {excess[k]} more there: "
                         f"a breakpoint is missing (ranges {ranges}, plan {p}, planned connection power {planned_connection_power}, kinks {kinks}, device kinks {device_kinks})."
                     )
 
@@ -4661,29 +5201,31 @@ class StorageScheduler(MetaStorageScheduler):
             simplified.pop()
         deviations = [float(d) for d, _ in simplified]
         powers = [float(pw) for _, pw in simplified]
-        # No segment may run through a hole.
+        # No segment may run through a hole. Ranges with a cost of their own may touch, which leaves no hole.
+        joined = ranges if own_costs is None else _join_ranges(ranges, tolerance)
         for (da, pa), (db, pb) in zip(simplified, simplified[1:]):
             if db - da <= tolerance:
                 continue
             assert any(
                 lo - tolerance <= min(pa, pb) and max(pa, pb) <= hi + tolerance
-                for lo, hi in ranges
+                for lo, hi in joined
             ), f"A response segment runs through a hole: {pa} to {pb} in {ranges}."
         return deviations, powers
 
-    #: The keys a later device in a chain may have (see :meth:`_response_curve`): its ranges, plan and values of energy, and the kinks of its groups.
+    #: The keys a later device in a chain may have (see :meth:`_response_curve`): its ranges, plan and values of energy, the kinks of its groups, and its own cost per range (or None).
     CURVE_DOWNSTREAM_KEYS = frozenset(
-        {"ranges", "p", "value_up", "value_down", "device_kinks"}
+        {"ranges", "p", "value_up", "value_down", "device_kinks", "own_costs"}
     )
 
     @staticmethod
-    def _check_curve_costs(
-        ranges, kinks, device_kinks, energy_value, downstream
+    def _check_curve_costs(  # noqa: C901
+        ranges, kinks, device_kinks, energy_value, downstream, own_costs=None
     ) -> None:
         """Raise a TypeError unless every cost :meth:`_response_curve` gets is one it knows to be convex and piecewise linear, with breakpoints it enumerates (see :meth:`_kink_deviations`).
 
         Those are kinks, as ``(position, slope)`` or ``(position, slope, side)`` with a side of -1, 0 or 1 (at the connection, or in the device's own power),
         a device's values of energy, as four numbers,
+        its own cost per range, each a :class:`~flexmeasures.data.models.planning.curve_chain.ConvexPWL` on that range,
         and later devices in a chain, as dicts with only the keys in :attr:`CURVE_DOWNSTREAM_KEYS`, whose least costs are piecewise linear too (see :meth:`_downstream_costs`).
         A cost of any other form (a callable, a curve of another shape, a new key) needs its breakpoints enumerated before it is declared here.
         Only checked with :attr:`CHECK_CURVE_SEGMENTS`, as in the tests.
@@ -4715,7 +5257,21 @@ class StorageScheduler(MetaStorageScheduler):
                         f"{what} must be kinks, as (position, slope) or (position, slope, side) with a side of -1, 0 or 1: {kink}."
                     )
 
+        def check_own_costs(value, of_ranges, what: str):
+            if value is not None and not (
+                len(value) == len(of_ranges)
+                and all(
+                    isinstance(cost, ConvexPWL)
+                    and (cost.xs[0], cost.xs[-1]) == (lo, hi)
+                    for cost, (lo, hi) in zip(value, of_ranges)
+                )
+            ):
+                raise TypeError(
+                    f"{what} must be one convex piecewise-linear cost (ConvexPWL) per range, on that range: {value}."
+                )
+
         check_ranges(ranges, "A device's ranges")
+        check_own_costs(own_costs, ranges, "A device's own costs")
         check_kinks(kinks, "The connection's costs")
         check_kinks(device_kinks, "The costs on the device's groups")
         if energy_value is not None and not (
@@ -4737,6 +5293,9 @@ class StorageScheduler(MetaStorageScheduler):
                     f"A later device in the chain has costs the curve does not know to be piecewise linear: {sorted(unknown)}."
                 )
             check_ranges(device["ranges"], "A later device's ranges")
+            check_own_costs(
+                device.get("own_costs"), device["ranges"], "A later device's own costs"
+            )
             check_kinks(
                 device.get("device_kinks", ()), "The costs on a later device's groups"
             )
@@ -4791,6 +5350,7 @@ class StorageScheduler(MetaStorageScheduler):
         The connection's cost is measured from ``reference_price``, as in :meth:`_response_curve`, and so is each later device's own cost:
         moving ``u`` from its plan costs ``(reference_price - value_up) * u`` upwards and ``(reference_price - value_down) * u`` downwards,
         plus the commitments on groups it belongs to.
+        A device with a cost of its own per range (see :meth:`_device_setpoint_costs`) has that cost instead of its values of energy.
         """
         from flexmeasures.data.models.planning.curve_chain import chain_costs, sample
 
@@ -4811,22 +5371,38 @@ class StorageScheduler(MetaStorageScheduler):
                 if np.isfinite(kink[0]) and kink[1] > 0
             ]
 
-            def own_cost(u, p_j=p_j, up=tilt_up, down=tilt_down, dk=device_kinks):
-                return (
+            range_costs = device.get("own_costs")
+            if range_costs is None:
+                range_costs = [None] * len(device["ranges"])
+            else:
+                tilt_up = tilt_down = reference_price
+
+            def own_cost(
+                u, range_cost, p_j=p_j, up=tilt_up, down=tilt_down, dk=device_kinks
+            ):
+                cost = (
                     up * max(u, 0.0)
                     + down * min(u, 0.0)
                     + StorageScheduler._connection_cost(p_j + u, p_j, dk, tolerance)
                 )
+                if range_cost is not None:
+                    # Right at the range's ends, a rounding error must not put the power outside it.
+                    cost += range_cost(
+                        min(max(p_j + u, range_cost.xs[0]), range_cost.xs[-1])
+                    )
+                return cost
 
             devices.append(
                 [
                     sample(
-                        own_cost,
-                        [0.0] + [kink[0] - p_j for kink in device_kinks],
+                        functools.partial(own_cost, range_cost=range_cost),
+                        [0.0]
+                        + [kink[0] - p_j for kink in device_kinks]
+                        + [x - p_j for x in (range_cost.xs if range_cost else ())],
                         lower=lo - p_j,
                         upper=hi - p_j,
                     )
-                    for lo, hi in device["ranges"]
+                    for (lo, hi), range_cost in zip(device["ranges"], range_costs)
                 ]
             )
         return chain_costs(connection, devices)
@@ -5150,6 +5726,11 @@ class StorageScheduler(MetaStorageScheduler):
         slope_above: np.ndarray,
         tolerance: float,
         commitments: list = (),
+        kinks: list[list[tuple[float, ...]]] | None = None,
+        planned_connection_power: np.ndarray | None = None,
+        group_kinks: list[list[tuple]] | None = None,
+        group_low: np.ndarray | None = None,
+        group_high: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Per slot, device ``d``'s marginal value of energy: what it gains per MW it takes beyond its plan, and what it loses per MW it takes less (price per MW).
 
@@ -5159,14 +5740,18 @@ class StorageScheduler(MetaStorageScheduler):
         and a MW less costs what taking more in another slot costs there (the marginal price just above it),
         each scaled by the device's efficiencies, and only where the device has room to move that way in ``t'``
         and its stock (with its group's other devices at their plans) stays within its limits between ``t`` and ``t'``, soft limits counted as hard ones.
-        Keeping the energy to the end of the horizon (or doing without it) is worth nothing, as the plan values no stock beyond its horizon.
+        The groups the device belongs to (such as a feeder) limit that room in ``t'``, too, with their other devices at their plans (see :meth:`_exchange_room_in_groups`):
+        a battery cannot make up for energy in a slot where its feeder is full already.
+        Keeping the energy to the end of the horizon (or doing without it) is worth what the plan's commitments on the stock at the end say (see :meth:`_value_stocks_at_end`), which count as soft limits.
         Where no exchange is open, the device cannot use (or miss) the energy at any price, which counts as :attr:`HARD_KINK_PRICE`.
         Finally, each value is capped by the connection's own marginal price in slot ``t``, so that the plan stays the device's best choice where nothing deviates.
+        Where the device can only move by a jump to another operation mode, that cap is what the jump costs at the connection per MW, given the connection's ``kinks`` and its planned power
+        (see :meth:`_price_of_jump`): past a site capacity, the plan could not choose that mode, however much it values the energy.
 
         These are the device's marginal values with the other devices at their plans (a one-device exchange):
         where the plan holds a device strictly within its bounds, the value equals the connection's marginal price, as the plan traded them against each other;
         where it holds it at one of its own bounds, the value may lie anywhere beyond, and only an exchange tells.
-        Not yet counted: soft stock limits as breach-priced exchanges, the storage's losses over time, device-level commitments, and exchanges through other devices.
+        Not yet counted: soft stock limits as breach-priced exchanges, the storage's losses over time, commitments on groups that are priced both ways, and exchanges through other devices.
         """
         n = len(ems_schedule[d])
         p = ems_schedule[d].to_numpy(dtype=float)
@@ -5177,18 +5762,14 @@ class StorageScheduler(MetaStorageScheduler):
 
         dc = device_constraints[d]
         # The device's own power ranges, without the stock's reachability (an exchange keeps the stock at the end).
-        dmax = dc["derivative max"].astype(float).to_numpy()
-        dmin = dc["derivative min"].astype(float).to_numpy()
-        deq = dc["derivative equals"].astype(float).to_numpy()
-        hi = np.where(np.isnan(dmax), np.inf, dmax)
-        lo = np.where(np.isnan(dmin), -np.inf, dmin)
-        hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
-        lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
+        lo, hi = self._own_power_bounds(dc)
         modes = dc.attrs.get("operation_modes")
         can_up = np.zeros(n, dtype=bool)
         can_down = np.zeros(n, dtype=bool)
         own_lo = p.copy()
         own_hi = p.copy()
+        cap_up = np.array(slope_above, dtype=float)
+        cap_down = np.array(slope_below, dtype=float)
         for t in range(n):
             ranges = self._response_band(
                 float(p[t]),
@@ -5205,6 +5786,32 @@ class StorageScheduler(MetaStorageScheduler):
             can_up[t] = own[1] > p[t] + tolerance
             can_down[t] = own[0] < p[t] - tolerance
             own_lo[t], own_hi[t] = own
+            if kinks is None or planned_connection_power is None:
+                continue
+            offset = float(planned_connection_power[t]) - p[t]
+            next_up = min((r[0] for r in ranges if r[0] > own[1]), default=None)
+            if next_up is not None and not can_up[t]:
+                cap_up[t] = self._price_of_jump(
+                    p[t], next_up, cap_up[t], kinks[t], offset, tolerance
+                )
+            next_down = max((r[1] for r in ranges if r[1] < own[0]), default=None)
+            if next_down is not None and not can_down[t]:
+                cap_down[t] = self._price_of_jump(
+                    p[t], next_down, cap_down[t], kinks[t], offset, tolerance
+                )
+
+        # What the device's groups leave of its room to make up for energy in each slot, and what doing so costs on their breach-priced limits.
+        # The limits of its groups in the slot it reacts in are not in its value: its curve counts those, or the client keeps them (see :meth:`_group_limits`).
+        exchange_below = np.array(slope_below, dtype=float)
+        exchange_above = np.array(slope_above, dtype=float)
+        if group_kinks is not None:
+            own_lo, own_hi, price_below, price_above = self._exchange_room_in_groups(
+                p, own_lo, own_hi, group_kinks, group_low, group_high, tolerance
+            )
+            can_up = own_hi > p + tolerance
+            can_down = own_lo < p - tolerance
+            exchange_below += price_below
+            exchange_above += price_above
 
         # Stock per MW of extra (or less) power: the charging efficiency where it charges, the inverse discharging efficiency where it discharges.
         eta_up = dc["derivative up efficiency"].astype(float).fillna(1).to_numpy()
@@ -5293,8 +5900,10 @@ class StorageScheduler(MetaStorageScheduler):
             stock=stock,
             soft_limits=soft_limits,
             stock_tolerance=stock_tolerance,
-            slope_below=np.asarray(slope_below, dtype=float),
-            slope_above=np.asarray(slope_above, dtype=float),
+            slope_below=exchange_below,
+            slope_above=exchange_above,
+            cap_up=cap_up,
+            cap_down=cap_down,
         )
         value_up = np.full(n, -hard)
         value_down = np.full(n, hard)
@@ -5312,15 +5921,16 @@ class StorageScheduler(MetaStorageScheduler):
                 if higher_ok and can_down[t2]:
                     value_up[t] = max(
                         value_up[t],
-                        (slope_below[t2] / rate_down[t2] + higher_gain) * rate_up[t],
+                        (exchange_below[t2] / rate_down[t2] + higher_gain) * rate_up[t],
                     )
                 if lower_ok and can_up[t2]:
                     value_down[t] = min(
                         value_down[t],
-                        (slope_above[t2] / rate_up[t2] + lower_cost) * rate_down[t],
+                        (exchange_above[t2] / rate_up[t2] + lower_cost) * rate_down[t],
                     )
             else:
-                # Keeping the energy to the end of the horizon, or doing without it, is worth only what it does on the soft limits on the way.
+                # Keeping the energy to the end of the horizon, or doing without it, is worth what it does on the soft limits on the way,
+                # which include the value of the stock at the end.
                 if higher_ok and room_above[n - 1]:
                     value_up[t] = max(
                         value_up[t], (higher_gain + gain_higher[n - 1]) * rate_up[t]
@@ -5343,17 +5953,377 @@ class StorageScheduler(MetaStorageScheduler):
                 if lower_ok and can_down[t2]:
                     value_up[t] = max(
                         value_up[t],
-                        (slope_below[t2] / rate_down[t2] - higher_cost) * rate_up[t],
+                        (exchange_below[t2] / rate_down[t2] - higher_cost) * rate_up[t],
                     )
                 if higher_ok and can_up[t2]:
                     value_down[t] = min(
                         value_down[t],
-                        (slope_above[t2] / rate_up[t2] - lower_gain) * rate_down[t],
+                        (exchange_above[t2] / rate_up[t2] - lower_gain) * rate_down[t],
                     )
         # The plan is the device's best choice where nothing deviates: no more is worth more than it costs, no less saves more than it is worth.
-        value_up = np.minimum(value_up, slope_above)
-        value_down = np.maximum(value_down, slope_below)
+        value_up = np.minimum(value_up, cap_up)
+        value_down = np.maximum(value_down, cap_down)
         return value_up, value_down
+
+    @staticmethod
+    def _exchange_room_in_groups(
+        p: np.ndarray,
+        low: np.ndarray,
+        high: np.ndarray,
+        group_kinks: list[list[tuple]],
+        group_low: np.ndarray,
+        group_high: np.ndarray,
+        tolerance: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Per slot, the powers a device can move to there to make up for energy it takes (or leaves) in another slot, given the limits of its groups, and what those limits add to the price of doing so.
+
+        A group's hard capacity bounds the device's power.
+        A breach-priced one (or the device's own) counts as a hard one where the plan still keeps within it;
+        where the plan sits at it, or crosses it, moving further costs its breach price, and moving back from beyond it saves that price.
+        Commitments that are priced both ways are left out.
+
+        :param p:           The device's planned power per slot (MW).
+        :param low:         The lowest power the device itself can move to per slot (MW).
+        :param high:        The highest power the device itself can move to per slot (MW).
+        :param group_kinks: Per slot, the kinks of the commitments on the device's groups, in its own power, as given by :meth:`_group_kinks`.
+        :param group_low:   The lowest power the groups' hard capacities leave the device per slot (MW).
+        :param group_high:  The highest power the groups' hard capacities leave the device per slot (MW).
+        :returns:           The lowest and highest power, and what a MW less saves and a MW more costs next to the plan (price per MW), per slot.
+        """
+        low = np.maximum(low, group_low)
+        high = np.minimum(high, group_high)
+        price_below = np.zeros(len(p))
+        price_above = np.zeros(len(p))
+        for t, slot in enumerate(group_kinks):
+            for position, slope, _, side in slot:
+                if side > 0:
+                    if position > p[t] + tolerance:
+                        high[t] = min(high[t], position)
+                    else:
+                        price_above[t] += slope
+                        if position < p[t] - tolerance:
+                            price_below[t] += slope
+                elif side < 0:
+                    if position < p[t] - tolerance:
+                        low[t] = max(low[t], position)
+                    else:
+                        price_below[t] -= slope
+                        if position > p[t] + tolerance:
+                            price_above[t] -= slope
+        # The plan itself is always within the room, whatever the solver's tolerance made of it.
+        return np.minimum(low, p), np.maximum(high, p), price_below, price_above
+
+    @staticmethod
+    def _price_of_jump(
+        p: float,
+        power: float,
+        slope: float,
+        kinks: list[tuple[float, ...]],
+        offset: float,
+        tolerance: float,
+    ) -> float:
+        """What a device's jump from its plan ``p`` to ``power`` costs at the connection where nothing deviates, per MW.
+
+        :param slope:  The connection's marginal price next to the plan, on the side of the jump (see :meth:`_connection_slopes`).
+        :param kinks:  The connection's kinks, in connection power (see :meth:`_kink_slopes`).
+        :param offset: The planned connection power less the device's plan (MW).
+        """
+        side = 1 if power > p else -1
+        distance = side * (power - p)
+        for position, kink_slope, *_ in kinks:
+            # A kink at the plan is in the marginal price already.
+            start = side * (position - offset - p)
+            if np.isfinite(start) and tolerance < start < distance:
+                slope += side * kink_slope * (distance - start) / distance
+        return float(slope)
+
+    def _device_setpoint_costs(  # noqa: C901
+        self,
+        d: int,
+        ems_schedule: list[pd.Series],
+        device_constraints: list[pd.DataFrame],
+        initial_stock: list[float],
+        slope_below: np.ndarray,
+        slope_above: np.ndarray,
+        kinks: list[list[tuple[float, ...]]],
+        planned_connection_power: np.ndarray,
+        device_kinks: list[list[tuple[float, ...]]],
+        ranges: list[list[tuple[float, float]]],
+        tolerance: float,
+        commitments: list = (),
+        group_low: np.ndarray | None = None,
+        group_high: np.ndarray | None = None,
+    ) -> list[list[ConvexPWL]] | None:
+        """Per slot, what each setpoint costs device ``d`` itself, relative to its plan, if its operation modes convert at efficiencies of their own (else None).
+
+        This is what :meth:`_device_energy_values` is to a device that converts at one efficiency per time step.
+        For a device whose modes convert differently, a MW more has no single value:
+        a jump to another mode changes the stock by the difference between what both modes yield,
+        and to make up for it, other slots may have to run in another mode than planned, too.
+        So a setpoint costs what re-planning all later slots costs at least (or saves at most, as a negative cost), over every mode they can run in,
+        each at what it really converts at in that slot, with the stock (and its group's other devices at their plans) within its hard limits throughout (see :func:`costs_of_later_slots`).
+        Earlier slots count as run by the plan: when the device reacts, they are past, so nothing can be made up for there.
+        Where several modes hold a setpoint, the one that is best for the device counts, as in the plan.
+
+        In those later slots, a power costs what the connection's commitments and those on the device's groups make of it, with the other devices at their plans;
+        a hard site capacity limits it, as do the hard capacities of the device's groups, and soft stock limits count at their breach price from where they are crossed.
+        Storage losses count too, and the stock left at the end of the horizon is worth what it is in the plan (see :meth:`_value_stocks_at_end`).
+
+        No setpoint saves the device more than it costs at the connection where nothing deviates, so that the plan stays its best choice there.
+        That does not hold for setpoints past a hard site capacity, which the plan could not choose.
+
+        :param slope_below: Per slot, the connection's marginal price just below the plan (see :meth:`_connection_slopes`).
+        :param slope_above: Per slot, the connection's marginal price just above the plan.
+        :param kinks:       Per slot, the connection's kinks, in connection power (see :meth:`_kink_slopes`).
+        :param planned_connection_power: Per slot, the planned connection power (MW).
+        :param device_kinks: Per slot, the kinks of the commitments on the device's groups, in its own power (see :meth:`_group_kinks`).
+        :param ranges:      Per slot, the ranges the device may move within (see :meth:`_device_band_ranges`).
+        :param group_low:   The lowest power the groups' hard capacities leave the device per slot (MW), which limits what later slots can make up for.
+                            In the slot it reacts in, the client keeps them (see :meth:`_group_limits`).
+        :param group_high:  The highest power the groups' hard capacities leave the device per slot (MW).
+        :returns:           Per slot, the cost as convex pieces, each on a range of its own; ranges may touch, and a power in none of them cannot be made up for.
+        """
+        dc = device_constraints[d]
+        bands = self._bands_with_own_efficiency(dc)
+        if not bands or not self._has_stock(d):
+            return None
+        n = len(ems_schedule[d])
+        p = ems_schedule[d].to_numpy(dtype=float)
+        lo, hi = self._own_power_bounds(dc)
+        # The plan itself is always within the room its groups leave, whatever the solver's tolerance made of it.
+        group_low = (
+            np.full(n, -np.inf) if group_low is None else np.minimum(group_low, p)
+        )
+        group_high = (
+            np.full(n, np.inf) if group_high is None else np.maximum(group_high, p)
+        )
+
+        # The stock of the device's stock group (absolute), with its limits, losses and changes by anything but this device.
+        group_devices = [d]
+        for devices in (self.stock_groups or {}).values():
+            if d in devices:
+                group_devices = list(devices)
+                break
+        d0 = group_devices[0]
+        dcg = device_constraints[d0]
+        initial = float(initial_stock[d0])
+        kept = dcg["efficiency"].astype(float).fillna(1).to_numpy()
+        # A stock that loses everything within a slot is left next to nothing, so that the stock before the slot can be told from the one after it.
+        kept = np.maximum(kept, 1e-9)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            counted = np.where(kept == 1, 1.0, (kept - 1) / np.log(kept))
+
+        def planned_changes(k: int) -> np.ndarray:
+            # The efficiencies are those of the planned modes (see :meth:`_apply_planned_mode_efficiencies`).
+            etas = (
+                device_constraints[k][column].astype(float).fillna(1).to_numpy()
+                for column in ("derivative up efficiency", "derivative down efficiency")
+            )
+            return self._flow_to_stock_change(
+                ems_schedule[k].to_numpy(dtype=float), *etas
+            )
+
+        others = np.zeros(n)
+        for k in group_devices:
+            others += (
+                device_constraints[k]["stock delta"].astype(float).fillna(0).to_numpy()
+            )
+            if k != d:
+                others += planned_changes(k)
+        own_changes = planned_changes(d)
+        stock = np.empty(n)
+        level = initial
+        for t in range(n):
+            level = kept[t] * level + counted[t] * (own_changes[t] + others[t])
+            stock[t] = level
+        smax = dcg["max"].astype(float).to_numpy()
+        smin = dcg["min"].astype(float).to_numpy()
+        seq = dcg["equals"].astype(float).to_numpy()
+        b_max = np.where(np.isnan(seq), np.where(np.isnan(smax), np.inf, smax), seq)
+        b_min = np.where(np.isnan(seq), np.where(np.isnan(smin), -np.inf, smin), seq)
+        # A limit is met within the solver's tolerance, but no more than that:
+        # with holes between the modes, a new schedule might need a whole mode to make up for the least bit missing.
+        high = np.maximum(initial + b_max, stock) + STOCK_TOLERANCE
+        low = np.minimum(initial + b_min, stock) - STOCK_TOLERANCE
+
+        soft_limits: list[list[tuple[float, float, float]]] = [[] for _ in range(n)]
+        for c in commitments:
+            if (
+                not isinstance(c, StockCommitment)
+                or getattr(c, "_type", "each") != "each"
+            ):
+                continue
+            devices = c.device if isinstance(c.device, pd.Series) else [c.device]
+            if not any(dev in group_devices for dev in np.atleast_1d(devices)):
+                continue
+            quantity = np.asarray(c.quantity, dtype=float)[:n]
+            up = np.nan_to_num(np.asarray(c.upwards_deviation_price, dtype=float)[:n])
+            down = np.nan_to_num(
+                np.asarray(c.downwards_deviation_price, dtype=float)[:n]
+            )
+            for t in np.flatnonzero(np.isfinite(quantity)):
+                soft_limits[t].append(
+                    (initial + float(quantity[t]), float(up[t]), float(down[t]))
+                )
+
+        def soft_cost(stocks: np.ndarray, limits: list) -> np.ndarray:
+            return sum(
+                up * np.maximum(stocks - quantity, 0)
+                + down * np.minimum(stocks - quantity, 0)
+                for quantity, up, down in limits
+            )
+
+        # Per slot, what a power costs at the connection (and on the device's groups), relative to the plan, where it bends, and the powers a hard site capacity allows.
+        def connection_costs(t: int):
+            offset = planned_connection_power[t] - p[t]
+            own_kinks = [kink for kink in device_kinks[t] if np.isfinite(kink[0])]
+            above, below = float(slope_above[t]), float(slope_below[t])
+            limit_low = p[t] if below <= -0.5 * self.HARD_KINK_PRICE else -np.inf
+            limit_high = p[t] if above >= 0.5 * self.HARD_KINK_PRICE else np.inf
+            further = []
+            for position, slope, *_ in kinks[t]:
+                position = position - offset
+                if not np.isfinite(position) or abs(position - p[t]) <= tolerance:
+                    continue  # a kink at the plan is in the marginal prices already
+                if slope >= self.HARD_KINK_PRICE:
+                    if position > p[t]:
+                        limit_high = min(limit_high, position)
+                    else:
+                        limit_low = max(limit_low, position)
+                else:
+                    further.append((position, slope))
+
+            def cost(power: np.ndarray) -> np.ndarray:
+                power = np.asarray(power, dtype=float)
+                total = np.where(power > p[t], above, below) * (power - p[t])
+                for position, slope in further:
+                    side = 1 if position > p[t] else -1
+                    total = total + slope * np.maximum(side * (power - position), 0)
+                if own_kinks:
+                    total = total + np.array(
+                        [
+                            self._connection_cost(x, p[t], own_kinks, tolerance)
+                            for x in power
+                        ]
+                    )
+                return total
+
+            bends = [float(p[t])] + [kink[0] for kink in further + own_kinks]
+            return cost, bends, limit_low, limit_high
+
+        def mode_stretches(t: int, limit_low: float, limit_high: float):
+            """The powers each mode can run at, consumption and production apart, each with the stock change per MW."""
+            for band in bands:
+                least = max(band.min, lo[t], limit_low)
+                most = min(band.max, hi[t], limit_high)
+                if least > most + tolerance:
+                    continue
+                least = min(least, most)
+                if most > 0 or least == most == 0:
+                    yield max(least, 0.0), most, float(band.up_efficiency[t])
+                if least < 0:
+                    yield least, min(most, 0.0), 1 / float(band.down_efficiency[t])
+
+        options: list[list[ModeOption]] = []
+        costs_at_connection = []
+        # Per slot, the stock changes a reaction can make there: a deviation may leave room for more than a hard site capacity allows in the plan.
+        reach = []
+        for t in range(n):
+            changes = [own_changes[t]]
+            for least, most, rate in mode_stretches(t, -np.inf, np.inf):
+                changes += [rate * least, rate * most]
+            reach.append((min(changes), max(changes)))
+            cost, bends, limit_low, limit_high = connection_costs(t)
+            costs_at_connection.append((cost, np.array(bends), limit_low, limit_high))
+            # The plan itself is always an option, whatever the solver's tolerance made of it.
+            slot = [ModeOption(own_changes[t], own_changes[t], 0.0, 0.0)]
+            for least, most, rate in mode_stretches(
+                t, max(limit_low, group_low[t]), min(limit_high, group_high[t])
+            ):
+                powers = np.unique(
+                    [least, *(b for b in bends if least < b < most), most]
+                )
+                power_costs = cost(powers)
+                if len(powers) == 1:
+                    change = rate * least
+                    slot.append(
+                        ModeOption(change, change, power_costs[0], power_costs[0])
+                    )
+                for a in range(len(powers) - 1):
+                    slot.append(
+                        ModeOption(
+                            rate * powers[a],
+                            rate * powers[a + 1],
+                            power_costs[a],
+                            power_costs[a + 1],
+                        )
+                    )
+            options.append(slot)
+
+        later_costs = costs_of_later_slots(
+            options,
+            initial,
+            low,
+            high,
+            kept,
+            others,
+            counted,
+            [
+                (
+                    (
+                        functools.partial(soft_cost, limits=limits),
+                        np.array([limit[0] for limit in limits]),
+                    )
+                    if limits
+                    else None
+                )
+                for limits in soft_limits
+            ],
+            reach,
+        )
+
+        # Differences this small are left out of the curves, as they only add breakpoints.
+        slack = 100 * COST_SLACK * cost_scale(options)
+        costs_per_slot = []
+        for t in range(n):
+            # What the later slots cost, by the stock change in this slot.
+            stock_before = kept[t] * (stock[t - 1] if t else initial)
+            cost_of_change = later_costs[t].rescaled(
+                counted[t], stock_before + counted[t] * others[t]
+            )
+            planned_cost = float(cost_of_change(own_changes[t : t + 1])[0])
+            by_mode = [StockCost.point(p[t], planned_cost)]
+            for least, most, rate in mode_stretches(t, -np.inf, np.inf):
+                # The same by the power, rather than by the stock change, for the powers of one mode.
+                if rate > 0:
+                    cost = cost_of_change.rescaled(rate, 0.0)
+                else:
+                    cost = StockCost.flat(least, most).plus_constant(
+                        float(cost_of_change(np.zeros(1))[0])
+                    )
+                by_mode += [
+                    cost.restricted(max(least, range_lo), min(most, range_hi))
+                    for range_lo, range_hi in ranges[t]
+                    if max(least, range_lo) <= min(most, range_hi) + STOCK_NOISE
+                ]
+            total = least_cost(by_mode)
+            relative = total.plus_constant(-float(total(p[t : t + 1])[0]))
+            cost, bends, limit_low, limit_high = costs_at_connection[t]
+
+            def most_saved(power: np.ndarray) -> np.ndarray:
+                # Past a hard site capacity, the plan had no choice, so a setpoint there may save any amount once a deviation leaves room for it.
+                past = np.maximum(limit_low - power, 0) + np.maximum(
+                    power - limit_high, 0
+                )
+                return cost(power) + self.HARD_KINK_PRICE * past
+
+            limits = [x for x in (limit_low, limit_high) if np.isfinite(x)]
+            relative = relative.raised_to(
+                lambda power: -most_saved(power),
+                np.unique(np.concatenate([bends, limits])),
+            )
+            costs_per_slot.append(convex_pieces(relative, tolerance, slack))
+        return costs_per_slot
 
     def _device_energy_value_kinks(  # noqa: C901
         self, d: int, tolerance: float
@@ -5482,7 +6452,9 @@ class StorageScheduler(MetaStorageScheduler):
                 reach = (
                     inputs["reach_hi"][t] if direction == 1 else inputs["reach_lo"][t]
                 )
-                cap_value = slope_above[t] if direction == 1 else slope_below[t]
+                cap_value = (
+                    inputs["cap_up"][t] if direction == 1 else inputs["cap_down"][t]
+                )
                 position = p[t]
                 previous = None
                 for width, value in steps:
@@ -5726,6 +6698,12 @@ class StorageScheduler(MetaStorageScheduler):
         reference = device.sensor_reference
         return reference.get("sensor") if isinstance(reference, dict) else reference
 
+    def _shares_in_group(self, g: int) -> dict[int, float]:
+        """Per device under EMS constraint ``g``, the share of its power that counts towards it."""
+        shares = getattr(self, "ems_constraint_shares", None) or []
+        shares_in_g = (shares[g] if g < len(shares) else None) or {}
+        return {k: shares_in_g.get(k, 1.0) for k in self.ems_constraint_groups[g]}
+
     def _is_group_constraint(self, g: int) -> bool:
         """Whether EMS constraint ``g`` is a group's power capacity, rather than a commodity's whole connection: groups are labelled ``asset:<id>`` or ``sensor:<id>``."""
         labels = getattr(self, "ems_constraint_group_labels", None) or []
@@ -5775,6 +6753,8 @@ class StorageScheduler(MetaStorageScheduler):
         or a custom commitment scoped to some devices (``sensors`` or ``group``).
         The device's own breach-priced consumption or production capacity counts as such a kink too (a group of the device alone), even where the device is alone on its connection.
         A group's hard power capacity bounds the device's power to what keeps the group's flow within it.
+        Where only a share of the device's power counts towards the group, the device has to move by that much more to move the group's flow by the same amount:
+        the kink lies at ``p + (q - planned group flow) / share`` instead, its slope is the prices' difference times the share, and the room under a hard capacity is divided by the share, too.
         Each kink comes as ``(position, slope, label, side)``, with the label of the commitment's group and the side beyond which it costs:
         a commitment priced one way only (such as a breach-priced capacity) costs only beyond it, also where the plan sits at it (see :meth:`_connection_cost`),
         as moving back within a capacity breaches nothing.
@@ -5783,10 +6763,10 @@ class StorageScheduler(MetaStorageScheduler):
         """
         p = ems_schedule[d].to_numpy(dtype=float)
 
-        def planned(devices) -> np.ndarray:
+        def planned(devices, shares: dict[int, float]) -> np.ndarray:
             return sum(
                 (
-                    ems_schedule[k].to_numpy(dtype=float)
+                    ems_schedule[k].to_numpy(dtype=float) * shares.get(k, 1.0)
                     for k in devices
                     if k < len(ems_schedule)
                 ),
@@ -5802,6 +6782,8 @@ class StorageScheduler(MetaStorageScheduler):
                 continue
             if self._device_group_labels(c) <= set(commodity_to_devices_keys):
                 continue  # a commitment on a whole connection (see :meth:`_kink_slopes`)
+            shares = c.device_share or {}
+            share = shares.get(d, 1.0)
             for t in range(n):
                 devices = c.device.iloc[t]
                 devices = (
@@ -5813,20 +6795,21 @@ class StorageScheduler(MetaStorageScheduler):
                 # except a device's own, such as its breach-priced consumption or production capacity, which binds the device even where it is alone on its connection.
                 if d not in devices or (
                     not self._is_group_commitment(c)
+                    and not shares
                     and not (devices == {d} and self._is_device_commitment(c))
                     and any(devices >= full for full in full_sets)
                 ):
                     continue
                 up = float(c.upwards_deviation_price.iloc[t])
                 down = float(c.downwards_deviation_price.iloc[t])
-                slope = up - down
+                slope = (up - down) * share
                 position = float(c.quantity.iloc[t])
                 if slope > 0 and np.isfinite(position):
-                    others = float(planned(devices)[t]) - p[t]
+                    others = float(planned(devices, shares)[t]) - share * p[t]
                     label = next(iter(self._device_group_labels(c)), None)
                     # A commitment priced one way only is a soft capacity: it costs only beyond it (as on the connection, see :meth:`_custom_connection_kinks`).
                     side = 1 if down == 0 else (-1 if up == 0 else 0)
-                    kinks[t].append((position - others, slope, label, side))
+                    kinks[t].append(((position - others) / share, slope, label, side))
 
         low = np.full(n, -np.inf)
         high = np.full(n, np.inf)
@@ -5834,11 +6817,19 @@ class StorageScheduler(MetaStorageScheduler):
             group_devices = set(group_devices)
             if d not in group_devices or not self._is_group_constraint(g):
                 continue
-            others = planned(group_devices) - p
+            shares = self._shares_in_group(g)
+            share = shares[d]
+            others = planned(group_devices, shares) - share * p
             cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
             cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
-            high = np.fmin(high, np.where(np.isnan(cap_max), np.inf, cap_max - others))
-            low = np.fmax(low, np.where(np.isnan(cap_min), -np.inf, cap_min - others))
+            high = np.fmin(
+                high,
+                np.where(np.isnan(cap_max), np.inf, (cap_max - others) / share),
+            )
+            low = np.fmax(
+                low,
+                np.where(np.isnan(cap_min), -np.inf, (cap_min - others) / share),
+            )
         return kinks, low, high
 
     def _group_limits(
@@ -5856,7 +6847,9 @@ class StorageScheduler(MetaStorageScheduler):
         the reference is the group's planned flow, and the range runs from its lower to its upper limit, each less the reference (MW; infinite where there is none).
         The limits are the group's hard ``power-capacity`` and its breach-priced ``consumption-capacity`` and ``production-capacity``;
         a breach-priced limit the plan already crosses is no limit to react to, so it is left out on that side.
-        The members are the sensors of the group's devices, so the client can tell which devices' moves count towards the group.
+        The members are the sensors of the group's devices, so the client can tell which devices' moves count towards the group,
+        and the shares, in the order of the members, say for how much: the reference and range are in the group's own flow, so a member has its room divided by its share.
+        A device may belong to several groups that do not hold one another, such as the phases of a connection; each of them is a limit of its own to keep.
         """
         p_all = [s_.to_numpy(dtype=float) for s_ in ems_schedule]
         labels = getattr(self, "ems_constraint_group_labels", None) or []
@@ -5867,7 +6860,8 @@ class StorageScheduler(MetaStorageScheduler):
                 continue
             label = labels[g] if g < len(labels) else str(g)
             members = [k for k in sorted(group_devices) if k < len(p_all)]
-            planned = sum((p_all[k] for k in members), np.zeros(n))
+            shares = self._shares_in_group(g)
+            planned = sum((p_all[k] * shares[k] for k in members), np.zeros(n))
             cap_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
             cap_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
             high = np.where(np.isnan(cap_max), np.inf, cap_max)
@@ -5894,6 +6888,7 @@ class StorageScheduler(MetaStorageScheduler):
                 group = {
                     "group": label,
                     "members": [self._member_sensor(k, sensors) for k in members],
+                    "shares": [shares[k] for k in members],
                     "reference": float(planned[t]),
                     "range": (
                         float(min(low[t] - planned[t], 0.0)),
@@ -5928,13 +6923,31 @@ class StorageScheduler(MetaStorageScheduler):
         dc = device_constraints[d]
 
         # The device's own power bounds.
-        dmax = dc["derivative max"].astype(float).to_numpy()
-        dmin = dc["derivative min"].astype(float).to_numpy()
-        deq = dc["derivative equals"].astype(float).to_numpy()
-        hi = np.where(np.isnan(dmax), np.inf, dmax)
-        lo = np.where(np.isnan(dmin), -np.inf, dmin)
-        hi = np.where(np.isnan(deq), hi, np.fmin(hi, deq))
-        lo = np.where(np.isnan(deq), lo, np.fmax(lo, deq))
+        lo, hi = self._own_power_bounds(dc)
+        bands = self._bands_with_own_efficiency(dc)
+        if bands:
+            # The same stock change takes a different power in each operation mode, so each mode is narrowed by itself.
+            y_min, y_max = self._reachable_stock_changes(
+                d, ems_schedule, device_constraints, initial_stock, lo, hi
+            )
+            narrowed = []
+            with np.errstate(divide="ignore", invalid="ignore"):
+                for band in bands:
+                    etas = np.array(band.up_efficiency), np.array(band.down_efficiency)
+                    low = self._stock_change_to_flow(y_min, *etas)
+                    high = self._stock_change_to_flow(y_max, *etas)
+                    narrowed.append((np.fmax(band.min, low), np.fmin(band.max, high)))
+            return [
+                self._response_band(
+                    float(p[t]),
+                    float(lo[t]),
+                    float(hi[t]),
+                    [(float(low[t]), float(high[t])) for low, high in narrowed],
+                    directions,
+                    tolerance,
+                )
+                for t in range(len(p))
+            ]
         # Stock reachability under a one-slot deviation, with the device's own bounds as its re-planning room.
         lo_s, hi_s = self._stock_reachability_band(
             d, ems_schedule, device_constraints, initial_stock, lo, hi
@@ -5997,7 +7010,10 @@ class StorageScheduler(MetaStorageScheduler):
             hard_min = np.full(n, np.nan)
             for g, group_devices in enumerate(ems_constraint_groups):
                 # The site capacity of a commodity constrains the group of all its devices.
-                if set(group_devices) != device_set:
+                # A group that holds them all for a share of their power has another flow than the connection.
+                if set(group_devices) != device_set or any(
+                    share != 1 for share in self._shares_in_group(g).values()
+                ):
                     continue
                 hard_max = ems_constraints[g]["derivative max"].astype(float).to_numpy()
                 hard_min = ems_constraints[g]["derivative min"].astype(float).to_numpy()
@@ -6213,7 +7229,7 @@ class StorageScheduler(MetaStorageScheduler):
         Per flexible device and slot, this returns:
 
         - ``p``: the planned power (MW, consumption positive), the schedule itself;
-        - ``react``: 1 where the device reacts, 0 otherwise (deprecated, as is ``band``; the API derives both from the curve).
+        - ``react``: 1 where the device reacts, 0 otherwise (internal, as is ``band``: neither is served or stored with the scheduling job).
           On the kink, the device reacts wherever it has room to move; off the kink, where its curve is not flat.
           The intended power is the capacity where a capacity binds (hard, or breach-priced and met), the planned connection power at the window's traded peak breach, else the price kink (see :meth:`_intended_connection_power`),
           the same for every reacting device, whatever it could reach itself.
@@ -6419,9 +7435,34 @@ class StorageScheduler(MetaStorageScheduler):
                 group_high=group_high,
                 values_up=None,
                 values_down=None,
+                own_costs=None,
             )
             if self.CURVE_DEVICE_VALUES:
-                plan_below, plan_above = plan_slopes[device_commodity[d]]
+                commodity = device_commodity[d]
+                plan_below, plan_above = plan_slopes[commodity]
+                info["own_costs"] = self._device_setpoint_costs(
+                    d,
+                    ems_schedule,
+                    device_constraints,
+                    initial_stock,
+                    plan_below,
+                    plan_above,
+                    kink_slopes[commodity],
+                    planned_net[commodity],
+                    [
+                        [self._unlabeled_kink(kink) for kink in slot]
+                        for slot in group_kinks
+                    ],
+                    device_ranges[d],
+                    tolerance,
+                    commitments=commitments,
+                    group_low=group_low,
+                    group_high=group_high,
+                )
+            if info["own_costs"] is not None:
+                # What the energy is worth is in the device's own costs; its values only need to lie between the connection's marginal prices.
+                info["values_up"], info["values_down"] = plan_above, plan_below
+            elif self.CURVE_DEVICE_VALUES:
                 info["values_up"], info["values_down"] = self._device_energy_values(
                     d,
                     ems_schedule,
@@ -6431,6 +7472,11 @@ class StorageScheduler(MetaStorageScheduler):
                     plan_above,
                     tolerance,
                     commitments=commitments,
+                    kinks=kink_slopes[commodity],
+                    planned_connection_power=planned_net[commodity],
+                    group_kinks=group_kinks,
+                    group_low=group_low,
+                    group_high=group_high,
                 )
                 if self.CURVE_VALUE_STEPS and self.CURVE_DEVICE_VALUES is True:
                     # Where the device's value of energy drops as it moves further, as kinks in its own power, next to its groups' ones.
@@ -6475,8 +7521,18 @@ class StorageScheduler(MetaStorageScheduler):
             device_info[d] = info
 
         def cut_ranges(d: int, t: int) -> list[tuple[float, float]]:
-            """Device ``d``'s ranges in slot ``t``: every group's limits are served next to the curves for the client to keep (see :meth:`_group_limits`), so no group cuts them here."""
+            """Device ``d``'s ranges in slot ``t``: every group's limits are served next to the curves for the client to keep (see :meth:`_group_limits`), so no group cuts them here.
+
+            A device with a cost of its own per setpoint gets a range per convex piece of that cost (see :meth:`_device_setpoint_costs`).
+            """
+            costs = own_costs(d, t)
+            if costs is not None:
+                return [(cost.xs[0], cost.xs[-1]) for cost in costs]
             return device_ranges[d][t]
+
+        def own_costs(d: int, t: int) -> list[ConvexPWL] | None:
+            costs = device_info[d]["own_costs"]
+            return None if costs is None else costs[t]
 
         def has_room(d: int, t: int) -> bool:
             ranges = device_ranges[d][t]
@@ -6507,6 +7563,7 @@ class StorageScheduler(MetaStorageScheduler):
                         device_kinks=info[
                             "group_kinks_all" if all_kinks else "group_kinks"
                         ][t],
+                        own_costs=own_costs(d2, t),
                     )
                 )
             return later
@@ -6540,7 +7597,7 @@ class StorageScheduler(MetaStorageScheduler):
 
             def curve_ranges(t: int) -> list[tuple[float, float]]:
                 """The device's ranges in slot ``t``; the room its groups leave it is the client's to keep (see :meth:`_group_limits`)."""
-                return device_ranges[d][t]
+                return cut_ranges(d, t)
 
             device_kink_slopes = self._device_kinks_for(
                 d, kink_slopes.get(commodity, [[]] * n)
@@ -6613,6 +7670,7 @@ class StorageScheduler(MetaStorageScheduler):
                     tolerance,
                     energy_value=device_value(t, curve_connection_power),
                     downstream=downstream_of(d, t, all_kinks=True),
+                    own_costs=own_costs(d, t),
                 )
                 soft_curve_at[t] = (build, device_info[d]["group_kinks_labeled"][t])
                 return build(device_kinks=device_info[d]["group_kinks_all"][t])
@@ -6640,6 +7698,7 @@ class StorageScheduler(MetaStorageScheduler):
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
                         downstream=downstream_of(d, t),
+                        own_costs=own_costs(d, t),
                     )
                 )
                 soft_responses[t] = soft_response(t, curve_connection_power)
@@ -6674,6 +7733,7 @@ class StorageScheduler(MetaStorageScheduler):
                         device_kinks=group_kinks[t],
                         energy_value=device_value(t, curve_connection_power),
                         downstream=downstream_of(d, t),
+                        own_costs=own_costs(d, t),
                     )
                     soft_responses[t] = soft_response(t, curve_connection_power)
                 if at_kink:
@@ -6739,6 +7799,8 @@ class StorageScheduler(MetaStorageScheduler):
         The client keeps such a group within its breach-priced range, unless the curve takes it further at the deviation it sees (up to the hard range):
         then breaching the group's limit costs less than what the connection would cost otherwise, so the group gives way.
         The curve walks the chain with each device's curve counting its groups' breach-priced kinks, and sums the moves of the group's members.
+        Where the members count for different shares, that walk may let a member with a small share move before one with a large share, as it breaches the limit for less.
+        A client cannot know: it gives the group's room to the devices in their order. So the group then gets the room for the same summed move, made in that order (see ``client_walk``).
         The curve is exact: every device's curve is piecewise linear in the residual deviation it sees, so the walk is piecewise linear in the deviation,
         and its breakpoints are found device by device, in chain order:
         where the residual a device sees crosses a point of its curves, where a member's cap starts or stops binding, and where the group meets its hard range.
@@ -6774,7 +7836,8 @@ class StorageScheduler(MetaStorageScheduler):
                                 + max(abs(x) for x in curve[0])
                             )
                     span = max(span, 1e-6)
-                    member_sensors = set(group["members"])
+                    # The share of each member's power that counts towards the group, by its sensor.
+                    member_shares = dict(zip(group["members"], group["shares"]))
                     soft_low, soft_high = group["range"]
                     hard_low, hard_high = group["hard-range"]
                     label = f"group:{group['group']}"
@@ -6783,7 +7846,7 @@ class StorageScheduler(MetaStorageScheduler):
                     def penalty_curve(d: int, side: int):
                         """Member ``d``'s curve with this group's breach price on its whole move up (``side`` 1) or down (``side`` -1), or None.
 
-                        Its soft curve has the group's kink where the other members' plans put it, at ``p + soft_high`` (or ``p + soft_low``) in its own power;
+                        Its soft curve has the group's kink where the other members' plans put it, at ``p + soft_high`` (or ``p + soft_low``) in its own power, with the group's room divided by the member's share;
                         moved to its plan, the breach costs from the first kW on.
                         With the room the members before it leave at ``room``, the member's move with the group's kink there is its move without the kink where that stays within the room,
                         and otherwise the room, or further where even the breach price from the first kW on pays (its move on this curve, if it moves that way):
@@ -6797,7 +7860,8 @@ class StorageScheduler(MetaStorageScheduler):
                         if stored is not None:
                             build, kinks = stored
                             p = float(ems_schedule[d].iloc[t])
-                            limit = p + (soft_high if side > 0 else soft_low)
+                            share = member_shares[by_device[d]["sensor"]]
+                            limit = p + (soft_high if side > 0 else soft_low) / share
                             moved_kinks = []
                             matched = False
                             for kink in kinks:
@@ -6823,10 +7887,11 @@ class StorageScheduler(MetaStorageScheduler):
 
                         With a ``stage``, stop at that device of the chain and return what decides its move:
                         first the residual it sees, then (for a member) the quantities whose sign change makes its cap start or stop binding.
-                        Without one, return the members' summed move.
+                        Without one, return the members' summed move, each counting for its share, and the same with each counting in full.
                         """
                         residual = float(x)
                         moved = 0.0
+                        moved_in_full = 0.0
                         for k, d in enumerate(chain):
                             curve = curve_of(d)
                             if curve is None:
@@ -6835,11 +7900,13 @@ class StorageScheduler(MetaStorageScheduler):
                                 continue
                             p = float(ems_schedule[d].iloc[t])
                             move = evaluate_curve(list(zip(*curve)), residual) - p
-                            if by_device[d]["sensor"] in member_sensors:
+                            if by_device[d]["sensor"] in member_shares:
                                 # The member moves freely within the room the members before it leave,
                                 # and past it as far as breaching pays to it (see ``penalty_curve``).
-                                room_high = soft_high - moved
-                                room_low = soft_low - moved
+                                # In the member's own power, that room is divided by its share.
+                                share = member_shares[by_device[d]["sensor"]]
+                                room_high = (soft_high - moved) / share
+                                room_low = (soft_low - moved) / share
                                 quantities = [residual, room_high, room_low]
                                 up, down = max(room_high, 0.0), min(room_low, 0.0)
                                 for side in (1, -1):
@@ -6860,13 +7927,43 @@ class StorageScheduler(MetaStorageScheduler):
                                 if k == stage:
                                     return quantities
                                 move = min(max(move, down), up)
-                                moved += move
+                                moved += share * move
+                                moved_in_full += move
                             elif k == stage:
                                 return [residual]
                             residual += move
+                        return [moved, moved_in_full]
+
+                    def client_walk(x: float, stage: int | None = None) -> list[float]:
+                        """Walk the chain at deviation ``x`` as a client does: each device makes the move of its served curve, until the members have moved as much as in ``walk``.
+
+                        With a ``stage``, stop at that device of the chain and return what decides its move, as ``walk`` does.
+                        Without one, return the members' summed move, each counting for its share.
+                        """
+                        residual = float(x)
+                        moved = 0.0
+                        left = walk(x)[1]
+                        for k, d in enumerate(chain):
+                            curve = curve_of(d)
+                            if curve is None:
+                                if k == stage:
+                                    return [residual]
+                                continue
+                            p = float(ems_schedule[d].iloc[t])
+                            move = evaluate_curve(list(zip(*curve)), residual) - p
+                            share = member_shares.get(by_device[d]["sensor"])
+                            if k == stage:
+                                return [residual] + (
+                                    [] if share is None else [left, move, move - left]
+                                )
+                            if share is not None:
+                                move = min(max(move, min(left, 0.0)), max(left, 0.0))
+                                left -= move
+                                moved += share * move
+                            residual += move
                         return [moved]
 
-                    def ends(a: float, b: float, stage: int | None = None):
+                    def ends(a: float, b: float, stage: int | None = None, walk=walk):
                         """The walk's quantities at both ends of a piece ``(a, b)`` on which it is linear, as the limits from inside the piece."""
                         v1 = walk(a + (b - a) / 3, stage)
                         v2 = walk(a + 2 * (b - a) / 3, stage)
@@ -6876,12 +7973,12 @@ class StorageScheduler(MetaStorageScheduler):
                         )
 
                     def split(
-                        xs: list[float], stage: int | None, levels_of
+                        xs: list[float], stage: int | None, levels_of, walk=walk
                     ) -> list[float]:
                         """Add to the breakpoints ``xs`` where a quantity of the walk crosses one of its levels inside a piece."""
                         found = []
                         for a, b in zip(xs, xs[1:]):
-                            at_a, at_b = ends(a, b, stage)
+                            at_a, at_b = ends(a, b, stage, walk)
                             for i, (va, vb) in enumerate(zip(at_a, at_b)):
                                 if vb == va:
                                     continue
@@ -6907,7 +8004,7 @@ class StorageScheduler(MetaStorageScheduler):
                         soft_curve = curve_of(d, soft=True)
                         if soft_curve is not None:
                             curve_points |= set(soft_curve[0])
-                        if by_device[d]["sensor"] in member_sensors:
+                        if by_device[d]["sensor"] in member_shares:
                             for side in (1, -1):
                                 curve_pen = penalty_curve(d, side)
                                 if curve_pen is not None:
@@ -6917,12 +8014,40 @@ class StorageScheduler(MetaStorageScheduler):
                             xs, k, lambda i: sorted(curve_points) if i == 0 else []
                         )
                         # and where a member's cap starts or stops binding.
-                        if by_device[d]["sensor"] in member_sensors:
+                        if by_device[d]["sensor"] in member_shares:
                             xs = split(xs, k, lambda i: [0.0] if i > 0 else [])
+                    group_walk = walk
+                    member_shares_in_chain = {
+                        member_shares[by_device[d]["sensor"]]
+                        for d in chain
+                        if by_device[d]["sensor"] in member_shares
+                    }
+                    if len(member_shares_in_chain) > 1:
+                        group_walk = client_walk
+                        for k, d in enumerate(chain):
+                            curve = curve_of(d)
+                            if curve is None:
+                                continue
+                            # Where the residual the device then sees crosses a point of its curve, and where the members' summed move is reached.
+                            curve_points = set(curve[0])
+                            xs = split(
+                                xs,
+                                k,
+                                lambda i: sorted(curve_points) if i == 0 else [],
+                                client_walk,
+                            )
+                            xs = split(
+                                xs, k, lambda i: [0.0] if i > 0 else [], client_walk
+                            )
                     # Never past the group's hard range, so that the curve's span is all a client needs of it (the hard range itself is not served).
-                    xs = split(xs, None, lambda i: [hard_low, hard_high])
+                    xs = split(
+                        xs,
+                        None,
+                        lambda i: [hard_low, hard_high] if i == 0 else [],
+                        group_walk,
+                    )
                     # Each breakpoint gets the walk's limits from either side: one point, or two at a jump.
-                    pieces = [ends(a, b) for a, b in zip(xs, xs[1:])]
+                    pieces = [ends(a, b, walk=group_walk) for a, b in zip(xs, xs[1:])]
                     points = [[xs[0], pieces[0][0][0]]]
                     for i in range(1, len(xs) - 1):
                         left, right = pieces[i - 1][1][0], pieces[i][0][0]
@@ -6991,6 +8116,9 @@ class StorageScheduler(MetaStorageScheduler):
             device_constraints=device_constraints,
             ems_constraints=ems_constraints,
             ems_constraint_groups=self.ems_constraint_groups,
+            ems_constraint_shares=(
+                self.ems_constraint_shares if any(self.ems_constraint_shares) else None
+            ),
             commitments=commitments,
             initial_stock=initial_stock,
             stock_groups=self.stock_groups,
@@ -7004,6 +8132,9 @@ class StorageScheduler(MetaStorageScheduler):
             raise InfeasibleProblemException(tc)
         if tc == "maxTimeLimit":
             current_app.logger.warning(time_limit_warning(scheduler_results))
+        device_constraints = self._apply_planned_mode_efficiencies(
+            device_constraints, model
+        )
         device_constraints = self._apply_stock_delta_slack(
             device_constraints,
             model,
@@ -7043,7 +8174,9 @@ class StorageScheduler(MetaStorageScheduler):
                 storage_schedule[sensor],
                 "MW",
                 sensor.unit,
-                event_resolution=sensor.event_resolution,
+                event_resolution=duration_of_events_around(
+                    storage_schedule[sensor], sensor
+                ),
             )
             for sensor in storage_schedule.keys()
             if sensor is not None
@@ -7082,16 +8215,14 @@ class StorageScheduler(MetaStorageScheduler):
         # Resample each device schedule to the resolution of the device's power sensor
         if self.resolution is None:
             storage_schedule = {
-                sensor: storage_schedule[sensor]
-                .resample(to_calendar_offset(sensor.event_resolution))
-                .mean()
+                sensor: resample_schedule(storage_schedule[sensor], sensor)
                 for sensor in storage_schedule.keys()
                 if sensor is not None
             }
             consumption_production_schedule = {
-                sensor: consumption_production_schedule[sensor]
-                .resample(to_calendar_offset(sensor.event_resolution))
-                .mean()
+                sensor: resample_schedule(
+                    consumption_production_schedule[sensor], sensor
+                )
                 for sensor in consumption_production_schedule.keys()
             }
 
@@ -7158,6 +8289,11 @@ class StorageScheduler(MetaStorageScheduler):
                     "unit": self.flex_context["shared_currency_unit"],
                 },
             ]
+            stock_values = (
+                [{"name": "stock_values", "data": self.stock_values}]
+                if self.stock_values
+                else []
+            )
             commodity_costs = (
                 [
                     {
@@ -7231,6 +8367,7 @@ class StorageScheduler(MetaStorageScheduler):
                     storage_schedules
                     + commitment_costs
                     + commodity_costs
+                    + stock_values
                     + soc_schedules
                     + consumption_production_schedules
                     + scheduling_result
@@ -7528,6 +8665,8 @@ def report_commitment_costs_by_name(commitments, costs) -> dict[str, float]:
         if c.provenance == "custom" and key in scheduler_commitment_names:
             key = f"{c.name} (custom)"
             colliding_names.add(c.name)
+        if c.provenance == "scheduler" and c.name == STOCK_VALUE_NAME:
+            cost -= value_of_unchanged_stock(c)
         costs_by_name[key] = costs_by_name.get(key, 0) + cost
     # Warn once per colliding name (custom commitments are bound per device).
     for name in sorted(colliding_names):

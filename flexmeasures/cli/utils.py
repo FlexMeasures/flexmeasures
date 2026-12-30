@@ -16,6 +16,7 @@ from tabulate import tabulate
 import pytz
 from click_default_group import DefaultGroup
 from marshmallow import fields, ValidationError
+from timely_beliefs import NominalDuration
 
 from flexmeasures.data.schemas.utils import MarshmallowClickMixin
 from flexmeasures.data.services.plan_quotas import (
@@ -621,10 +622,16 @@ class JSONOrFile(click.ParamType):
             )
 
 
-def floor_to_resolution(dt: datetime, resolution: timedelta) -> datetime:
-    delta_seconds = resolution.total_seconds()
-    floored = dt.timestamp() - (dt.timestamp() % delta_seconds)
-    return datetime.fromtimestamp(floored, tz=dt.tzinfo)
+def parse_event_resolution(ctx, param, value: str) -> timedelta | NominalDuration:
+    """Parse an ISO 8601 duration, or an integer number of minutes."""
+    from flexmeasures.data.schemas.times import EventResolutionField
+
+    if value.isdigit():
+        return timedelta(minutes=int(value))
+    try:
+        return EventResolutionField().deserialize(value)
+    except ValidationError as exc:
+        raise click.BadParameter(" ".join(exc.messages), ctx=ctx, param=param) from exc
 
 
 def split_commas(ctx, param, value):

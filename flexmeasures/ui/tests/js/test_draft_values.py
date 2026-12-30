@@ -306,15 +306,15 @@ def test_durations_are_read_as_the_api_reads_them(assert_js):
     assert_js("""
         import { parseIsoDuration, formatIsoDuration } from "/js/draft-values.js";
         const HOUR = 3600000;
-        eq("hours", parseIsoDuration("PT2H"), { months: 0, ms: 2 * HOUR });
-        eq("minutes", parseIsoDuration("PT15M"), { months: 0, ms: 15 * 60000 });
-        eq("a day is a fixed 24 hours", parseIsoDuration("P1D"), { months: 0, ms: 24 * HOUR });
-        eq("a week is seven fixed days", parseIsoDuration("P1W"), { months: 0, ms: 7 * 24 * HOUR });
-        eq("days and time combine", parseIsoDuration("P1DT1H30M"), { months: 0, ms: 25.5 * HOUR });
-        eq("a fraction that makes whole minutes is accepted", parseIsoDuration("PT1.5H"), { months: 0, ms: 1.5 * HOUR });
-        eq("months stay on the calendar", parseIsoDuration("P1Y2M"), { months: 14, ms: 0 });
-        eq("lower case is forgiven", parseIsoDuration(" pt2h "), { months: 0, ms: 2 * HOUR });
-        eq("a zero duration is a duration", parseIsoDuration("PT0M"), { months: 0, ms: 0 });
+        eq("hours", parseIsoDuration("PT2H"), { months: 0, days: 0, ms: 2 * HOUR });
+        eq("minutes", parseIsoDuration("PT15M"), { months: 0, days: 0, ms: 15 * 60000 });
+        eq("a day is a fixed 24 hours", parseIsoDuration("P1D"), { months: 0, days: 1, ms: 24 * HOUR });
+        eq("a week is seven fixed days", parseIsoDuration("P1W"), { months: 0, days: 7, ms: 7 * 24 * HOUR });
+        eq("days and time combine", parseIsoDuration("P1DT1H30M"), { months: 0, days: 1, ms: 25.5 * HOUR });
+        eq("a fraction that makes whole minutes is accepted", parseIsoDuration("PT1.5H"), { months: 0, days: 0, ms: 1.5 * HOUR });
+        eq("months stay on the calendar", parseIsoDuration("P1Y2M"), { months: 14, days: 0, ms: 0 });
+        eq("lower case is forgiven", parseIsoDuration(" pt2h "), { months: 0, days: 0, ms: 2 * HOUR });
+        eq("a zero duration is a duration", parseIsoDuration("PT0M"), { months: 0, days: 0, ms: 0 });
         eq("seconds that make no whole minute are refused, as by the API", parseIsoDuration("PT30S"), null);
         eq("a bare P is refused", parseIsoDuration("P"), null);
         eq("a T without time is refused", parseIsoDuration("P1DT"), null);
@@ -622,4 +622,42 @@ def test_preview_and_save_wait_while_saving(assert_js):
         eq("once saved, Preview is back", [button("next").textContent, button("next").disabled], ["Preview", false]);
         check("with its icon", button("next").querySelector("i") !== null, button("next").innerHTML);
         """
+    )
+
+
+def test_selection_to_slots_of_calendar_months(assert_js):
+    """Each month is one slot, however many days it has."""
+    assert_js("""
+        import { selectionToSlots } from "/js/draft-values.js";
+        const calendar = {months: 1, days: 0, timezone: "Europe/Amsterdam"};
+        const at = (s) => new Date(s);
+        const range = {start: at("2026-01-10T00:00+01:00"), end: at("2026-03-10T00:00+01:00")};
+        const slots = selectionToSlots(range, 30.436875 * 24 * 3600000, Date.parse("2026-01-01T00:00+01:00"), calendar);
+        eq("January, February and March", slots.map((s) => [s.start.toISOString().slice(0, 16), s.end.toISOString().slice(0, 16)]),
+           [["2025-12-31T23:00", "2026-01-31T23:00"], ["2026-01-31T23:00", "2026-02-28T23:00"], ["2026-02-28T23:00", "2026-03-31T22:00"]]);
+        """)
+
+
+def test_durations_of_calendar_months_and_days(assert_js):
+    """A duration in months or days covers just as many events, also if the clock changes, whichever timezone the browser is in."""
+    assert_js(
+        """
+        import { eventsDuration, parseIsoDuration, rangeFromStartAndDuration, selectionToSlots } from "/js/draft-values.js";
+        const DAY = 24 * 3600 * 1000;
+        const month = {months: 1, days: 0, timezone: "Europe/Amsterdam"};
+        const day = {months: 0, days: 1, timezone: "Europe/Amsterdam"};
+        eq("two months", eventsDuration(2, 30.436875 * DAY, month), "P2M");
+        eq("two quarters", eventsDuration(2, 91.310625 * DAY, {...month, months: 3}), "P6M");
+        eq("two days", eventsDuration(2, DAY, day), "P2D");
+        eq("two hours", eventsDuration(2, DAY / 24, null), "PT2H");
+        const slotsIn = (start, text, calendar) => {
+            const range = rangeFromStartAndDuration(new Date(start), parseIsoDuration(text), calendar);
+            return selectionToSlots(range, DAY, Date.parse(start), calendar).length;
+        };
+        eq("March is one month", slotsIn("2026-03-01T00:00+01:00", "P1M", month), 1);
+        eq("the day the clocks go forward is one day", slotsIn("2026-03-29T00:00+01:00", "P1D", day), 1);
+        eq("the day the clocks go back is one day", slotsIn("2026-10-25T00:00+02:00", "P1D", day), 1);
+        eq("24 hours reach into the day after the clocks go forward", slotsIn("2026-03-29T00:00+01:00", "PT24H", day), 2);
+        """,
+        timezone="America/New_York",
     )

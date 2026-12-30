@@ -65,7 +65,7 @@ def profit_report(db, app, generic_report, add_market_prices, setup_sources):
     profit_sensor_daily = Sensor(
         "profit daily",
         generic_asset=generic_report,
-        event_resolution=timedelta(hours=24),
+        event_resolution="P1D",
         unit="EUR",
         timezone="Europe/Amsterdam",
     )
@@ -159,7 +159,7 @@ def setup_dummy_data(db, app, generic_report):
     daily_report_sensor = Sensor(
         "daily report sensor",
         generic_asset=generic_report,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         timezone="Europe/Amsterdam",
     )
 
