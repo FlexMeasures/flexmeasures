@@ -1,7 +1,10 @@
 """CLI commands for saving, resetting, etc of the database"""
 
 from datetime import datetime
+from pathlib import Path
+import re
 import subprocess
+import tempfile
 from typing import NoReturn
 
 from flask import current_app as app
@@ -18,7 +21,7 @@ from flexmeasures.data.services import timescaledb
 
 @click.group("db-ops", cls=LoggedClickExceptionGroup)
 def fm_db_ops():
-    """FlexMeasures: Reset, Dump/Restore or Save/Load the DB data."""
+    """FlexMeasures: Reset or Dump/Restore the DB data."""
 
 
 @fm_db_ops.command()
@@ -83,7 +86,7 @@ def dump():
         click.secho("db dump unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
     except OSError as e:
-        click.secho(f"Could not run pg_dump: {e.strerror}", **MsgStyle.ERROR)
+        _report_tool_did_not_run("pg_dump", e)
         click.secho("db dump unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
 
@@ -100,15 +103,25 @@ def restore(file: str):
         % flexmeasures db-ops reset
         % flexmeasures db-ops restore FILE
 
+    The database keeps its own record of which migrations it had (the alembic_version table),
+    as that describes its structure, which does not come from the dump.
     """
 
     db_uri = libpq_uri(app.config.get("SQLALCHEMY_DATABASE_URI"))
     db_host_and_db_name = db_uri.split("@")[-1]
     click.echo(f"Restoring {db_host_and_db_name} database from file {file}")
-    # An argument list rather than a shell command, so that no character in the URI (e.g. in a password) can break it.
-    command_for_restoring = ["pg_restore", "-d", db_uri, file]
     try:
-        subprocess.run(command_for_restoring, check=True)
+        contents = subprocess.run(
+            ["pg_restore", "--list", file], check=True, stdout=subprocess.PIPE
+        ).stdout.decode()
+        with tempfile.TemporaryDirectory() as directory:
+            list_file = Path(directory) / "contents.list"
+            list_file.write_bytes(_leave_out_alembic_version(contents).encode())
+            # An argument list rather than a shell command, so that no character in the URI (e.g. in a password) can break it.
+            subprocess.run(
+                ["pg_restore", f"--use-list={list_file}", "-d", db_uri, file],
+                check=True,
+            )
         click.secho("db restore successful", **MsgStyle.SUCCESS)
 
     # We report the exit code rather than the exception, whose command includes the URI and thus the password.
@@ -117,9 +130,38 @@ def restore(file: str):
         click.secho("db restore unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
     except OSError as e:
-        click.secho(f"Could not run pg_restore: {e.strerror}", **MsgStyle.ERROR)
+        _report_tool_did_not_run("pg_restore", e)
         click.secho("db restore unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
+
+
+def _leave_out_alembic_version(contents: str) -> str:
+    """Comment out the data of the alembic_version table in the table of contents of a dump, as listed by pg_restore.
+
+    A database that got its structure from `db-ops reset` or `db upgrade` has that data already,
+    so restoring it fails on a duplicate key,
+    or leaves the database at two revisions if the dump is from another one.
+    A dump that also holds the structure is left as is, as it is meant for an empty database.
+    """
+    if re.search(r"^\d+; \d+ \d+ TABLE \S+ alembic_version ", contents, re.MULTILINE):
+        return contents
+    return re.sub(
+        r"^(?=\d+; \d+ \d+ TABLE DATA \S+ alembic_version )",
+        ";",
+        contents,
+        flags=re.MULTILINE,
+    )
+
+
+def _report_tool_did_not_run(tool: str, error: OSError):
+    """Say why pg_dump or pg_restore could not be started, and what to do if it is not installed."""
+    click.secho(f"Could not run {tool}: {error.strerror}", **MsgStyle.ERROR)
+    if isinstance(error, FileNotFoundError):
+        click.echo(
+            f"{tool} comes with PostgreSQL's client tools, which are not installed here (or not on the PATH)."
+            " The FlexMeasures Docker image does not have them, but the container of your database does."
+            f" How to run {tool} there: https://flexmeasures.readthedocs.io/latest/host/data.html#import-from-another-database"
+        )
 
 
 @fm_db_ops.command("enable-timescaledb")
