@@ -128,3 +128,67 @@ def test_resample_daily_sensor_data_within_window(
     assert values_per_day.sum().to_dict() == pytest.approx(
         {27: 27, 28: 28, 29: 29, 30: 30, 31: 31}
     )
+
+
+@pytest.mark.parametrize(
+    "old_resolution, new_resolution",
+    [
+        # Readings at the start and the end of the window are both resampled
+        ("PT0M", "PT1H"),
+        ("PT0M", "PT30M"),
+        # The hour that starts at the end of the window is not resampled, so it is left alone
+        ("PT1H", "PT0M"),
+    ],
+)
+def test_resample_readings_within_window(
+    app,
+    fresh_db,
+    setup_generic_assets_fresh_db,
+    setup_sources_fresh_db,
+    old_resolution: str,
+    new_resolution: str,
+):
+    """Resampling hourly readings within a window, to or from a resolution of zero, keeps each of them, once."""
+    from flexmeasures.cli.data_edit import resample_sensor_data
+
+    sensor = Sensor(
+        name="readings",
+        generic_asset=setup_generic_assets_fresh_db["test_battery"],
+        unit="kWh",
+        event_resolution=old_resolution,
+        timezone="Europe/Amsterdam",
+        attributes={"cell-method": "point"} if new_resolution == "PT0M" else {},
+    )
+    fresh_db.session.add(sensor)
+    start = pd.Timestamp("2026-01-01T00:00+01:00")
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            source=setup_sources_fresh_db["Seita"],
+            event_start=start + timedelta(hours=hour),
+            event_value=hour + 1,
+            belief_time=start + timedelta(days=1),
+        )
+        for hour in range(4)
+    )
+    fresh_db.session.commit()
+
+    result = app.test_cli_runner().invoke(
+        resample_sensor_data,
+        [
+            *("--sensor", sensor.id, "--event-resolution", new_resolution),
+            *("--from", "2026-01-01T01:00+01:00"),
+            *("--until", "2026-01-01T02:00+01:00"),
+            "--skip-integrity-check",
+        ],
+    )
+    check_command_ran_without_error(result)
+
+    beliefs = fresh_db.session.execute(
+        select(TimedBelief.event_start, TimedBelief.event_value)
+        .filter(TimedBelief.sensor_id == sensor.id)
+        .order_by(TimedBelief.event_start)
+    ).all()
+    assert [((t - start) / timedelta(hours=1), value) for t, value in beliefs] == [
+        (hour, hour + 1) for hour in range(4)
+    ]
