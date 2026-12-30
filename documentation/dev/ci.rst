@@ -25,6 +25,8 @@ Then, we actually run the whole test suite (which you would run locally with `uv
 
 Only code that passes both of these workflow steps is allowed to be merged.
 
+.. _ci_upgrade:
+
 Upgrade
 -------
 
@@ -33,6 +35,6 @@ This workflow checks that ``flexmeasures db upgrade`` works on a database that i
 It installs a released version from PyPI, and uses it to fill a database: with prices, a schedule, reports, an automation that ran, users, annotations and audit logs.
 Then it installs the code under test, upgrades that database, and checks that all of this reads back unchanged and that FlexMeasures goes on computing with it.
 
-The releases to upgrade from are listed in ``tests/e2e/test_upgrade.py``.
+The releases to upgrade from are listed in ``tests/e2e/test_upgrade.py``, and updating them is a step of the :ref:`release process <release_process>`.
 The test needs a PostgreSQL and a Redis server of its own, so ``uv run poe test`` leaves it out; ``tests/e2e/stack.py`` lists the settings to run it with.
 
