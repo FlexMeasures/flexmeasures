@@ -34,6 +34,25 @@ Viewing one user:
 ..    :scale: 40%
 
 
+.. _admin_notifications:
+
+Notifications
+-------------
+
+Admins can notify users by email, for instance about downtime or a new release, with the envelope icon in the menu.
+Give the notification a title (the subject of the email), choose its type and write the text.
+**Send** emails everyone who is subscribed to that type, each in an email of their own.
+Until then, the browser keeps what you typed as a draft.
+
+There are two types of notifications: *Downtime* and *New releases*.
+Account admins are subscribed to both, until they unsubscribe. Other users can subscribe themselves.
+Users do so in the *Notifications* dialogue on their own user page (``/logged-in-user``), and account admins can do it for the users in their account, on the page of that user.
+
+Below the form is a link to the notifications which were sent before. Click on a title to read the text.
+
+Sending emails requires the mail settings (see :ref:`mail-config`).
+
+
 .. _admin_connectors:
 
 Connectors
