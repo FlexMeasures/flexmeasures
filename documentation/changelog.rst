@@ -71,6 +71,7 @@ Bugfixes
 * The graphs of a copied site show the limits from the flex-context and flex-model of the copy, rather than those of the original site, and still show them when the site is copied to another organisation; limits of private assets outside the copy are left out, unless the copy is placed in the site they belong to [see `PR #3131 <https://www.github.com/FlexMeasures/flexmeasures/pull/3131>`_]
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever [see `PR #3127 <https://www.github.com/FlexMeasures/flexmeasures/pull/3127>`_]
 * Posting data with nulls at a finer resolution than that of a sensor that records amounts (``cell-method: sum``), such as quarter-hourly readings of an hourly meter, no longer records 0 for an hour with only nulls, but nothing [see `PR #3146 <https://www.github.com/FlexMeasures/flexmeasures/pull/3146>`_]
+* ``flexmeasures edit resample-data`` follows the sensor attribute ``cell-method``, so that the energy recorded by a meter (``sum``) is split or summed and keeps its total, rather than being repeated or averaged [see `PR #3136 <https://www.github.com/FlexMeasures/flexmeasures/pull/3136>`_]
 
 
 v1.2.2 | December 29, 2026
