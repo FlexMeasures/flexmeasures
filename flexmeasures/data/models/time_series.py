@@ -1003,6 +1003,22 @@ def _first_of_each_group(order: np.ndarray, keys: tuple[np.ndarray, ...]) -> np.
     return order[is_first]
 
 
+def _is_deterministic(bdf: tb.BeliefsDataFrame) -> bool:
+    """Whether each belief is described by a single value, i.e. whether the frame's probabilistic depth is 1.
+
+    Beliefs that all have the same cumulative probability are told apart by the rest of their index,
+    which is much faster to check than counting the values of each belief, as the lineage does.
+    """
+    probabilities = bdf.index.get_level_values("cumulative_probability").to_numpy()
+    if (
+        len(probabilities) > 0
+        and (probabilities == probabilities[0]).all()
+        and bdf.index.is_unique
+    ):
+        return True
+    return bdf.lineage.probabilistic_depth == 1
+
+
 def _belief_recency(bdf: tb.BeliefsDataFrame) -> np.ndarray:
     """How recently each belief was formed, as a number that grows with recency."""
     if "belief_time" in bdf.index.names:
@@ -1357,21 +1373,18 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
                 # so it does not need this pass first.
                 bdf = keep_latest_version(bdf=bdf)
             if one_deterministic_belief_per_event:
-                if (
-                    bdf.lineage.number_of_sources <= 1
-                    and bdf.lineage.probabilistic_depth == 1
-                ):
+                if bdf.lineage.number_of_sources <= 1 and _is_deterministic(bdf):
                     # Fast track, no need to loop over beliefs
                     pass
                 else:
-                    if bdf.lineage.probabilistic_depth != 1:
+                    if not _is_deterministic(bdf):
                         # Make the beliefs deterministic, so that one of them can be chosen.
                         bdf = bdf.for_each_belief(get_median_belief)
                     bdf = _select_latest_version_and_belief_per_event(
                         bdf, preferred_sources=parsed_source_entries
                     )
             elif one_deterministic_belief_per_event_per_source:
-                if len(bdf) == 0 or bdf.lineage.probabilistic_depth == 1:
+                if len(bdf) == 0 or _is_deterministic(bdf):
                     # Fast track, no need to loop over beliefs
                     pass
                 else:

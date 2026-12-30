@@ -187,6 +187,17 @@ def _generate_fixed_value_records_compressed(
     ]
 
 
+def _epoch_milliseconds(
+    times: pd.DatetimeIndex | pd.TimedeltaIndex,
+) -> list[int | None]:
+    """The times (or durations) as integer milliseconds, truncated toward zero, with None for missing ones."""
+    milliseconds = truncated_integer_epochs(times.as_unit("ns").asi8, 1_000_000)
+    return [
+        None if is_missing else value
+        for value, is_missing in zip(milliseconds.tolist(), times.isna())
+    ]
+
+
 class GenericAssetType(db.Model):
     """An asset type defines what type an asset belongs to.
 
@@ -1472,8 +1483,6 @@ class GenericAsset(db.Model, AuthModelMixin):
 
             return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
-            from flexmeasures.data.services.time_series import simplify_index
-
             if sensors:
                 if resolution is not None:
                     minimum_resampling_resolution = resolution
@@ -1491,8 +1500,9 @@ class GenericAsset(db.Model, AuthModelMixin):
                 # Collect all unique sources first
                 for sensor, bdf in bdf_dict.items():
                     if not bdf.empty and "source" in bdf.index.names:
+                        # On an index, unique() would first check whether it is sorted, comparing the source objects row by row
                         all_source_objs.update(
-                            bdf.index.get_level_values("source").unique()
+                            pd.unique(bdf.index.get_level_values("source").to_numpy())
                         )
 
                 # Build source metadata once
@@ -1536,68 +1546,35 @@ class GenericAsset(db.Model, AuthModelMixin):
 
                     if bdf.event_resolution > timedelta(0):
                         bdf = bdf.resample_events(minimum_resampling_resolution)
-                    bdf["belief_horizon"] = bdf.belief_horizons.to_numpy()
-                    df = simplify_index(
-                        bdf,
-                        index_levels_to_columns=(
-                            ["source"]
-                            if most_recent_beliefs_only
-                            else ["belief_time", "source"]
-                        ),
-                    ).reset_index()
 
-                    # VECTORIZED PROCESSING instead of for loops for speed
-                    # Convert timestamps to milliseconds vectorized,
-                    # from nanoseconds, which pandas 3 no longer uses by default.
-                    event_start_ms = (
-                        df["event_start"].dt.as_unit("ns").astype("int64") // 1_000_000
-                    ).astype(int)
-
-                    # Create base records using DataFrame operations
+                    # Read the columns straight from the index levels:
+                    # copying them into columns of a frame first takes longer than everything else here,
+                    # which adds up for an asset with many sensors.
+                    # Timestamps become milliseconds, from nanoseconds, which pandas 3 no longer uses by default.
                     base_records = {
-                        "ts": event_start_ms.tolist(),
-                        "sid": [sensor.id] * len(df),
-                        "val": df["event_value"].tolist(),
-                        "sf": [factors.get(sensor.unit, 1.0)] * len(df),
+                        "ts": (
+                            bdf.event_starts.as_unit("ns").asi8 // 1_000_000
+                        ).tolist(),
+                        "sid": [sensor.id] * len(bdf),
+                        "val": bdf["event_value"].tolist(),
+                        "sf": [factors.get(sensor.unit, 1.0)] * len(bdf),
                     }
 
-                    # Add source IDs if available
-                    if "source" in df.columns:
-                        source_codes, unique_sources = pd.factorize(df["source"])
-                        unique_source_ids = [
-                            source_obj.id if hasattr(source_obj, "id") else None
-                            for source_obj in unique_sources
-                        ]
-                        base_records["src"] = [
-                            unique_source_ids[code] if code >= 0 else None
-                            for code in source_codes
-                        ]
+                    source_codes, unique_sources = pd.factorize(
+                        bdf.index.get_level_values("source")
+                    )
+                    unique_source_ids = [
+                        source_obj.id if hasattr(source_obj, "id") else None
+                        for source_obj in unique_sources
+                    ]
+                    base_records["src"] = [
+                        unique_source_ids[code] if code >= 0 else None
+                        for code in source_codes
+                    ]
 
-                    # Add belief horizons if available (in milliseconds)
-                    if "belief_horizon" in df.columns:
-                        bh_values = df["belief_horizon"]
-                        bh_mask = bh_values.notna().to_numpy()
-                        bh_ms = truncated_integer_epochs(
-                            bh_values.to_numpy(dtype="timedelta64[ns]").view("int64"),
-                            1_000_000,
-                        )
-                        base_records["bh"] = [
-                            int(value) if keep else None
-                            for value, keep in zip(bh_ms, bh_mask)
-                        ]
-
-                    # Add belief times if needed (in milliseconds)
-                    if not most_recent_beliefs_only and "belief_time" in df.columns:
-                        bt_values = df["belief_time"]
-                        bt_mask = bt_values.notna().to_numpy()
-                        bt_ms = truncated_integer_epochs(
-                            bt_values.to_numpy(dtype="datetime64[ns]").view("int64"),
-                            1_000_000,
-                        )
-                        base_records["bt"] = [
-                            int(value) if keep else None
-                            for value, keep in zip(bt_ms, bt_mask)
-                        ]
+                    base_records["bh"] = _epoch_milliseconds(bdf.belief_horizons)
+                    if not most_recent_beliefs_only:
+                        base_records["bt"] = _epoch_milliseconds(bdf.belief_times)
 
                     # Convert to list of dictionaries
                     record_keys = list(base_records)

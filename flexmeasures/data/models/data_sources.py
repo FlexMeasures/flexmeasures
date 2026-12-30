@@ -831,13 +831,16 @@ def keep_latest_version(
                 If `True`, keep the latest version per event.
                 If `False`, keep the latest version per belief.
 
-    :returns:   A new `BeliefsDataFrame` containing only the latest version of each source per event or belief.
+    :returns:   A `BeliefsDataFrame` containing only the latest version of each source per event or belief;
+                this is the input frame itself if there is nothing to drop.
     """
     if bdf.empty:
         return bdf
 
     # Sanitize BeliefsDataFrame by removing duplicate indices
-    bdf = bdf.loc[~bdf.index.duplicated(keep="first"), :]
+    # (checking first, because most frames have none, and selecting rows copies the frame)
+    if not bdf.index.is_unique:
+        bdf = bdf.loc[~bdf.index.duplicated(keep="first"), :]
 
     # Group unique sources by family
     source_codes, unique_sources = pd.factorize(bdf.index.get_level_values("source"))
