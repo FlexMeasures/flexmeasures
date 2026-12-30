@@ -1,9 +1,29 @@
 from collections.abc import Mapping
 
-from flask import current_app
+from flask import current_app, request
 from packaging.version import InvalidVersion, Version
 
 from flexmeasures.data.models.generic_assets import GenericAsset
+
+#: The header in which the FlexMeasures Client (from v0.9.6) names its version.
+CLIENT_VERSION_HEADER = "FlexMeasures-Client-Version"
+#: The first release of the FlexMeasures Client that counts the members of a group for their ``share`` in reactions.
+MIN_CLIENT_VERSION_FOR_GROUP_SHARES = Version("0.12.0")
+
+
+def client_ignores_group_shares() -> bool:
+    """Whether the current request says it comes from a FlexMeasures Client that does not know the ``share`` of a group's member yet.
+
+    Pre-releases and development versions of the first release that does count as too old, as they may predate its support for shares.
+    A request without a (valid) client version gets the benefit of the doubt: it may come from any other client.
+    """
+    client_version = request.headers.get(CLIENT_VERSION_HEADER)
+    if client_version is None:
+        return False
+    try:
+        return Version(client_version) < MIN_CLIENT_VERSION_FOR_GROUP_SHARES
+    except InvalidVersion:
+        return False
 
 
 def use_legacy_job_responses(asset: GenericAsset) -> bool:

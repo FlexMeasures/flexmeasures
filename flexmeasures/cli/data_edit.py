@@ -7,10 +7,13 @@ from io import TextIOBase
 
 import click
 import pandas as pd
+from timely_beliefs import BeliefsDataFrame, NominalDuration
+from timely_beliefs.beliefs.utils import select_most_recent_belief
 from flask import current_app as app
 from flask.cli import with_appcontext
 from marshmallow import ValidationError
 import json
+from flexmeasures.api.common.schemas.sensor_data import downsampling_method
 from flexmeasures.api.common.schemas.users import UserIdField
 from flexmeasures.data.models.user import Account, Plan, User
 from flexmeasures.data.schemas.account import AccountIdField
@@ -18,6 +21,7 @@ from sqlalchemy import delete, select
 
 from flexmeasures import Sensor, Asset
 from flexmeasures.data import db
+from flexmeasures.data.queries.generic_assets import asset_is_in_subtree
 from flexmeasures.data.schemas.attributes import validate_special_attributes
 from flexmeasures.data.schemas import AssetIdField
 from flexmeasures.data.schemas.sensors import SensorIdField
@@ -48,6 +52,7 @@ from flexmeasures.data.services.connector_pairing import (
 from flexmeasures.data.services.generic_assets import cross_account_parent_warning
 from flexmeasures.data.services.plan_quotas import get_organisations_over_plan_quotas
 from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.queries.utils import event_end
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.cli.utils import (
     LoggedClickExceptionGroup,
@@ -57,10 +62,12 @@ from flexmeasures.cli.utils import (
     abort,
     abort_on_invalid_definition,
     assemble_automation_dependencies,
+    parse_event_resolution,
     validate_rate_limit_cli,
     warn_plan_quota_restrictions,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
+from flexmeasures.utils.time_utils import duration_isoformat, typical_length
 from flexmeasures.utils.secrets_utils import store_account_secret, store_asset_secret
 
 
@@ -800,6 +807,41 @@ def edit_secret(
     click.secho("Successfully edited/added secret.", **MsgStyle.SUCCESS)
 
 
+def _resample_by_cell_method(
+    df: BeliefsDataFrame, sensor: Sensor, event_resolution: timedelta | NominalDuration
+) -> BeliefsDataFrame:
+    """Resample the sensor's beliefs in the way its ``cell-method`` attribute says, which is also how posted data is resampled.
+
+    Aborts if that is not possible.
+    """
+    try:
+        method = downsampling_method(sensor, posted_unit=sensor.unit)
+    except ValidationError as e:
+        abort("\n".join(e.messages))
+    is_instantaneous = sensor.event_resolution == timedelta(0)
+    is_upsampling = typical_length(event_resolution) < typical_length(
+        sensor.event_resolution
+    )
+    if (is_upsampling and method != "sum") or (is_instantaneous and method == "last"):
+        # Values are repeated, or, for instantaneous sensors, the ones at the start of each new event are kept, which is what the default method does.
+        method = "mean"
+    if method == "sum":
+        # Missing values are not zero
+        df = df.dropna(subset=["event_value"])
+    try:
+        df = df.resample_events(event_resolution, method=method)
+        # Leave out new events without any recorded data, for which timely-beliefs gives a sum of 0 without a source
+        return df[df.index.get_level_values("source").notna()]
+    except NotImplementedError:
+        if method == "mean":
+            raise
+        abort(
+            f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
+            f" Its attribute 'cell-method: {sensor.get_attribute('cell-method')}' asks for the {method} of the values in each new event,"
+            f" which the installed version of timely-beliefs does not support for this data."
+        )
+
+
 @fm_edit_data.command("resample-data", cls=DeprecatedOptionsCommand)
 @with_appcontext
 @click.option(
@@ -815,10 +857,11 @@ def edit_secret(
 )
 @click.option(
     "--event-resolution",
-    "event_resolution_in_minutes",
-    type=int,
+    "event_resolution",
+    type=str,
     required=True,
-    help="New event resolution as an integer number of minutes.",
+    callback=parse_event_resolution,
+    help="New event resolution as an ISO 8601 duration, such as PT15M, PT1H or P1D (a calendar day), or as an integer number of minutes.",
 )
 @click.option(
     "--from",
@@ -837,17 +880,21 @@ def edit_secret(
     is_flag=True,
     help="Whether to skip checking the resampled time series data for each sensor."
     " By default, an excerpt and the mean value of the original"
-    " and resampled data will be shown for manual approval.",
+    " and resampled data will be shown for manual approval"
+    " (and the total, for a sensor with the attribute 'cell-method: sum').",
 )
 def resample_sensor_data(
     sensor_ids: list[int],
-    event_resolution_in_minutes: int,
+    event_resolution: timedelta | NominalDuration,
     start_str: str | None = None,
     end_str: str | None = None,
     skip_integrity_check: bool = False,
 ):
-    """Assign a new event resolution to an existing sensor and resample its data accordingly."""
-    event_resolution = timedelta(minutes=event_resolution_in_minutes)
+    """Assign a new event resolution to an existing sensor and resample its data accordingly.
+
+    The sensor attribute 'cell-method' decides how: amounts per event, such as a meter's kWh ('sum'), are split or summed,
+    and other values are repeated or averaged, unless it asks for their 'maximum', 'minimum' or 'point' value.
+    """
     event_starts_after = pd.Timestamp(start_str)  # note that "" or None becomes NaT
     event_ends_before = pd.Timestamp(end_str)
     for sensor_id in sensor_ids:
@@ -860,22 +907,32 @@ def resample_sensor_data(
             event_starts_after=event_starts_after,
             event_ends_before=event_ends_before,
         ).sort_values("event_start")
-        df_resampled = df_original.resample_events(event_resolution).sort_values(
-            "event_start"
-        )
+        df_resampled = _resample_by_cell_method(
+            df_original, sensor, event_resolution
+        ).sort_values("event_start")
         if not skip_integrity_check:
             message = ""
-            if sensor.event_resolution < event_resolution:
-                message += f"Downsampling {sensor} to {event_resolution} will result in a loss of data. "
+            if typical_length(sensor.event_resolution) < typical_length(
+                event_resolution
+            ):
+                message += f"Downsampling {sensor} to {duration_isoformat(event_resolution)} will result in a loss of data. "
+            totals = ""
+            if sensor.get_attribute("cell-method") == "sum":
+                # Count each event once, by its most recent belief
+                total_before, total_after = (
+                    select_most_recent_belief(df)["event_value"].sum()
+                    for df in (df_original, df_resampled)
+                )
+                totals = f"Total before: {total_before}\nTotal after: {total_after}\n"
             click.confirm(
                 message
-                + f"Data before:\n{df_original}\nData after:\n{df_resampled}\nMean before: {df_original['event_value'].mean()}\nMean after: {df_resampled['event_value'].mean()}\nContinue?",
+                + f"Data before:\n{df_original}\nData after:\n{df_resampled}\nMean before: {df_original['event_value'].mean()}\nMean after: {df_resampled['event_value'].mean()}\n{totals}Continue?",
                 abort=True,
             )
 
         AssetAuditLog.add_record(
             sensor.generic_asset,
-            f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to {event_resolution} from {sensor.event_resolution}",
+            f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to {duration_isoformat(event_resolution)} from {duration_isoformat(sensor.event_resolution)}",
         )
 
         # Update sensor
@@ -888,7 +945,7 @@ def resample_sensor_data(
             query = query.filter(TimedBelief.event_start >= event_starts_after)
         if not pd.isnull(event_ends_before):
             query = query.filter(
-                TimedBelief.event_start + sensor.event_resolution <= event_ends_before
+                event_end(TimedBelief.event_start, sensor) <= event_ends_before
             )
         db.session.execute(query)
         save_to_db(df_resampled, bulk_save_objects=True)
@@ -1008,7 +1065,9 @@ def transfer_parenthood(
 
           flexmeasures edit transfer-parenthood --old-parent 3 --new-parent 4
     """
-    validate_options_for_editing_parenthood(asset=asset, old_parent=old_parent)
+    validate_options_for_editing_parenthood(
+        asset=asset, old_parent=old_parent, new_parent=new_parent
+    )
     if new_parent is None:
         click.confirm(
             "No new parent specified. This will orphan the asset(s). Continue?",
@@ -1160,7 +1219,7 @@ def single_true(iterable) -> bool:
 
 
 def validate_options_for_editing_parenthood(
-    asset: Asset | None, old_parent: Asset | None
+    asset: Asset | None, old_parent: Asset | None, new_parent: Asset | None = None
 ) -> None:
     if asset is None and old_parent is None:
         abort("Use either the `--asset` or `--old-parent` option.")
@@ -1170,6 +1229,14 @@ def validate_options_for_editing_parenthood(
         assets = old_parent.child_assets
         if not assets:
             abort(f"Asset {old_parent.id} has no child assets.")
+    else:
+        assets = [asset]
+    if new_parent is not None:
+        for moving_asset in assets:
+            if asset_is_in_subtree(moving_asset.id, new_parent.id):
+                abort(
+                    f"Asset {new_parent.id} cannot become the parent of asset {moving_asset.id}, as it is that asset itself or one of its descendants."
+                )
 
 
 def confirm_ownership_change(

@@ -2,6 +2,7 @@
 {% set active_page = "connectors" %}
 {% block title %} Connector: {{ section.connector.name }} {% endblock %}
 {% block divs %}
+{% block breadcrumbs %} {{ super() }} {% endblock %}
 {% set id_suffix = "" %}
 
 <div class="container-fluid px-0">
@@ -12,9 +13,13 @@
         <div>
           <a href="{{ url_for('ConnectorUI:index') }}" class="btn btn-sm btn-responsive btn-info nav-button mb-3" title="Back to all connectors">All connectors</a>
         </div>
+        {# An empty slot would take up half the width #}
+        {% set new_pairing_code %}{% include "connectors/_new_pairing_code.html" %}{% endset %}
+        {% if new_pairing_code | trim %}
         <div>
-          {% include "connectors/_new_pairing_code.html" %}
+          {{ new_pairing_code }}
         </div>
+        {% endif %}
       </div>
     </div>
 

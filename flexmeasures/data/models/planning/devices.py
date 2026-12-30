@@ -32,6 +32,7 @@ from marshmallow import ValidationError
 
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.generic_assets import GenericAsset as Asset
+from flexmeasures.utils.unit_utils import parse_share
 
 #: The flex-context keys (as stored/passed, i.e. with hyphens) that together define
 #: the inflexible devices. They form one field family: the deprecated key must not
@@ -137,15 +138,15 @@ class FlexDevice:
         return _resolve_output_sensor(self.flex_model, "production")
 
     @property
-    def group_key(self) -> tuple[str, int] | None:
-        """The key of the group this entry belongs to (via its "group" field), if any.
+    def group_shares(self) -> dict[tuple[str, int], float]:
+        """The key of each group this entry belongs to (via its "group" field), with the share of its power that counts there.
 
-        Every kind of entry that can join a group carries its group inside
+        Every kind of entry that can join a group carries its groups inside
         ``flex_model["group"]`` (including flex-model-sourced inflexible devices).
         Flat-list inflexible devices from the flex-context have no flex-model entry, so
         they never belong to a group.
         """
-        return resolve_group_key(self.flex_model)
+        return resolve_group_shares(self.flex_model)
 
 
 def _resolve_output_sensor(flex_model: dict | None, output_field: str) -> Sensor | None:
@@ -276,17 +277,41 @@ def resolve_group_reference(group: Any | None) -> tuple[str, int] | None:
     return None
 
 
-def resolve_group_key(flex_model: dict | None) -> tuple[str, int] | None:
-    """Return a normalized ("sensor", id) or ("asset", id) key for the group a flex-model entry's "group" field references, or None if it has none."""
+def resolve_group_shares(flex_model: dict | None) -> dict[tuple[str, int], float]:
+    """Return a normalized ("sensor", id) or ("asset", id) key for each group a flex-model entry's "group" field references, with the entry's share in it.
+
+    The field holds one reference, or a list of them for an entry that belongs to several groups.
+    A reference without a ``share`` counts in full.
+    The flex-model may be deserialized or as stored, with a share such as "1/3".
+    The result is empty for an entry that belongs to no group.
+
+    >>> resolve_group_shares({"group": {"asset": 7}})
+    {('asset', 7): 1.0}
+    >>> resolve_group_shares({"group": [{"asset": 7, "share": 0.5}, {"asset": 8, "share": 0.5}]})
+    {('asset', 7): 0.5, ('asset', 8): 0.5}
+    """
     if flex_model is None:
-        return None
-    return resolve_group_reference(flex_model.get("group"))
+        return {}
+    group = flex_model.get("group")
+    shares: dict[tuple[str, int], float] = {}
+    for reference in group if isinstance(group, list) else [group]:
+        key = resolve_group_reference(reference)
+        if key is None:
+            continue
+        share = reference.get("share") if isinstance(reference, dict) else None
+        shares[key] = 1.0 if share is None else float(parse_share(share))
+    return shares
 
 
 def group_key_label(group_key: tuple[str, int]) -> str:
     """Return a human-readable label for a group key, for use in error messages."""
     kind, gid = group_key
     return f"{kind} {gid}"
+
+
+def _join_labels(group_keys) -> str:
+    """Return the labels of several group keys, for use in error messages."""
+    return ", ".join(group_key_label(key) for key in group_keys)
 
 
 def _match_own_group_key(
@@ -331,9 +356,7 @@ def _collect_referenced_group_keys(
         return set()
     referenced_group_keys: set[tuple[str, int]] = set()
     for fm in flex_model_list:
-        group_key = resolve_group_key(fm)
-        if group_key is not None:
-            referenced_group_keys.add(group_key)
+        referenced_group_keys.update(resolve_group_shares(fm))
     return referenced_group_keys
 
 
@@ -621,7 +644,58 @@ class DeviceInventory:
             device.index == len(inventory.devices) + i
             for i, device in enumerate(inventory.inflexible_devices)
         ), "Inflexible device indices must follow the flexible devices contiguously."
+        inventory._refuse_unsupported_group_overlaps()
         return inventory
+
+    def _refuse_unsupported_group_overlaps(self) -> None:
+        """Refuse what is not supported (yet) for an entry that belongs to several groups.
+
+        - Its groups may not belong to a group themselves, nor may the entry be a group itself:
+          with groups that both overlap and nest, a device's power could count towards the same group more than once.
+        - Its groups may not have breach-priced limits if it reacts to deviations.
+          The curve that says how far a group pays to go past such a limit (see ``StorageScheduler._group_curves``) looks at one group at a time,
+          while a device in several groups goes past a limit only where that pays for the breaches in all of them.
+
+        :raises ValidationError: When an entry in several groups runs into one of these.
+        """
+        for key, entry in self.group_entries.items():
+            groups = resolve_group_shares(entry)
+            if len(groups) > 1:
+                raise ValidationError(
+                    f"The group on {group_key_label(key)} belongs to several groups itself ({_join_labels(groups)}), which is not supported."
+                    " Only a device can belong to several groups, so set the `group` field of the group's devices instead.",
+                    field_name="group",
+                )
+        for device in (*self.devices, *self.inflexible_devices):
+            groups = device.group_shares
+            if len(groups) < 2:
+                continue
+            name = (
+                f"sensor {device.sensor_id}"
+                if device.sensor_id is not None
+                else f"asset {device.asset.id}"
+            )
+            for key in groups:
+                entry = self.group_entries.get(key)
+                parents = resolve_group_shares(entry)
+                if parents:
+                    raise ValidationError(
+                        f"The device on {name} belongs to several groups ({_join_labels(groups)}), of which {group_key_label(key)} belongs to a group itself ({_join_labels(parents)})."
+                        " A device can only belong to several groups if none of them belongs to another group.",
+                        field_name="group",
+                    )
+                breach_priced = [
+                    capacity.replace("_", "-")
+                    for capacity in ("consumption_capacity", "production_capacity")
+                    if (entry or {}).get(capacity) is not None
+                ]
+                if breach_priced and (device.flex_model or {}).get("react"):
+                    raise ValidationError(
+                        f"The device on {name} sets `react` and belongs to several groups ({_join_labels(groups)}), of which {group_key_label(key)} has a breach-priced limit (its {' and '.join(breach_priced)})."
+                        " How far such a group should give way to a reaction is not worked out yet for devices in several groups."
+                        " Limit the group with a `power-capacity` only, or leave out the device's `react`.",
+                        field_name="group",
+                    )
 
     def _register_inflexible_devices(
         self, context: dict, commodity: str, index: int
@@ -735,9 +809,14 @@ class DeviceInventory:
             )
         return groups
 
-    @cached_property
+    @property
     def group_to_devices(self) -> dict[tuple[str, int], list[int]]:
-        """Map each group key to the indices of the (leaf) member devices of that group.
+        """Map each group key to the indices of the (leaf) member devices of that group (see :attr:`group_device_shares`)."""
+        return {key: list(shares) for key, shares in self.group_device_shares.items()}
+
+    @cached_property
+    def group_device_shares(self) -> dict[tuple[str, int], dict[int, float]]:
+        """Map each group key to the (leaf) member devices of that group: their indices, each with the share of its power that counts towards the group.
 
         Members are the flexible devices *and* the flex-model-declared inflexible
         devices that reference the group. Including the latter is what lets a group's
@@ -747,15 +826,18 @@ class DeviceInventory:
 
         Membership is resolved transitively:
         a group entry may itself belong to another group (via its own "group" field),
-        in which case its member devices count as members of the outer group, too.
+        in which case its member devices count as members of the outer group, too,
+        for their share in the inner group times the inner group's share in the outer one.
+        A device may belong to several groups, so groups may overlap without one holding the other
+        (but not both overlap and nest, see :meth:`_refuse_unsupported_group_overlaps`).
 
         :raises ValueError: When group entries reference each other cyclically.
         """
-        resolved: dict[tuple[str, int], list[int]] = {}
+        resolved: dict[tuple[str, int], dict[int, float]] = {}
 
         def resolve_leaf_devices(
             group_key: tuple[str, int], path: tuple[tuple[str, int], ...] = ()
-        ) -> list[int]:
+        ) -> dict[int, float]:
             if group_key in path:
                 raise ValueError(
                     f"Cyclic 'group' reference detected involving group "
@@ -763,21 +845,21 @@ class DeviceInventory:
                 )
             if group_key in resolved:
                 return resolved[group_key]
-            leaves: list[int] = []
-            seen: set[int] = set()
+            leaves: dict[int, float] = {}
             for device in (*self.devices, *self.inflexible_devices):
-                if device.group_key == group_key and device.index not in seen:
-                    leaves.append(device.index)
-                    seen.add(device.index)
+                share = device.group_shares.get(group_key)
+                if share is not None:
+                    leaves[device.index] = share
             # Also resolve members that are themselves groups pointing at this group.
             for other_key, other_entry in self.group_entries.items():
                 if other_key == group_key:
                     continue
-                if resolve_group_key(other_entry) == group_key:
-                    for leaf in resolve_leaf_devices(other_key, path + (group_key,)):
-                        if leaf not in seen:
-                            leaves.append(leaf)
-                            seen.add(leaf)
+                group_share = resolve_group_shares(other_entry).get(group_key)
+                if group_share is not None:
+                    for leaf, share in resolve_leaf_devices(
+                        other_key, path + (group_key,)
+                    ).items():
+                        leaves.setdefault(leaf, share * group_share)
             resolved[group_key] = leaves
             return leaves
 

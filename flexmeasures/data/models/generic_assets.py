@@ -8,6 +8,8 @@ from flask import current_app
 from flask_security import current_user
 import pandas as pd
 from sqlalchemy import select, and_
+from sqlalchemy.orm import object_session
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.hybrid import hybrid_method
 from sqlalchemy.sql.expression import func
 from sqlalchemy.ext.mutable import MutableDict, MutableList
@@ -33,6 +35,7 @@ from flexmeasures.utils import geo_utils
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     truncated_integer_epochs,
+    typical_length,
     with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
@@ -86,7 +89,7 @@ def _fixed_value_timestamps_ms(
     end_ms = int(event_ends_before.timestamp() * 1000)
 
     if resolution is not None and resolution > timedelta(0):
-        step_ms = int(resolution.total_seconds() * 1000)
+        step_ms = int(typical_length(resolution).total_seconds() * 1000)
         timestamps_ms = list(range(start_ms, end_ms + 1, step_ms))
         if not timestamps_ms or timestamps_ms[-1] != end_ms:
             timestamps_ms.append(end_ms)
@@ -691,7 +694,9 @@ class GenericAsset(db.Model, AuthModelMixin):
                 id=fixed_value_sensor.id,
                 name=sensor_name,
                 sensor_unit=ref["unit"],
-                event_resolution=fixed_value_sensor.event_resolution.total_seconds(),
+                event_resolution=typical_length(
+                    fixed_value_sensor.event_resolution
+                ).total_seconds(),
                 description=sensor_name,
                 asset_id=parent_asset.id,
                 asset_description=parent_asset.name,
@@ -712,13 +717,61 @@ class GenericAsset(db.Model, AuthModelMixin):
         else:
             return f"{self.owner.get_path(separator=separator)}{separator}{self.name}"
 
+    def _subtree_is_loaded(self) -> bool:
+        """Whether the child assets of this asset and of all its offspring are loaded already, which this looks up without any query."""
+        return "child_assets" in self.__dict__ and all(
+            child._subtree_is_loaded() for child in self.child_assets
+        )
+
+    def _load_subtree(self) -> None:
+        """Load the child assets of this asset and of all its offspring with one recursive query.
+
+        Leaves are included (they get an empty list of child assets), so walking the subtree afterwards takes no further queries.
+        Does nothing when the whole subtree is already loaded, or when this asset is not in a session (then its child assets are whatever was assigned to it).
+        """
+        session = object_session(self)
+        if session is None or self.id is None or self._subtree_is_loaded():
+            return
+
+        subtree = (
+            select(GenericAsset.id)
+            .where(GenericAsset.parent_asset_id == self.id)
+            .cte(recursive=True)
+        )
+        # Not union_all, with which the query would never end if the assets' parents form a cycle.
+        subtree = subtree.union(
+            select(GenericAsset.id).where(GenericAsset.parent_asset_id == subtree.c.id)
+        )
+        # The parent ID is selected separately, as the asset itself may hold a new parent ID that is not flushed yet.
+        rows = session.execute(
+            select(GenericAsset, GenericAsset.parent_asset_id)
+            .where(GenericAsset.id.in_(select(subtree.c.id)))
+            .order_by(GenericAsset.id)
+        ).all()
+        children_by_parent_id: dict[int, list[GenericAsset]] = {}
+        for descendant, parent_id in rows:
+            children_by_parent_id.setdefault(parent_id, []).append(descendant)
+        for asset in [self, *(descendant for descendant, _ in rows)]:
+            # Leave collections alone that are already loaded: they may hold changes that are not flushed yet.
+            if "child_assets" not in asset.__dict__:
+                set_committed_value(
+                    asset, "child_assets", children_by_parent_id.get(asset.id, [])
+                )
+
     @property
     def offspring(self) -> list[GenericAsset]:
-        """Returns a flattened list of all offspring, which is looked up recursively."""
+        """Returns a flattened list of all offspring: for each child asset its own offspring, then the child assets themselves.
+
+        The whole subtree is fetched with one query, rather than one query per asset in it.
+        """
+        self._load_subtree()
+        return self._collect_offspring()
+
+    def _collect_offspring(self) -> list[GenericAsset]:
         offspring = []
 
         for child in self.child_assets:
-            offspring.extend(child.offspring)
+            offspring.extend(child._collect_offspring())
 
         return offspring + self.child_assets
 
@@ -1239,7 +1292,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                         # renders their row with linear interpolation like Vega-Lite.
                         "event_resolution": as_dict.get(
                             "event_resolution",
-                            sensor.event_resolution.total_seconds(),
+                            typical_length(sensor.event_resolution).total_seconds(),
                         ),
                         "description": as_dict.get("description", sensor.name),
                         "asset_id": as_dict.get("asset_id"),
@@ -1470,13 +1523,15 @@ class GenericAsset(db.Model, AuthModelMixin):
                         "name": sensor_dict.get("name", ""),
                         "unit": sensor_dict.get("unit", sensor.unit),
                         "event_resolution": sensor_dict.get(
-                            "event_resolution", sensor.event_resolution.total_seconds()
+                            "event_resolution",
+                            typical_length(sensor.event_resolution).total_seconds(),
                         ),
                         "description": sensor_dict.get("description", ""),
                         "asset_id": sensor_dict.get(
                             "asset_id", getattr(sensor, "generic_asset_id", None)
                         ),
                         "asset_description": sensor_dict.get("asset_description", ""),
+                        **sensor.calendar,
                     }
 
                     if bdf.event_resolution > timedelta(0):
