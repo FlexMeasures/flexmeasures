@@ -331,7 +331,10 @@ class PandasReporter(Reporter):
                 ["event_value"]
             ]
             output_data = self._clean_belief_dataframe(
-                output_data, belief_time, belief_horizon
+                output_data,
+                belief_time,
+                belief_horizon,
+                event_resolution=output_description["sensor"].event_resolution,
             )
 
         elif isinstance(output_data, tb.BeliefsSeries):
@@ -476,8 +479,15 @@ class PandasReporter(Reporter):
         bdf: tb.BeliefsDataFrame,
         belief_time: datetime | None = None,
         belief_horizon: timedelta | None = None,
+        event_resolution: timedelta | None = None,
     ) -> tb.BeliefsDataFrame:
-        """Add missing indexes to build a proper BeliefDataFrame."""
+        """Add missing indexes to build a proper BeliefDataFrame.
+
+        :param event_resolution: The resolution the events are recorded with, from whose ends a belief horizon counts back.
+                                 Defaults to the resolution of the frame, which may still be that of its inputs.
+        """
+        if event_resolution is None:
+            event_resolution = bdf.event_resolution
 
         # filing the missing indexes with default values:
         if "belief_time" not in bdf.index.names:
@@ -491,7 +501,7 @@ class PandasReporter(Reporter):
                 else:
                     event_start = bdf.index.get_event_values("event_start")
 
-                belief_time = event_start + bdf.event_resolution - belief_horizon
+                belief_time = event_start + event_resolution - belief_horizon
             else:
                 belief_time = [belief_time] * len(bdf)
             bdf["belief_time"] = belief_time

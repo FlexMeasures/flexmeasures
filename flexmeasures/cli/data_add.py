@@ -535,7 +535,10 @@ def add_sensor(asset: GenericAsset, **args):
             **MsgStyle.ERROR,
         )
         raise click.Abort()
-    del args["attributes"]  # not part of schema
+    if not isinstance(attributes, dict):
+        click.secho("Attributes should be a dict.", **MsgStyle.ERROR)
+        raise click.Abort()
+    del args["attributes"]  # set as a dict below
     if args["event_resolution"].isdigit():
         click.secho(
             "DeprecationWarning: Use ISO8601 duration string for event-resolution, minutes in int will be deprecated from v0.16.0",
@@ -546,15 +549,14 @@ def add_sensor(asset: GenericAsset, **args):
         args["event_resolution"] = isodate_event_resolution
     args["generic_asset_id"] = asset.id
 
-    check_errors(SensorSchema().validate(args))
+    check_errors(
+        SensorSchema().validate({**args, "attributes": json.dumps(attributes)})
+    )
     args["event_resolution"] = EventResolutionField().deserialize(
         args["event_resolution"]
     )
 
     sensor = Sensor(**args)
-    if not isinstance(attributes, dict):
-        click.secho("Attributes should be a dict.", **MsgStyle.ERROR)
-        raise click.Abort()
     sensor.attributes = attributes
     db.session.add(sensor)
     db.session.flush()
