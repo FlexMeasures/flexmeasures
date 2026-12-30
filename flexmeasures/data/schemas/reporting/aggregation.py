@@ -87,6 +87,17 @@ class AggregatorConfigSchema(ReporterConfigSchema):
         ),
     )
 
+    resolved_shares = fields.List(
+        fields.Float(),
+        required=False,
+        data_key="resolved-shares",
+        # not dump-only, for the same reason as `resolved-members`
+        metadata=dict(
+            readOnly=True,
+            description="Read-only: filled in by the reporter with the share of each of the `resolved-members` that counts towards the group, in the same order, only if some member does not count in full. Anything given here is overwritten.",
+        ),
+    )
+
     missing_members = fields.List(
         fields.Int(),
         required=False,

@@ -46,8 +46,18 @@
         /**
          * GLOBAL FUNCTION: showToast
          * Attached to window so it can be called from anywhere.
+         *
+         * The message is shown as plain text, as it may quote what a user typed or uploaded.
+         * Only pass `html: true` for a message with markup of our own, such as a link, and escape everything else in it.
          */
-        window.showToast = function(message, type, { highlightDuplicates = true, showDuplicateCount = true, delay = null } = {}) {
+        window.showToast = function(message, type, { highlightDuplicates = true, showDuplicateCount = true, delay = null, html = false } = {}) {
+            const fillBody = (body) => {
+                if (html) {
+                    body.innerHTML = message;
+                } else {
+                    body.textContent = message;
+                }
+            };
             let colorClass;
             let colorStyle = "";
             let title;
@@ -80,7 +90,11 @@
                     if (showDuplicateCount) {
                         let count = parseInt(body.dataset.count || "1") + 1;
                         body.dataset.count = count;
-                        body.innerHTML = `${message} <span class="text-muted ms-2">(x${count})</span>`;
+                        fillBody(body);
+                        const counter = document.createElement("span");
+                        counter.className = "text-muted ms-2";
+                        counter.textContent = `(x${count})`;
+                        body.append(" ", counter);
                     }
 
                     if (highlightDuplicates) {
@@ -117,7 +131,7 @@
             `;
             const toastBody = toast.querySelector(".toast-body");
             toastBody.dataset.originalMessage = message;
-            toastBody.innerHTML = message;
+            fillBody(toastBody);
 
             toastStack.insertAdjacentElement("afterbegin", toast);
             closeToastBtn.style.display = "block";
