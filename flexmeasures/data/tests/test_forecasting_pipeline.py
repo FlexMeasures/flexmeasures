@@ -62,7 +62,11 @@ from flexmeasures.data.queries.utils import simplify_index
 from flexmeasures.data.schemas.sensors import SensorReference
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.utils.time_utils import as_server_time
-from flexmeasures.data.services.forecasting import handle_forecasting_exception
+from flexmeasures.data.services import forecasting as forecasting_service
+from flexmeasures.data.services.forecasting import (
+    handle_forecasting_exception,
+    save_forecast,
+)
 
 
 def _contains_orm_instance(value) -> bool:
@@ -1755,21 +1759,12 @@ def test_train_predict_pipeline(  # noqa: C901
         # 1 hour of forecasts is saved over 4 15-minute resolution events
         n_events_per_horizon = timedelta(hours=1) / dg_params["sensor"].event_resolution
         n_hourly_horizons = dg_params["max_forecast_horizon"] // timedelta(hours=1)
-        n_cycles = max(
-            timedelta(hours=dg_params["predict_period_in_hours"])
-            // max(
-                pipeline._config["retrain_frequency"],
-                pipeline._parameters["forecast_frequency"],
-            ),
-            1,
-        )
+        # However many cycles there are, each viewpoint is forecast by one of them
         assert (
-            len(forecasts)
-            == m_viewpoints * n_hourly_horizons * n_events_per_horizon * n_cycles
+            len(forecasts) == m_viewpoints * n_hourly_horizons * n_events_per_horizon
         ), (
             f"we expect {n_events_per_horizon} event(s) per horizon, "
             f"{n_hourly_horizons} horizon(s), {m_viewpoints} viewpoint(s)"
-            f"{f', and {n_cycles} cycle(s)' if n_cycles > 1 else ''}"
         )
         assert (
             forecasts.lineage.number_of_belief_times == m_viewpoints
@@ -1834,6 +1829,96 @@ def test_train_predict_pipeline(  # noqa: C901
 
         # Check DataGenerator parameters stored under DataSource attributes is empty
         assert "parameters" not in source.attributes["data_generator"]
+
+
+@pytest.mark.parametrize(
+    "duration, retrain_frequency, forecast_frequency, prior, viewpoints, n_cycles",
+    [
+        # Each cycle forecasts from its own viewpoint
+        ("PT48H", "PT24H", "PT24H", None, [0, 24], 2),
+        # Several viewpoints per cycle
+        ("PT48H", "PT24H", "PT12H", None, [0, 12, 24, 36], 2),
+        # The model is trained once, and used for both viewpoints
+        ("PT48H", "PT48H", "PT24H", None, [0, 24], 1),
+        # A last, shorter cycle covers what is left
+        ("PT60H", "PT24H", "PT24H", None, [0, 24, 48], 3),
+        # Retraining waits for the next viewpoint
+        ("PT4H", "PT90M", "PT1H", None, [0, 1, 2, 3], 2),
+        # A prior dates the first viewpoint, and the others follow from there
+        ("PT48H", "PT24H", "PT24H", -6, [-6, 18], 2),
+    ],
+)
+@pytest.mark.parametrize("as_job", [False, True])
+def test_retraining_within_the_predict_period(
+    app,
+    fresh_db,
+    setup_fresh_test_forecast_data,
+    clean_redis,
+    monkeypatch,
+    duration: str,
+    retrain_frequency: str,
+    forecast_frequency: str,
+    prior: int | None,
+    viewpoints: list[int],
+    n_cycles: int,
+    as_job: bool,
+):
+    """Each viewpoint is forecast once, up to the end of the predict period, whether or not the model is retrained in between.
+
+    The viewpoints and the prior are in hours since the start of the predict period.
+    """
+    sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    start = pd.Timestamp("2025-01-05T00:00+02:00")
+    hour = pd.Timedelta(hours=1)
+    end = start + pd.Timedelta(duration)
+    parameters = {
+        "sensor": sensor.id,
+        "start": start.isoformat(),
+        "duration": duration,
+        "forecast-frequency": forecast_frequency,
+    }
+    if prior is not None:
+        parameters["prior"] = (start + prior * hour).isoformat()
+
+    # Look at what is handed over to be saved, as a forecast that repeats the one before is not saved again
+    computed = []
+
+    def save_and_record(bdf):
+        computed.append(bdf)
+        return save_forecast(bdf)
+
+    monkeypatch.setattr(forecasting_service, "save_forecast", save_and_record)
+
+    pipeline = TrainPredictPipeline(
+        config={
+            "train-start": "2025-01-01T00:00+02:00",
+            "retrain-frequency": retrain_frequency,
+        }
+    )
+    returned = pipeline.compute(parameters=parameters, as_job=as_job)
+    if as_job:
+        queue = app.queues["forecasting"]
+        work_on_rq(queue, exc_handler=handle_forecasting_exception)
+        job = queue.fetch_job(returned["job_id"])
+        assert job.is_finished
+        assert len(job.kwargs.get("cycle_job_ids", [job.id])) == n_cycles
+    else:
+        assert len(returned) == n_cycles
+
+    assert len(computed) == n_cycles
+    forecasts = pd.concat([pd.DataFrame(bdf.reset_index()) for bdf in computed])
+    events_per_viewpoint = {
+        (belief_time - start) / hour: list(events)
+        for belief_time, events in forecasts.groupby("belief_time")["event_start"]
+    }
+    assert list(events_per_viewpoint) == viewpoints
+    for viewpoint, events in events_per_viewpoint.items():
+        first_event = start + (viewpoint - viewpoints[0]) * hour
+        assert events == list(
+            pd.date_range(
+                first_event, end, freq=sensor.event_resolution, inclusive="left"
+            )
+        )
 
 
 # Test that missing data logging works and raises NotEnoughDataException when threshold exceeded

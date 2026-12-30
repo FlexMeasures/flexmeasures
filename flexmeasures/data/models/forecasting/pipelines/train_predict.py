@@ -262,6 +262,11 @@ def _drop_lead(forecasts: BeliefsDataFrame, lead: timedelta) -> BeliefsDataFrame
     return forecasts[(event_starts >= first + lead).to_numpy()]
 
 
+def _drop_events_from(forecasts: BeliefsDataFrame, end: datetime) -> BeliefsDataFrame:
+    """Drop the forecasts of events that start at or after the given end."""
+    return forecasts[forecasts.index.get_level_values("event_start") < end]
+
+
 @dataclass
 class ForecastCycleResult:
     """Computed beliefs and file artifacts belonging to one training cycle."""
@@ -386,6 +391,10 @@ class TrainPredictPipeline(Forecaster):
             self._config.get("model", DEFAULT_MODEL)
         ).reads_missing_values
         requested_predict_start = predict_start
+        # Each cycle only forecasts from the viewpoints in its own part of the predict period, and dates them from its own start.
+        cycle_offset = predict_start - self._parameters["predict_start"]
+        predict_period = timedelta(hours=self._parameters["predict_period_in_hours"])
+        cycle_period = min(predict_end - predict_start, predict_period - cycle_offset)
         lead = self._target_lead(train_start, predict_start)
         if lead:
             train_end = predict_start = predict_start - lead
@@ -451,7 +460,8 @@ class TrainPredictPipeline(Forecaster):
                 if self._parameters["output_path"]
                 else None
             ),
-            n_steps_to_predict=self._parameters["predict_period_in_hours"] * multiplier,
+            n_steps_to_predict=cycle_period
+            // self._parameters["sensor"].event_resolution,
             max_forecast_horizon=(self._parameters["max_forecast_horizon"] + lead)
             // self._parameters["sensor"].event_resolution,
             forecast_frequency=self._parameters["forecast_frequency"]
@@ -459,7 +469,7 @@ class TrainPredictPipeline(Forecaster):
             probabilistic=self._parameters["probabilistic"],
             event_starts_after=train_start,  # use beliefs about events before the start of the predict period
             event_ends_before=predict_end,  # ignore any beliefs about events beyond the end of the predict period
-            save_belief_time=self._parameters["save_belief_time"],
+            save_belief_time=self._parameters["save_belief_time"] + cycle_offset,
             beliefs_before=self._parameters.get("beliefs_before"),
             regressors_known_until=requested_predict_start,
             predict_start=predict_start,
@@ -485,6 +495,8 @@ class TrainPredictPipeline(Forecaster):
             logging.info(
                 f"Forecast from the target's last known value at {predict_start}, {lead} before the requested start at {requested_predict_start}; the forecasts for that stretch are dropped."
             )
+        # Viewpoints later in the predict period look past its end, as each of them forecasts up to the full horizon.
+        forecasts = _drop_events_from(forecasts, self._parameters["end_date"])
         predict_runtime = time.time() - predict_start_time
         logging.info(
             f"{inflection.ordinalize(counter)} Prediction cycle completed in {predict_runtime:.2f} seconds. "
