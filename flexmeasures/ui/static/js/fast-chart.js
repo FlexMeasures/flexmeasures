@@ -2494,35 +2494,53 @@ function computeAssetLabels(sessions) {
   return labels;
 }
 
-// Build one real "line" series per session segment (2 points: from -> to on the
-// asset's category row), named by asset so ECharts' native legend groups every
-// layer of the same asset under one clickable, color-coded entry — matching
-// Vega-Lite's per-asset color legend and its "click legend to filter" behavior.
-// Every point carries both ends of its segment as x-dimensions (encode: x [0, 2]),
+// Group sessions by charge point asset, in order of first appearance.
+function groupSessionsByAsset(sessions) {
+  const byAsset = new Map();
+  for (const s of sessions) {
+    if (!byAsset.has(s.assetId)) byAsset.set(s.assetId, []);
+    byAsset.get(s.assetId).push(s);
+  }
+  return byAsset;
+}
+
+// Build one "line" series per asset, holding all of its session segments (from -> to, on the asset's category row).
+// ECharts' cost per series far exceeds its cost per point, so a series per session made the chart slow with many sessions.
+// The series is named by asset, so ECharts' native legend groups every layer of the same asset under one clickable, color-coded entry,
+// matching Vega-Lite's per-asset color legend and its "click legend to filter" behavior.
+// Every point is drawn at its first x-dimension, and also carries both ends of its segment as x-dimensions (encode: x [0, 2, 3]),
 // and the zoom's weakFilter drops a point only when all of its x-dimensions are out of the window on the same side,
 // so zooming into the middle of a long segment keeps it, where plain points would both be dropped and the segment vanish.
-// The segments are silent: hover is handled by the session's own hit area (see buildSessionHitSeries).
-function buildSessionSegmentSeries(sessions, fromKey, toKey, categoryIndex, lineWidth, lineDash) {
+// A third point, without a position in time, ends each segment, so that the line does not run on to the next one.
+// It carries both ends, too, so the zoom keeps or drops it together with its segment.
+// (Leaving out its y-value instead would not do: with a single asset, a category axis places any value on its one row.)
+// The segments are silent: hover is handled by the asset's own hit areas (see buildSessionHitSeries).
+function buildSessionSegmentSeries(sessionsByAsset, fromKey, toKey, categoryIndex, lineWidth, lineDash) {
   const series = [];
-  for (const s of sessions) {
-    const from = s[fromKey];
-    const to = s[toKey];
-    if (typeof from !== "number" || typeof to !== "number") continue;
-    const catIdx = categoryIndex.get(s.assetId);
-    const color = SENSOR_COLORS[catIdx % SENSOR_COLORS.length];
+  for (const [assetId, sessions] of sessionsByAsset) {
+    const catIdx = categoryIndex.get(assetId);
+    const data = [];
+    for (const s of sessions) {
+      const from = s[fromKey];
+      const to = s[toKey];
+      if (typeof from !== "number" || typeof to !== "number") continue;
+      data.push([from, catIdx, to, from], [to, catIdx, from, to], [NaN, catIdx, from, to]);
+    }
+    if (data.length === 0) continue;
     series.push({
-      name: s.assetLabel,
+      name: sessions[0].assetLabel,
       type: "line",
       xAxisIndex: 0,
       yAxisIndex: 0,
       symbol: "none",
       showSymbol: false,
+      connectNulls: false,
       animation: false,
-      color: color,
+      color: SENSOR_COLORS[catIdx % SENSOR_COLORS.length],
       lineStyle: { width: lineWidth, type: lineDash || "solid" },
       emphasis: { focus: "series", lineStyle: { width: lineWidth + 2 } },
-      encode: { x: [0, 2], y: 1 },
-      data: [[from, catIdx, to], [to, catIdx, from]],
+      encode: { x: [0, 2, 3], y: 1 },
+      data: data,
       silent: true,
       z: 2,
     });
@@ -2539,44 +2557,55 @@ const SESSION_TOOLTIP_ROWS = [
   ["stop charging", "Stop charging"], ["plug out", "Plug-out"], ["departure", "Departure"],
 ];
 
+// The tooltip of one session: all of its timestamps, and its asset.
+function sessionTooltip(session) {
+  const rows = SESSION_TOOLTIP_ROWS
+    .filter(([key]) => typeof session[key] === "number")
+    .map(([key, label]) => [label, formatFullDate(session[key])]);
+  rows.push(["Asset", session.assetLabel]);
+  return tooltipTable(rows);
+}
+
+// Draw a session's hit area: a rectangle in pixel space, clipped to the subplot.
+function renderSessionHitArea(params, api) {
+  const start = api.coord([api.value(0), api.value(2)]);
+  const end = api.coord([api.value(1), api.value(2)]);
+  const shape = echarts.graphic.clipRectByRect(
+    { x: start[0], y: start[1] - SESSION_HIT_HEIGHT / 2, width: Math.max(end[0] - start[0], 1), height: SESSION_HIT_HEIGHT },
+    { x: params.coordSys.x, y: params.coordSys.y, width: params.coordSys.width, height: params.coordSys.height }
+  );
+  return shape ? { type: "rect", shape: shape, style: { fill: "rgba(0,0,0,0.001)" } } : null;
+}
+
 // One invisible hit area per session, spanning the whole session (its earliest to its latest timestamp),
 // so hovering anywhere along it, including between its layers, shows one tooltip with all of its timestamps.
 // A custom series draws a rectangle in pixel space, so the area stays hoverable at every zoom level
 // (a line's symbols are spaced in time, and leave gaps once zoomed in), and its items carry the data index the item tooltip needs.
+// Each asset's sessions share one series, for speed (see buildSessionSegmentSeries).
 // It is named after the asset, like the visible lines, so it adds no legend entry and follows the legend's toggling.
-function buildSessionHitSeries(sessions, categoryIndex) {
+function buildSessionHitSeries(sessionsByAsset, categoryIndex) {
   const series = [];
-  for (const s of sessions) {
-    const times = SESSION_TOOLTIP_ROWS.map(([key]) => s[key]).filter((t) => typeof t === "number");
-    if (times.length === 0) continue;
-    const from = Math.min(...times);
-    const to = Math.max(...times);
-    const catIdx = categoryIndex.get(s.assetId);
-    const rows = SESSION_TOOLTIP_ROWS.filter(([key]) => typeof s[key] === "number").map(([key, label]) => [label, formatFullDate(s[key])]);
-    rows.push(["Asset", s.assetLabel]);
+  for (const [assetId, sessions] of sessionsByAsset) {
+    const catIdx = categoryIndex.get(assetId);
     series.push({
-      name: s.assetLabel,
+      name: sessions[0].assetLabel,
       type: "custom",
       xAxisIndex: 0,
       yAxisIndex: 0,
       color: SENSOR_COLORS[catIdx % SENSOR_COLORS.length],
       animation: false,
+      progressive: 0, // draw all hit areas at once, however many, so that none is missing under the pointer
       legendHoverLink: false,
       clip: true,
       emphasis: { disabled: true },
       encode: { x: [0, 1], y: 2 },
-      data: [[from, to, catIdx]],
-      tooltip: { formatter: () => tooltipTable(rows) },
-      renderItem: (params, api) => {
-        const start = api.coord([api.value(0), api.value(2)]);
-        const end = api.coord([api.value(1), api.value(2)]);
-        const half = SESSION_HIT_HEIGHT / 2;
-        const shape = echarts.graphic.clipRectByRect(
-          { x: start[0], y: start[1] - half, width: Math.max(end[0] - start[0], 1), height: SESSION_HIT_HEIGHT },
-          { x: params.coordSys.x, y: params.coordSys.y, width: params.coordSys.width, height: params.coordSys.height }
-        );
-        return shape ? { type: "rect", shape: shape, style: { fill: "rgba(0,0,0,0.001)" } } : null;
-      },
+      // Every session has at least one timestamp (see pivotChargePointSessions), so data and sessions share their indices.
+      data: sessions.map((s) => {
+        const times = SESSION_SENSOR_NAMES.map((key) => s[key]).filter((t) => typeof t === "number");
+        return [Math.min(...times), Math.max(...times), catIdx];
+      }),
+      tooltip: { formatter: (params) => sessionTooltip(sessions[params.dataIndex]) },
+      renderItem: renderSessionHitArea,
       z: 3,
     });
   }
@@ -2646,11 +2675,12 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
     }
   }
 
+  const sessionsByAsset = groupSessionsByAsset(sessions);
   const sessionSeries = [
-    ...buildSessionSegmentSeries(sessions, "arrival", "departure", categoryIndex, 1.5, "dashed"),
-    ...buildSessionSegmentSeries(sessions, "plug in", "plug out", categoryIndex, 2.5, "solid"),
-    ...buildSessionSegmentSeries(sessions, "start charging", "stop charging", categoryIndex, 6, "solid"),
-    ...buildSessionHitSeries(sessions, categoryIndex),
+    ...buildSessionSegmentSeries(sessionsByAsset, "arrival", "departure", categoryIndex, 1.5, "dashed"),
+    ...buildSessionSegmentSeries(sessionsByAsset, "plug in", "plug out", categoryIndex, 2.5, "solid"),
+    ...buildSessionSegmentSeries(sessionsByAsset, "start charging", "stop charging", categoryIndex, 6, "solid"),
+    ...buildSessionHitSeries(sessionsByAsset, categoryIndex),
   ];
 
   // Same two companion subplots Vega-Lite stacks below the sessions chart, built
