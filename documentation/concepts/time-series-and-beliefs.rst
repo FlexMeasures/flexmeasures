@@ -272,6 +272,7 @@ Values in a power unit (such as kW) posted to a sensor in an energy unit (such a
 That is refused for a sensor whose values are not changes over the interval (such as a state of charge in kWh, ``cell-method: mean``).
 Values in an energy unit (such as kWh) posted to a sensor in a power unit (such as kW) are converted over the posted resolution before they are repeated (4 kWh in an hour is 4 kW in each quarter-hour).
 An unknown value of ``cell-method`` is refused when data is posted to the sensor.
+The command ``flexmeasures edit resample-data``, which gives a sensor and its recorded data another resolution, resamples by ``cell-method``, too.
 
 GET requests (such as */sensors/data*) return data with a frequency either equal to the resolution that the sensor is configured for (for non-instantaneous sensors), or a default frequency befitting (in our opinion) the requested time interval.
 A "resolution" may be specified explicitly to obtain the data in downsampled form, which can be very beneficial for download speed.
