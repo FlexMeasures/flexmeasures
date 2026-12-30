@@ -5,6 +5,10 @@ on:
     types:
       - opened
       - synchronize
+
+permissions:
+  contents: read
+
 jobs:
   e2e:
     runs-on: ubuntu-latest
