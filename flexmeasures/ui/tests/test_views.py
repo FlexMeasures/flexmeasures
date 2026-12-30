@@ -154,7 +154,7 @@ def test_dashboard_keeps_group_names_out_of_layer_control_script(
         overlay_lines = [
             line
             for line in page.splitlines()
-            if "control.addOverlay(" in line and "u003cimg" in line
+            if "{ label: " in line and "u003cimg" in line
         ]
         assert overlay_lines, "the account's layer is in the layer control"
         for line in overlay_lines:
@@ -195,3 +195,74 @@ def test_rendering_a_page_without_its_optional_asset(app, client, as_prosumer_us
         )
         logout_user()
     assert 'title="Test Prosumer User"' in page
+
+
+def test_dashboard_counts_each_asset_without_a_location_once(
+    db, client, setup_accounts, setup_generic_asset_types, setup_assets, as_admin
+):
+    """The number of assets without a location does not depend on how we group them.
+
+    An asset of a client is in the group of its own organisation and in that of its consultancy,
+    and a public asset has no organisation.
+    """
+
+    from sqlalchemy import func, or_, select
+
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    battery = setup_generic_asset_types["battery"]
+    assets = [
+        GenericAsset(name="Public", generic_asset_type=battery),
+        GenericAsset(
+            name="Of a client",
+            generic_asset_type=battery,
+            owner=setup_accounts["ConsultancyClient"],
+        ),
+    ]
+    db.session.add_all(assets)
+    db.session.commit()
+    try:
+        expected = db.session.scalar(
+            select(func.count(GenericAsset.id)).filter(
+                or_(GenericAsset.latitude.is_(None), GenericAsset.longitude.is_(None))
+            )
+        )
+        for arguments in ({}, {"group_by_accounts": 1}):
+            page = client.get(url_for("flexmeasures_ui.dashboard_view", **arguments))
+            shown = re.search(
+                r"Assets with no location: <span[^>]*>(\d+)<", page.data.decode()
+            )
+            assert int(shown[1]) == expected, arguments
+    finally:
+        for asset in assets:
+            db.session.delete(asset)
+        db.session.commit()
+
+
+def test_dashboard_groups_by_type_and_organisation(
+    client, setup_accounts, setup_assets, as_admin
+):
+    """The page holds both groupings, so it can switch without loading again.
+
+    Organisations link to their page, and those without assets are left out.
+    """
+
+    page = client.get(url_for("flexmeasures_ui.dashboard_view")).data.decode()
+    by_organisation = page[page.index('data-grouping="organisation"') :]
+    by_organisation = by_organisation[: by_organisation.index("</ul>")]
+    owner = setup_accounts["Prosumer"]
+    assert re.search(rf'href="/accounts/{owner.id}">{owner.name}</a>', by_organisation)
+    counts = re.findall(r'<span class="fm-count">(\d+)</span>', by_organisation)
+    assert counts and "0" not in counts
+    assert "Test Empty Account" not in by_organisation
+
+
+def test_dashboard_offers_no_organisations_to_who_sees_only_their_own(
+    client, setup_assets, as_prosumer_user1
+):
+    page = client.get(
+        url_for("flexmeasures_ui.dashboard_view", group_by_accounts=1)
+    ).data.decode()
+    assert 'data-grouping="type"' in page
+    assert 'data-grouping="organisation"' not in page
+    assert "data-grouping-choice=" not in page

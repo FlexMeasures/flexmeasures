@@ -1,10 +1,9 @@
-from collections import OrderedDict
-
 from flask import request, current_app
 from flask_security import login_required
 from flask_security.core import current_user
-from sqlalchemy import select
+from sqlalchemy import Select, select
 
+from flexmeasures.auth.policy import user_has_admin_access
 from flexmeasures.data.queries.generic_assets import get_asset_group_queries
 from flexmeasures.data import db
 from flexmeasures.ui.views import flexmeasures_ui
@@ -13,9 +12,20 @@ from flexmeasures.data.models.generic_assets import (
     GenericAssetType,
     get_bounding_box_of_assets,
 )
+from flexmeasures.data.models.user import Account
 from flexmeasures.data.services.asset_grouping import (
     AssetGroup,
 )
+
+
+def load_asset_groups(queries: dict[str, Select]) -> list[AssetGroup]:
+    """Load the assets of each group, leaving out empty groups, and putting the largest groups first."""
+    groups = [AssetGroup(name, asset_query=query) for name, query in queries.items()]
+    return sorted(
+        (group for group in groups if group.count > 0),
+        key=lambda group: group.count,
+        reverse=True,
+    )
 
 
 # Dashboard (default root view, see utils/app_utils.py)
@@ -26,8 +36,9 @@ def dashboard_view():
     This is the default landing page.
     It shows a map with the location of all of the assets in the user's account,
     or all assets if the user is an admin.
-    Assets are grouped by asset type, which leads to map layers and a table with asset counts by type.
+    Assets are grouped by asset type, which leads to map layers and asset counts by type.
     Admins get to see all assets.
+    Admins and consultants can also group assets by organisation: the page holds both groupings, so it can switch between them by itself.
     """
     msg = ""
     session_cleared = "clear-session" in request.values
@@ -36,29 +47,41 @@ def dashboard_view():
         msg = "Your session was cleared."
     aggregate_type_groups = current_app.config.get("FLEXMEASURES_ASSET_TYPE_GROUPS", {})
 
+    # Each grouping we offer, by name, with its asset groups (largest first)
+    groupings: dict[str, list[AssetGroup]] = {
+        "type": load_asset_groups(
+            get_asset_group_queries(
+                group_by_type=True, custom_aggregate_type_groups=aggregate_type_groups
+            )
+        )
+    }
+    if user_has_admin_access(current_user, "read") or current_user.has_role(
+        "consultant"
+    ):
+        groupings["organisation"] = load_asset_groups(
+            get_asset_group_queries(group_by_type=False, group_by_account=True)
+        )
     group_by_accounts = request.args.get("group_by_accounts", "0") != "0"
-    if group_by_accounts:
-        asset_group_names_with_queries = get_asset_group_queries(
-            group_by_type=False, group_by_account=True
-        )
-    else:
-        asset_group_names_with_queries = get_asset_group_queries(
-            group_by_type=True, custom_aggregate_type_groups=aggregate_type_groups
-        )
-    # Load asset groups, which queries assets; and we count assets without location
-    asset_groups = []
-    num_assets_without_location = 0
-    for asset_group_name, asset_group_query in asset_group_names_with_queries.items():
-        asset_group = AssetGroup(asset_group_name, asset_query=asset_group_query)
-        asset_groups.append(asset_group)
-        for asset in asset_group.assets:
-            if asset.location is None:
-                num_assets_without_location += 1
-    # Create asset group dict for template, preserving order by count of included assets (desc)
-    asset_groups.sort(key=lambda ag: ag.count, reverse=True)
-    map_asset_groups = OrderedDict()
-    for asset_group in asset_groups:
-        map_asset_groups[asset_group.name] = asset_group
+    selected_grouping = (
+        "organisation" if group_by_accounts and "organisation" in groupings else "type"
+    )
+
+    # Every accessible asset has a type, and an asset can be in several groups, but we show and count it once
+    assets = {
+        asset.id: asset for group in groupings["type"] for asset in group.assets
+    }.values()
+    num_assets_without_location = sum(asset.location is None for asset in assets)
+
+    # Organisation names are unique, so they tell which organisation page a group links to
+    account_ids = dict(
+        db.session.execute(
+            select(Account.name, Account.id).filter(
+                Account.name.in_(
+                    [group.name for group in groupings.get("organisation", [])]
+                )
+            )
+        ).all()
+    )
     # Get known asset types for making icons
     known_asset_types = [
         gat.name for gat in db.session.scalars(select(GenericAssetType)).all()
@@ -79,8 +102,10 @@ def dashboard_view():
         bounding_box=bounding_box,
         prompt_user_for_location=prompt_user_for_location,
         known_asset_types=known_asset_types,
-        asset_groups=map_asset_groups,
+        assets=assets,
+        groupings=groupings,
+        selected_grouping=selected_grouping,
+        account_ids=account_ids,
         num_assets_without_location=num_assets_without_location,
         aggregate_type_groups=aggregate_type_groups,
-        group_by_accounts=group_by_accounts,
     )
