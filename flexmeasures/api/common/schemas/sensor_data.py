@@ -40,7 +40,7 @@ from flexmeasures.data.schemas.times import (
     validate_storable_belief_time,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.data.services.time_series import simplify_index
+from flexmeasures.data.services.time_series import simplify_index, sum_events
 from flexmeasures.utils.recurrence import (
     RecurrenceError,
     RecurrenceReport,
@@ -861,14 +861,7 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
                 # Posted with a horizon, each value has its own belief time; aggregating them needs one belief per event.
                 bdf = bdf.convert_index_from_belief_horizon_to_time()
             if method == "sum":
-                summed = bdf.resample_events(
-                    required_resolution, method="sum", keep_only_most_recent_belief=True
-                )
-                # Missing values are not zero: leave out new events without any value, which sum to 0 but have no mean.
-                averaged = bdf.resample_events(
-                    required_resolution, keep_only_most_recent_belief=True
-                ).dropna(subset=["event_value"])
-                bdf = summed[summed.event_starts.isin(averaged.event_starts)]
+                bdf = sum_events(bdf, required_resolution)
             elif method == "mean":
                 bdf = bdf.resample_events(
                     required_resolution, keep_only_most_recent_belief=from_horizon
