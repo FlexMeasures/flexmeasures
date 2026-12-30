@@ -60,7 +60,7 @@ def test_energy_costs_template_validates(app, fresh_db, setup_dummy_asset_fresh_
         "power", generic_asset=asset, event_resolution=timedelta(hours=1), unit="MW"
     )
     cost_sensor = Sensor(
-        "costs", generic_asset=asset, event_resolution=timedelta(days=1), unit="EUR"
+        "costs", generic_asset=asset, event_resolution="P1D", unit="EUR"
     )
     fresh_db.session.add_all([price_sensor, power_sensor, cost_sensor])
     fresh_db.session.flush()
@@ -105,7 +105,7 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
     cost_sensor = Sensor(
         "daily costs",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     source = DataSource("meter and market")
@@ -171,7 +171,7 @@ def test_energy_costs_are_computed_with_the_prices_its_reference_filters_on(
         for name, resolution, unit in [
             ("price per kWh", timedelta(hours=1), "EUR/kWh"),
             ("consumption", timedelta(hours=1), "kW"),
-            ("daily costs", timedelta(days=1), "EUR"),
+            ("daily costs", "P1D", "EUR"),
         ]
     )
     # The market's prices belong to the supplier's organisation, and the forecaster's to the prosumer's.
@@ -343,7 +343,7 @@ def test_daily_energy_template_totals_a_power_sensor(
     daily_sensor = Sensor(
         "daily energy",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="MWh",
     )
     fresh_db.session.add_all([power_sensor, daily_sensor])
@@ -504,12 +504,12 @@ def test_dynamic_tariff_template_adds_taxes_and_vat(
         "day-ahead", generic_asset=asset, event_resolution=quarter, unit="EUR/MWh"
     )
     energy_tax = Sensor(
-        "energy tax", generic_asset=asset, event_resolution=day, unit="EUR/MWh"
+        "energy tax", generic_asset=asset, event_resolution="P1D", unit="EUR/MWh"
     )
     surcharge = Sensor(
-        "surcharge", generic_asset=asset, event_resolution=day, unit="EUR/MWh"
+        "surcharge", generic_asset=asset, event_resolution="P1D", unit="EUR/MWh"
     )
-    vat = Sensor("VAT", generic_asset=asset, event_resolution=day, unit="%")
+    vat = Sensor("VAT", generic_asset=asset, event_resolution="P1D", unit="%")
     tariff = Sensor(
         "tariff", generic_asset=asset, event_resolution=quarter, unit="EUR/MWh"
     )
@@ -765,7 +765,7 @@ def test_add_and_run_report_automation_with_template(
     daily_sensor = Sensor(
         "daily self-consumption",
         generic_asset=report_sensor.generic_asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
     )
     fresh_db.session.add(daily_sensor)
     fresh_db.session.commit()
@@ -1032,7 +1032,7 @@ def test_add_report_template_takes_an_override_in_its_legacy_spelling(
         for name, resolution, unit in [
             ("price", timedelta(hours=1), "EUR/MWh"),
             ("power", timedelta(hours=1), "MW"),
-            ("costs", timedelta(days=1), "EUR"),
+            ("costs", "P1D", "EUR"),
         ]
     )
     fresh_db.session.add_all([price, power, costs])
@@ -1124,7 +1124,7 @@ def test_self_consumption_is_undefined_without_production(
     daily_sensor = Sensor(
         "daily self-consumption with zero production",
         generic_asset=report_sensor.generic_asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
     )
     fresh_db.session.add(daily_sensor)
     fresh_db.session.execute(
@@ -1177,13 +1177,13 @@ def test_daily_templates_record_one_value_per_day_on_meter_data(
     daily_energy = Sensor(
         "daily consumption",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="kWh",
     )
     daily_share = Sensor(
         "daily self-consumption",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="",
     )
     source = DataSource("meter")

@@ -12,6 +12,7 @@ from flexmeasures.data.schemas.reporting import (
     ReporterConfigSchema,
 )
 from flexmeasures.utils.bound_utils import apply_bounds_to_values, parse_bounds
+from flexmeasures.utils.time_utils import duration_isoformat
 
 #: The keys an input entry carries to clean the readings it asks for, rather than to search with.
 INPUT_BOUND_KEYS = ("lower", "upper", "snap")
@@ -102,7 +103,7 @@ class Reporter(DataGenerator):
             # checking that the event_resolution of the output BeliefDataFrame is equal to the one of the output sensor
             assert not check_output_resolution or (
                 result["sensor"].event_resolution == result["data"].event_resolution
-            ), f"The resolution of the results ({result['data'].event_resolution}) should match that of the output sensor ({result['sensor'].event_resolution}, ID {result['sensor'].id})."
+            ), f"The resolution of the results ({duration_isoformat(result['data'].event_resolution)}) should match that of the output sensor ({duration_isoformat(result['sensor'].event_resolution)}, ID {result['sensor'].id})."
             # Without the check, the results are recorded as events of the output sensor.
             # Their belief horizons are saved from this resolution and read back with the sensor's,
             # so keeping another one here would move each belief time by the difference.
