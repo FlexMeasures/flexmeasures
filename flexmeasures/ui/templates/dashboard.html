@@ -72,21 +72,22 @@
     {% for asset_type in asset_types %}
     iconsByAssetTypeId.set({{ asset_type.id }}, new L.DivIcon({
         className: 'map-icon',
-        html: '<i class="icon-empty-marker center-icon supersize"></i><i class="overlay center-icon {{ asset_type.name | asset_icon }}"></i>',
+        {# Leaflet sets the icon as HTML, and its class comes from the name of the asset type: escape it, then encode it for JS #}
+        html: '<i class="icon-empty-marker center-icon supersize"></i><i class="overlay center-icon ' + {{ asset_type.name | asset_icon | e | tojson }} + '"></i>',
         iconSize: [100, 100], // size of the icon
         iconAnchor: [50, 50], // point of the icon which will correspond to marker's location
         popupAnchor: [0, -50] // point from which the popup should open relative to the iconAnchor
     }));
 
-    /*
+    {# Not in use: it would need a Map like the one above. A template comment rather than a JS comment, so that no name of an asset type in it reaches the page.
     opportunityIconsByAssetTypeId.set({{ asset_type.id }}, new L.DivIcon({
         className: 'map-icon opportunity',
-        html: '<i class="{{ asset_type.name | asset_icon }}"></i>',
+        html: '<i class="' + {{ asset_type.name | asset_icon | e | tojson }} + '"></i>',
         iconSize: [24, 24], // size of the icon
         iconAnchor: [12, 12], // point of the icon which will correspond to marker's location
         popupAnchor: [0, -12] // point from which the popup should open relative to the iconAnchor
     }));
-    */
+    #}
     {% endfor %}
 
     // create one marker per asset, which the groups below refer to by asset ID
