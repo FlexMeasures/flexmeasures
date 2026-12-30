@@ -1274,9 +1274,11 @@ def record_automation_job_started(
         run.execution_started_at is None
         and run.execution_state == "pending"
         and run.alerted_at is not None
+        and not _dispatch_was_given_up(run)
     ):
         # The monitor reported that no worker started this run's jobs (see `flexmeasures monitor automations`).
         # Now one did, so how the run goes from here is reported like for any other run: a failure, or a run that gets stuck.
+        # A run whose dispatch was given up has failed whatever its jobs do, so that report stands, rather than being sent twice.
         run.alerted_at = None
     if intent.run.execution_state != "failed":
         intent.run.execution_state = "running"

@@ -10,7 +10,10 @@ from sqlalchemy import delete, select
 
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.models.automations import Automation, AutomationRun
-from flexmeasures.data.services.automations import AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+from flexmeasures.data.services.automations import (
+    AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+    record_automation_job_started,
+)
 
 RECIPIENT = "ops@example.test"
 DUE_AT = datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc)
@@ -1037,6 +1040,44 @@ def test_a_run_reported_as_not_started_is_reported_again_if_it_fails_once_a_work
     assert len(outbox) == 1
     assert "failed once (execution failed: 1)" in outbox[0].body
     assert "no worker took the jobs" not in outbox[0].body
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_run_reported_for_its_dispatch_is_not_reported_again_once_a_job_of_it_starts(
+    app, fresh_db, forecast_automation, freeze_server_now, mocker
+):
+    """A run whose dispatch was given up after queueing some of its jobs is reported once, also if a worker starts one of those jobs only later."""
+    queue = app.queues["forecasting"]
+    enqueue_job = queue.enqueue_job
+    n_enqueued = 0
+
+    def enqueue_only_the_first(job, *args, **kwargs):
+        nonlocal n_enqueued
+        n_enqueued += 1
+        if n_enqueued > 1:
+            raise RuntimeError("redis unavailable")
+        return enqueue_job(job, *args, **kwargs)
+
+    mocker.patch.object(queue, "enqueue_job", side_effect=enqueue_only_the_first)
+    run_automations(app, exit_code=1)
+    for attempt_no in range(2, AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS + 1):
+        freeze_server_now(DUE_AT + timedelta(hours=attempt_no))
+        run_automations(app, exit_code=1)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    fresh_db.session.refresh(run)
+    assert run.attempt_count == AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+    assert run.dispatch_state == "partially_queued"
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+
+    queued = next(i for i in run.job_intents if i.status == "queued")
+    record_automation_job_started(run.id, queued.logical_job_key)
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "running"
 
     result, outbox = monitor(app)
     assert result.exit_code == 0, result.output
