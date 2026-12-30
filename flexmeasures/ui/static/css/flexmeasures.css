@@ -2994,6 +2994,10 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 [data-bs-theme="dark"] .rq-style :is(table, tr, td) {
     background-color: transparent;
 }
+[data-bs-theme="dark"] .rq-style th {
+    color: var(--fm-text) !important;
+    font-weight: 500;
+}
 [data-bs-theme="dark"] .rq-style :is(p.intro, #autorefresh-intro, #jobs div.job_id, #jobs span.origin, span.loading) {
     color: var(--fm-muted);
 }
@@ -3028,4 +3032,103 @@ body .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
 }
 [data-bs-theme="dark"] .btn-outline-success {
     --bs-btn-color: #6fdca4;
+}
+
+/* The lines between assets of one tree on the dashboard's map. */
+[data-bs-theme="dark"] .fm-tree-line {
+    stroke: var(--white);
+}
+
+/* Dashboard: the number of assets per type or organisation, as tiles that wrap. */
+.fm-asset-counts-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin: 16px 0 10px;
+}
+.fm-asset-counts-header .btn {
+    --bs-btn-color: var(--fm-control-text);
+    --bs-btn-border-color: var(--fm-control-border);
+    --bs-btn-hover-color: var(--fm-text);
+    --bs-btn-hover-bg: var(--fm-row-hover);
+    --bs-btn-hover-border-color: var(--fm-control-border);
+    --bs-btn-active-color: var(--nav-current-color);
+    --bs-btn-active-bg: var(--secondary-color);
+    --bs-btn-active-border-color: var(--secondary-color);
+}
+.fm-asset-counts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 10px;
+    margin: 0 0 16px;
+    padding: 0;
+    list-style: none;
+}
+.fm-asset-counts li {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background-color: var(--fm-surface);
+    border: 1px solid var(--fm-border);
+    border-radius: 8px;
+    transition: background-color 0.25s;
+}
+.fm-asset-counts li.agg-group {
+    background-color: var(--fm-aggregate-bg);
+}
+.fm-asset-counts li:hover {
+    background-color: var(--fm-row-hover);
+}
+.fm-asset-counts i {
+    position: relative;
+    flex: none;
+    width: 1.5em;
+    height: 1.5em;
+    color: var(--fm-muted);
+}
+/* Some icons consist of two parts, such as the blades and the tower of a wind turbine, which belong on top of each other.
+   Both get the box of one character, as the point around which the blades turn is given relative to that box. */
+.fm-asset-counts i::before,
+.fm-asset-counts i::after {
+    position: absolute;
+    top: 0.25em;
+    left: 0.25em;
+    width: 1em;
+    margin: 0;
+    font-size: inherit;
+    line-height: 1;
+}
+.fm-asset-counts .fm-count {
+    font-size: 1.25rem;
+    font-weight: 500;
+}
+.fm-asset-counts .fm-label {
+    min-width: 0;
+    overflow-wrap: break-word;
+    color: var(--fm-muted);
+    text-decoration: none;
+    transition: color 0.25s;
+}
+.fm-asset-counts li:hover .fm-label {
+    color: var(--fm-text);
+}
+
+/* In the menu, between the items that lead to another page and those that leave the current page open. */
+.fm-menu-divider {
+    align-self: center;
+    width: 1px;
+    height: 1.25rem;
+    margin: 0 4px;
+    background-color: var(--nav-default-color);
+    opacity: 0.3;
+}
+/* A small screen collapses the menu into a list, where a vertical line means nothing. */
+@media (max-width: 991.98px) {
+    .fm-menu-divider {
+        display: none;
+    }
 }
