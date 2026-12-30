@@ -228,4 +228,5 @@ class AccountCrudUI(FlaskView):
         return render_flexmeasures_template(
             "accounts/account_audit_log.html",
             account=account,
+            breadcrumb_info=get_breadcrumb_info(account),
         )

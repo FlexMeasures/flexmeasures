@@ -81,6 +81,8 @@ class TypicalDeviation:
     quantity: np.ndarray
     up_price: np.ndarray
     down_price: np.ndarray
+    #: Per device, the share of its power that counts (a device left out counts in full).
+    shares: dict[int, float] | None = None
 
 
 @dataclass
@@ -94,10 +96,10 @@ class TypicalPeriod:
     bounds: DeviceBounds
     stocks: dict[int, TypicalStock]
     deviations: list[TypicalDeviation]
-    #: Per set of devices, the lowest and highest summed power (per time step).
-    power_limits: list[tuple[list[int], np.ndarray, np.ndarray]] = field(
-        default_factory=list
-    )
+    #: Per set of devices, the lowest and highest summed power (per time step), and the share of each device's power that counts (see :class:`TypicalDeviation`).
+    power_limits: list[
+        tuple[list[int], np.ndarray, np.ndarray, dict[int, float] | None]
+    ] = field(default_factory=list)
     coupling_groups: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
     balance_groups: dict[str, list[int]] = field(default_factory=dict)
     #: The operation modes of each device whose modes convert at efficiencies of their own, which then count instead of the device's.
@@ -241,7 +243,7 @@ def typical_deviations(
         middle = (up + down) / 2
         up, down = np.where(up < down, middle, up), np.where(up < down, middle, down)
         deviations += [
-            TypicalDeviation(device_set, quantity, up, down)
+            TypicalDeviation(device_set, quantity, up, down, c.device_share)
             for device_set in device_sets
         ]
     return deviations
@@ -308,8 +310,15 @@ def value_stocks(  # noqa: C901
         up[d, t] = columns.add(max(low, 0), min(max(high, 0), inf))
         down[d, t] = columns.add(max(-high, 0), min(max(-low, 0), inf))
 
-    def power(devices: list[int], t: int) -> list[tuple[int, float]]:
-        return [term for d in devices for term in ((up[d, t], 1.0), (down[d, t], -1.0))]
+    def power(
+        devices: list[int], t: int, shares: dict[int, float] | None = None
+    ) -> list[tuple[int, float]]:
+        """The summed power of the devices, each counting for its share (by default in full)."""
+        terms = []
+        for d in devices:
+            share = float((shares or {}).get(d, 1.0))
+            terms += [(up[d, t], share), (down[d, t], -share)]
+        return terms
 
     # The same per operation mode, for devices whose modes convert at efficiencies of their own.
     mode_flows = {}
@@ -393,11 +402,11 @@ def value_stocks(  # noqa: C901
                 0,
                 0,
             )
-    for devices, low, high in period.power_limits:
+    for devices, low, high, shares in period.power_limits:
         for t in range(n_steps):
             if np.isfinite(low[t]) or np.isfinite(high[t]):
                 rows.add(
-                    power(devices, t) + slacks(breach_price * period.step),
+                    power(devices, t, shares) + slacks(breach_price * period.step),
                     max(low[t], -inf),
                     min(high[t], inf),
                 )
@@ -410,7 +419,7 @@ def value_stocks(  # noqa: C901
             if up_price == down_price == 0:
                 continue
             rows.add(
-                power(deviation.devices, t)
+                power(deviation.devices, t, deviation.shares)
                 + [
                     (columns.add(0, inf, up_price), -1.0),
                     (columns.add(0, inf, -down_price), 1.0),

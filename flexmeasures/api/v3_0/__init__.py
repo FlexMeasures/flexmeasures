@@ -49,6 +49,7 @@ from flexmeasures.data.schemas.automations import (
 )
 from flexmeasures.data.schemas.generic_assets import GenericAssetSchema as AssetSchema
 from flexmeasures.data.schemas.reporting import ReportTriggerSchema
+from flexmeasures.data.schemas.scheduling.groups import GroupMembershipSchema
 from flexmeasures.data.schemas.sensors import QuantitySchema, TimeSeriesSchema
 from flexmeasures.data.schemas.account import (
     AccountSchema,
@@ -265,6 +266,7 @@ def create_openapi_specs(app: Flask):
         ("UserAPIQuerySchema", UserAPIQuerySchema),
         ("AssetAPIQuerySchema", AssetAPIQuerySchema),
         ("AssetSchema", AssetSchema),
+        ("GroupMembership", GroupMembershipSchema),
         ("AnnotationSchema", AnnotationSchema),
         ("AutomationCreationSchema", AutomationCreationSchema),
         ("AutomationUpdateSchema", AutomationUpdateSchema),

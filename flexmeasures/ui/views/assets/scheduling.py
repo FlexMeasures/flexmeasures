@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from flask import url_for
 from marshmallow import ValidationError
 from sqlalchemy import or_, select
+from timely_beliefs.utils import add_resolution
 from flask_security import current_user
 
 from flexmeasures.data import db
@@ -18,6 +19,7 @@ from flexmeasures.data.models.planning.storage import (
     storage_asset_types,
 )
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.queries.utils import event_end
 from flexmeasures.data.schemas.units import QuantityField
 from flexmeasures.ui.utils.auth_utils import user_can_access
 from flexmeasures.utils.time_utils import server_now
@@ -45,7 +47,11 @@ def last_price_end(sensor, start_time, end_time, belief_time):
     )
     if beliefs.empty:
         return None
-    return beliefs.index.get_level_values("event_start").max() + resolution
+    return add_resolution(
+        beliefs.index.get_level_values("event_start").max(),
+        resolution,
+        sensor.timezone,
+    )
 
 
 def price_option(sensor, start_time, end_time, belief_time):
@@ -92,7 +98,7 @@ def readable_price_candidates(start_time, end_time):
             scope,
             Sensor.unit.in_(price_units),
             TimedBelief.event_start < end_time,
-            TimedBelief.event_start + Sensor.event_resolution > start_time,
+            event_end(TimedBelief.event_start, Sensor) > start_time,
         )
         .distinct()
     )

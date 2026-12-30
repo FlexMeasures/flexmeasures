@@ -250,7 +250,7 @@ def test_a_run_being_dispatched_is_kept(fresh_db, automation):
 def test_an_unreported_failure_is_kept_until_the_monitor_reported_it(
     fresh_db, automation
 ):
-    """A failed or stuck run of a monitored automation is kept until it is reported, and deleted afterwards."""
+    """A failed or stuck run of a monitored automation, or one whose jobs no worker started, is kept until it is reported, and deleted afterwards."""
     failed = add_run(
         fresh_db, automation, timedelta(days=100), execution_state="failed"
     )
@@ -260,6 +260,15 @@ def test_an_unreported_failure_is_kept_until_the_monitor_reported_it(
         timedelta(days=99),
         execution_state="running",
         execution_completed_at=None,
+    )
+    not_started = add_run(
+        fresh_db,
+        automation,
+        timedelta(days=99, hours=12),
+        execution_state="pending",
+        execution_started_at=None,
+        execution_completed_at=None,
+        first_enqueued_at=NOW - timedelta(days=99, hours=12),
     )
     reported = add_run(
         fresh_db,
@@ -274,13 +283,13 @@ def test_an_unreported_failure_is_kept_until_the_monitor_reported_it(
 
     remaining = remaining_run_ids(fresh_db)
     assert reported not in remaining
-    assert remaining == {failed, stuck, latest}
+    assert remaining == {failed, stuck, not_started, latest}
 
     # Once monitoring is switched off, nothing will report them, so they go, too.
     automation.monitored = False
     fresh_db.session.commit()
 
-    assert prune() == 2
+    assert prune() == 3
 
     assert remaining_run_ids(fresh_db) == {latest}
 

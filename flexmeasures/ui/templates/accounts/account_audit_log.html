@@ -7,15 +7,13 @@
 {% block divs %}
 {% block breadcrumbs %} {{ super() }} {% endblock %}
 
-<div class="container-fluid px-0">
-    <div class="row gx-0">
-        <div class="col-sm-2"></div>
-        <div class="col-sm-8 sensors-asset card">
+<div class="container-fluid">
+    <div class="row">
+        <div class="sensors-asset card">
             <h3>History of actions for organisation <a href="/accounts/{{ account.id }}">{{ account.name }}</a></h3>
             <table id="accountAuditLog" class="table paginate">
             </table>
         </div>
-        <div class="col-sm-2"></div>
     </div>
 </div>
 
