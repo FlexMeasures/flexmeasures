@@ -1,5 +1,6 @@
 import re
 
+import pytest
 from flask import url_for
 from flask_login import current_user
 
@@ -295,3 +296,78 @@ def test_menu_order(app, client, as_admin, monkeypatch):
     for title, is_shown in (("Support", True), ("Tasks", False), ("Connectors", False)):
         # An item with only an icon has its title as hover text (and shows it when a small screen collapses the menu)
         assert (f'title="{title}"' not in menu) == is_shown
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "organisation audit log",
+        "user audit log",
+        "sensor",
+        "new asset of organisation",
+        "new asset under parent",
+        "rejected new asset",
+        "assets of organisation",
+        "new asset",
+        "all assets",
+    ],
+)
+def test_breadcrumb_on_pages_about_one_thing(
+    db, client, setup_assets, as_admin, page: str
+):
+    """Pages about one organisation, user or asset say where they belong, also those that are not its main page."""
+    user = find_user_by_email("test_prosumer_user@seita.nl")
+    asset = next(a for a in setup_assets.values() if a.owner == user.account)
+    url, crumbs = {
+        "organisation audit log": (
+            url_for("AccountCrudUI:auditlog", account_id=user.account_id),
+            [user.account.name],
+        ),
+        "user audit log": (
+            url_for("UserCrudUI:auditlog", id=user.id),
+            [user.account.name, user.username],
+        ),
+        "sensor": (
+            url_for("AssetCrudUI:create_sensor", id=asset.id),
+            [user.account.name, asset.name],
+        ),
+        "new asset of organisation": (
+            url_for("AssetCrudUI:get", id="new", account_id=user.account_id),
+            [user.account.name],
+        ),
+        "new asset under parent": (
+            url_for("AssetCrudUI:get", id="new", parent_asset_id=asset.id),
+            [user.account.name, asset.name],
+        ),
+        "rejected new asset": (
+            url_for("AssetCrudUI:post", id="create"),
+            [user.account.name, asset.name],
+        ),
+        "assets of organisation": (
+            url_for("AssetCrudUI:owned_by", account_id=user.account_id),
+            [user.account.name],
+        ),
+        # These two are not about one organisation or asset
+        "new asset": (url_for("AssetCrudUI:get", id="new"), []),
+        "all assets": (url_for("AssetCrudUI:index"), []),
+    }[page]
+    if page == "rejected new asset":  # as it has no name
+        data = dict(
+            account_id=user.account_id,
+            parent_asset_id=asset.id,
+            generic_asset_type_id=asset.generic_asset_type_id,
+        )
+        response = client.post(url, data=data)
+        assert b"Cannot create asset." in response.data
+    else:
+        response = client.get(url)
+    assert response.status_code == 200
+    breadcrumbs = re.findall(
+        r'<ol class="breadcrumb.*?</ol>', response.data.decode(), re.DOTALL
+    )
+    assert len(breadcrumbs) == (1 if crumbs else 0)
+    shown = re.findall(
+        r'<li class="breadcrumb-item[^>]*>\s*<a [^>]*>(.*?)</a>', "".join(breadcrumbs)
+    )
+    # Nothing follows, such as a picker of asset views: none of these pages is one
+    assert shown == crumbs

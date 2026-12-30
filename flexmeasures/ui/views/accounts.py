@@ -232,4 +232,5 @@ class AccountCrudUI(FlaskView):
             "accounts/account_audit_log.html",
             audit_logs=audit_logs,
             account=account,
+            breadcrumb_info=get_breadcrumb_info(account),
         )
