@@ -1440,6 +1440,8 @@ function seriesTooltipFormatter(seriesMeta, instance) {
       }
       if (!best) return "";
       const meta = seriesMeta[best.seriesIndex];
+      // Charging sessions have no tooltip here (see buildSessionHitSeries), and the nearest one in time is often another charger's.
+      if (!meta) return "";
       if (instance) syncEmphasis(instance, best.seriesIndex, best.dataIndex);
       return singlePointTooltip(meta, nearestRealPoint(meta, best.value), tooltipOptions());
     }
