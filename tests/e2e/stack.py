@@ -26,7 +26,6 @@ import psycopg2
 import redis
 
 REPO = Path(__file__).resolve().parents[2]
-DEPENDENCIES_AS_OF = "2026-12-25"
 OWNER = ("toy-user@flexmeasures.io", "toy-password")
 COLLEAGUE = ("planner@toy-account.example.com", "colleague-Pass-8841")
 
@@ -75,13 +74,16 @@ class Stack:
         self.venv = venv
         self.env["PATH"] = f"{venv}/bin:/usr/bin:/bin"
 
-    def install_release(self, version):
-        """Install a released version from PyPI, with the dependencies that were out by a fixed date, and use it."""
+    def install_release(self, version, as_of):
+        """Install a released version from PyPI, with the dependencies that were out by the end of a date (in UTC), and use it.
+
+        The date also applies to the release itself, so it cannot be before the day the release came out.
+        """
         self.release = version
         venv = self.new_venv.with_name(f"{self.new_venv.name}-release-{version}")
         run(["uv", "venv", "-q", "--allow-existing", "--python", "3.12", str(venv)])
         run(
-            f"uv pip install -q --exclude-newer {DEPENDENCIES_AS_OF} flexmeasures=={version} gunicorn==25.0.3".split(),
+            f"uv pip install -q --exclude-newer {as_of}T23:59:59Z flexmeasures=={version} gunicorn==25.0.3".split(),
             cwd=self.home,
             env={**os.environ, "VIRTUAL_ENV": str(venv)},
         )

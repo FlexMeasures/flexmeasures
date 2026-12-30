@@ -50,12 +50,16 @@ def in_utc(timestamp: str) -> datetime:
     return moment.astimezone(timezone.utc)
 
 
-# v1.2.1 is the latest release, and v1.1.5 the last one before the migrations of v1.2.0, several of which rewrite stored data.
-@pytest.fixture(params=["1.1.5", "1.2.1"])
+# The latest release, and the last patch release of the previous minor version, each with the date to resolve its dependencies by.
+# That date also applies to the release itself, so it cannot be before the day the release came out.
+RELEASES = {"1.1.5": "2026-12-25", "1.2.1": "2026-12-25"}
+
+
+@pytest.fixture(params=RELEASES)
 def host(request, tmp_path):
     """A host that runs a released version."""
     s = Stack(tmp_path)
-    s.install_release(request.param)
+    s.install_release(request.param, RELEASES[request.param])
     s.empty_redis()
     try:
         s.create_database()
@@ -179,7 +183,7 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
 
     report(costs)
 
-    # Let the automation run by its recurrence, as only that leaves a record of the run in v1.1.5, and change the recurrence afterwards.
+    # Let the automation run by its recurrence, as only that leaves a record of the run in v1.1, and change the recurrence afterwards.
     # The API only lets admins have an automation run each minute, so add it with the CLI.
     host.cli(
         *("add", "automation", "--asset", str(building_asset)),
@@ -234,9 +238,9 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
         }
         call("POST", f"{path}/annotations", annotation)
 
-    # Choose which failed automations to hear about, which v1.1.5 does not offer yet.
+    # Choose which failed automations to hear about, which v1.1 does not offer yet.
     # The owner hears about them by default, so only opting out is stored.
-    has_monitoring = host.release != "1.1.5"
+    has_monitoring = not host.release.startswith("1.1.")
     if has_monitoring:
         call("PATCH", automation_path, {"monitored": False})
         call_ui("PATCH", f"/users/{owner}/notifications", {"accounts": []})
