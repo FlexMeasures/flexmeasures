@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+import re
+from collections.abc import Callable, Collection, Sequence
 from itertools import groupby
 from flask_login import current_user
 
@@ -15,7 +16,7 @@ from flexmeasures.data.queries.utils import (
     id_prefix_filter,
     potentially_limit_assets_query_to_accounts,
 )
-from flexmeasures.utils.flexmeasures_inflection import pluralize
+from flexmeasures.utils.flexmeasures_inflection import capitalize, pluralize
 
 
 def asset_and_ancestor_ids(asset_id: int | None) -> list[int]:
@@ -137,7 +138,7 @@ def get_asset_group_queries(
     This function limits the assets to be queried to the current user's account,
     if the user is not an admin.
     Note: Make sure the current user has the "read" permission on their account (on GenericAsset.__class__?? See https://github.com/FlexMeasures/flexmeasures/issues/200) or is an admin.
-    :param group_by_type: If True, groups will be made for assets with the same type. We prefer pluralised group names here. Defaults to True.
+    :param group_by_type: If True, groups will be made for assets with the same type. We prefer pluralised group names here. Asset types whose group names the dashboard would show alike share a group, which gets their IDs in its name if a custom group shows under that name, too: one with assets that the current user can see. Defaults to True.
     :param group_by_account: If True, groups will be made for assets within the same account. This makes sense for admins, as they can query across accounts.
     :param group_by_location: If True, groups will be made for assets at the same location. Naming of the location currently supports charge points (for EVSEs).
     :param custom_aggregate_type_groups: dict of asset type groupings (mapping group names to names of asset types). See also the setting FLEXMEASURES_ASSET_TYPE_GROUPS.
@@ -154,17 +155,9 @@ def get_asset_group_queries(
 
     # 2. Include a group per asset type - using the pluralised asset type name
     if group_by_type:
-        for asset_type in db.session.scalars(select(GenericAssetType)).all():
-            # Add asset type as a group if not already covered by custom group
-            if asset_type.name not in asset_types_to_remove:
-                # By ID rather than by name, which an asset type may lack.
-                asset_queries[_asset_type_group_name(asset_type, asset_queries)] = (
-                    potentially_limit_assets_query_to_accounts(
-                        select(GenericAsset).filter_by(
-                            generic_asset_type_id=asset_type.id
-                        )
-                    )
-                )
+        asset_queries.update(
+            _asset_type_group_queries(asset_queries, asset_types_to_remove)
+        )
 
     # 3. Include a group per account
     if group_by_account:
@@ -215,7 +208,7 @@ def get_account_group_queries() -> tuple[dict[str, Select], dict[str, int]]:
         group_name = (
             account.name
             if _is_name(account.name)
-            else _numbered_if_in_use(f"Organisation {account.id}", names)
+            else _numbered_if_in_use(f"Organisation {account.id}", names.__contains__)
         )
         account_ids[group_name] = account.id
         if user_is_admin:
@@ -238,18 +231,130 @@ def get_account_group_queries() -> tuple[dict[str, Select], dict[str, int]]:
     return asset_queries, account_ids
 
 
-def _asset_type_group_name(
-    asset_type: GenericAssetType, names_in_use: Collection[str]
-) -> str:
-    """Name the group of an asset type after its pluralised name, or after its ID if it has no name.
+def _asset_type_group_queries(
+    custom_group_queries: dict[str, Select],
+    names_of_covered_asset_types: Collection[str],
+) -> dict[str, Select]:
+    """Asset queries for the groups by asset type, by group name, for the asset types that no custom group covers.
 
-    The name column allows NULL and defaults to an empty string, and a name may be only whitespace: pluralize raises for each of these.
-    The name made from the ID is in lower case, as the dashboard capitalises the names of these groups.
-    It is none of the names in use, so the group takes the place of no group that is already there.
+    Asset types share a group, and groups get their names, as _group_asset_types tells.
+    A custom group shows if it has assets that the current user can see: the dashboard leaves out a group without assets.
+    Whether it has is queried for the custom groups under whose name a group by asset type would show, and for no others.
     """
-    if _is_name(asset_type.name):
-        return pluralize(asset_type.name)
-    return _numbered_if_in_use(f"asset type {asset_type.id}", names_in_use)
+    names_of_custom_groups: dict[str, list[str]] = {}
+    for group_name in custom_group_queries:
+        names_of_custom_groups.setdefault(_name_as_shown(group_name), []).append(
+            group_name
+        )
+
+    def shows_custom_group(name_as_shown: str) -> bool:
+        return any(
+            db.session.scalar(select(custom_group_queries[group_name].exists()))
+            for group_name in names_of_custom_groups.get(name_as_shown, [])
+        )
+
+    groups = _group_asset_types(
+        {
+            asset_type.id: asset_type.name
+            for asset_type in db.session.scalars(select(GenericAssetType)).all()
+            # Add asset type as a group if not already covered by custom group
+            if asset_type.name not in names_of_covered_asset_types
+        },
+        shows_custom_group,
+    )
+    return {
+        # By ID rather than by name, which an asset type may lack.
+        group_name: potentially_limit_assets_query_to_accounts(
+            select(GenericAsset).filter(
+                GenericAsset.generic_asset_type_id.in_(asset_type_ids)
+            )
+        )
+        for group_name, asset_type_ids in groups.items()
+    }
+
+
+def _group_asset_types(
+    names_of_asset_types: dict[int, str | None],
+    shows_custom_group: Callable[[str], bool],
+) -> dict[str, list[int]]:
+    """Group asset types, so that no two groups show under the same name, and none shows under the name of a custom group that shows.
+
+    The result gives the IDs of the asset types of each group, by the name of the group, in the order of the lowest of these IDs.
+    Groups are told apart by their names as the dashboard shows them (see _name_as_shown).
+    Asset types whose pluralised names show alike share a group, which gets the pluralised name of the one with the lowest ID.
+    If a custom group shows under that name, the group gets the IDs of its asset types added to its name.
+    An asset type without a name gets a group of its own, which is named after its ID.
+    A name made with IDs gets a number, too, if another group shows under it.
+
+    :param names_of_asset_types: The name of each asset type to group, by its ID.
+    :param shows_custom_group:   Tells whether a custom group shows under a name, given as the dashboard shows it.
+
+    Example::
+
+        >>> _group_asset_types({3: "batteries", 2: "Battery", 1: "wind"}, lambda name: False)
+        {'wind': [1], 'Batteries': [2, 3]}
+        >>> _group_asset_types({5: "solar panel", 4: "renewables", 1: "renewable", 2: None, 3: " "}, {"Renewables", "Asset type 3"}.__contains__)
+        {'renewables (asset types 1, 4)': [1, 4], 'asset type 2': [2], 'asset type 3 (2)': [3], 'solar panels': [5]}
+    """
+    # Each group as the pluralised name that it would show under, which an asset type without a name lacks, and the IDs of its asset types.
+    groups: list[tuple[str | None, list[int]]] = []
+    # The asset types of the groups that have such a name, by that name as shown.
+    asset_type_ids_by_name_as_shown: dict[str, list[int]] = {}
+    for asset_type_id in sorted(names_of_asset_types):
+        name = names_of_asset_types[asset_type_id]
+        if not _is_name(name):
+            groups.append((None, [asset_type_id]))
+            continue
+        plural = pluralize(name)
+        name_as_shown = _name_as_shown(plural)
+        if name_as_shown not in asset_type_ids_by_name_as_shown:
+            asset_type_ids_by_name_as_shown[name_as_shown] = []
+            groups.append((plural, asset_type_ids_by_name_as_shown[name_as_shown]))
+        asset_type_ids_by_name_as_shown[name_as_shown].append(asset_type_id)
+
+    # The names under which a group by asset type shows, or would show, if no custom group showed under them.
+    names_as_shown = set(asset_type_ids_by_name_as_shown)
+
+    def is_in_use(group_name: str) -> bool:
+        name_as_shown = _name_as_shown(group_name)
+        return name_as_shown in names_as_shown or shows_custom_group(name_as_shown)
+
+    asset_type_ids_by_group_name: dict[str, list[int]] = {}
+    for plural, asset_type_ids in groups:
+        if plural is not None and not shows_custom_group(_name_as_shown(plural)):
+            group_name = plural
+        else:
+            ids = ", ".join(str(asset_type_id) for asset_type_id in asset_type_ids)
+            name_with_ids = f"asset type{'s' if len(asset_type_ids) > 1 else ''} {ids}"
+            # No pluralised name ends as these names do, and no two of them hold the same IDs: checking them against the other groups by asset type is a safeguard.
+            group_name = _numbered_if_in_use(
+                name_with_ids if plural is None else f"{plural} ({name_with_ids})",
+                is_in_use,
+            )
+            names_as_shown.add(_name_as_shown(group_name))
+        asset_type_ids_by_group_name[group_name] = asset_type_ids
+    return asset_type_ids_by_group_name
+
+
+def _name_as_shown(group_name: str) -> str:
+    r"""The name of a group by asset type as the dashboard shows it: with a capital first letter, and with whitespace collapsed, as a browser does.
+
+    A browser collapses spaces, tabs and line breaks, which is all that CSS counts as white space in a document: it leaves a form feed or a non-breaking space as it is.
+    The capital goes to the first character, also when that is a space, which a browser then leaves out: such a name shows without a capital.
+
+    Example::
+
+        >>> _name_as_shown("heat \t\r\n pumps ")
+        'Heat pumps'
+        >>> _name_as_shown(" heat pumps")
+        'heat pumps'
+        >>> _name_as_shown("\xa0heat\x0cpumps\xa0")
+        '\xa0heat\x0cpumps\xa0'
+        >>> _name_as_shown("")
+        ''
+    """
+    capitalized = capitalize(group_name) if group_name else ""
+    return re.sub(r"[ \t\n\r]+", " ", capitalized).strip(" ")
 
 
 def _is_name(name: str | None) -> bool:
@@ -263,19 +368,19 @@ def _is_name(name: str | None) -> bool:
     return bool((name or "").strip())
 
 
-def _numbered_if_in_use(name: str, names_in_use: Collection[str]) -> str:
+def _numbered_if_in_use(name: str, is_in_use: Callable[[str], bool]) -> str:
     """Add a number to a name that is in use, so that it no longer is.
 
     Example::
 
-        >>> _numbered_if_in_use("Organisation 7", {"Organisation 1"})
+        >>> _numbered_if_in_use("Organisation 7", {"Organisation 1"}.__contains__)
         'Organisation 7'
-        >>> _numbered_if_in_use("Organisation 7", {"Organisation 7", "Organisation 7 (2)"})
+        >>> _numbered_if_in_use("Organisation 7", {"Organisation 7", "Organisation 7 (2)"}.__contains__)
         'Organisation 7 (3)'
     """
     numbered_name = name
     number = 1
-    while numbered_name in names_in_use:
+    while is_in_use(numbered_name):
         number += 1
         numbered_name = f"{name} ({number})"
     return numbered_name
