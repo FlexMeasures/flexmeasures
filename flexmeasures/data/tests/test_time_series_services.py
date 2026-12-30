@@ -877,6 +877,23 @@ def test_upsampling_measurements_from_several_sources_does_not_repeat_beliefs(
 
 
 @pytest.mark.parametrize("keep_only_most_recent_belief", [False, True])
+def test_downsampling_does_not_depend_on_the_order_of_the_beliefs(
+    keep_only_most_recent_belief,
+):
+    """A new event starts with the earliest event we know of, also if that is not the first row."""
+    bdf = _beliefs_from_two_sources(measured=True)
+    in_order, reversed_order = (
+        resample_events(
+            beliefs,
+            timedelta(hours=1),
+            keep_only_most_recent_belief=keep_only_most_recent_belief,
+        )
+        for beliefs in (bdf.sort_index(), bdf.sort_index(ascending=False))
+    )
+    pd.testing.assert_frame_equal(reversed_order, in_order)
+
+
+@pytest.mark.parametrize("keep_only_most_recent_belief", [False, True])
 def test_resampling_probabilistic_beliefs_is_left_to_timely_beliefs(
     monkeypatch, keep_only_most_recent_belief
 ):

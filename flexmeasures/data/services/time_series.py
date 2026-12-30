@@ -122,7 +122,7 @@ def resample_events(
             )
             # A new event starts with the first event we know of, as in timely-beliefs.
             .agg(
-                first_event_start=("first_event_start", "first"),
+                first_event_start=("first_event_start", "min"),
                 event_value=("event_value", "mean"),
             )
             .reset_index(["belief_time", "source"])
