@@ -849,6 +849,8 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         :param method: how to aggregate the values (see `downsampling_method`): ``sum`` for changes over the interval
                        (1 kWh in each quarter-hour is 4 kWh in the hour), ``mean`` for levels, flows and prices,
                        ``max`` or ``min`` for bounds, or ``last`` for instants
+
+        Missing values are skipped, and an event with only missing values is not recorded.
         """
         if required_resolution == timedelta(hours=0):
             return bdf
@@ -859,9 +861,14 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
                 # Posted with a horizon, each value has its own belief time; aggregating them needs one belief per event.
                 bdf = bdf.convert_index_from_belief_horizon_to_time()
             if method == "sum":
-                bdf = bdf.resample_events(
+                summed = bdf.resample_events(
                     required_resolution, method="sum", keep_only_most_recent_belief=True
                 )
+                # Missing values are not zero: leave out new events without any value, which sum to 0 but have no mean.
+                averaged = bdf.resample_events(
+                    required_resolution, keep_only_most_recent_belief=True
+                ).dropna(subset=["event_value"])
+                bdf = summed[summed.event_starts.isin(averaged.event_starts)]
             elif method == "mean":
                 bdf = bdf.resample_events(
                     required_resolution, keep_only_most_recent_belief=from_horizon
