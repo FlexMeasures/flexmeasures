@@ -46,6 +46,10 @@
         {% endif %}
     {% endif %}
 
+    {% if current_user.has_role(ADMIN_ROLE) %}
+        {% do navigation_bar.append(('notifications', 'notifications', '', 'Send a notification to users', 'envelope')) %}
+    {% endif %}
+
     {% if is_consultant or has_admin_reader_rights %}
         {% do navigation_bar.append(('accounts', 'accounts', 'Organisations', '', 'cubes')) %}
         {% do navigation_bar.append(('assets', 'assets', 'Assets', '', 'list-ul'))  %}

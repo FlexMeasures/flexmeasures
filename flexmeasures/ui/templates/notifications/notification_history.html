@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% set active_page = "notifications" %}
+{% block title %} Notifications sent {% endblock %}
+{% block divs %}
+
+<div class="container-fluid px-0">
+  <div class="row gx-0">
+    <div class="col-md-2"></div>
+    <div class="col-md-8">
+      <div class="card">
+        <h3>Notifications sent</h3>
+        {% if notifications %}
+        <div class="table-responsive">
+          <table class="table table-striped" id="notificationsTable">
+            <thead>
+              <tr>
+                <th>Sent</th>
+                <th>Type</th>
+                <th>Title</th>
+                <th>Sent by</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for notification in notifications %}
+              <tr>
+                <td title="{{ notification.sent_at | localized_datetime }}">{{ notification.sent_at | naturalized_datetime }}</td>
+                <td>{{ notification.type.name }}</td>
+                <td><a href="#" role="button" data-bs-toggle="modal" data-bs-target="#notification_{{ notification.id }}" title="Read this notification">{{ notification.title }}</a></td>
+                <td>{{ notification.sending_user.username if notification.sending_user else "a deleted user" }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <p>No notifications were sent yet.</p>
+        {% endif %}
+        <p><a href="{{ url_for('NotificationUI:index') }}">Send a notification</a></p>
+      </div>
+    </div>
+    <div class="col-md-2"></div>
+  </div>
+</div>
+
+{% for notification in notifications %}
+<div class="modal fade" id="notification_{{ notification.id }}" tabindex="-1" aria-labelledby="notification_{{ notification.id }}_label" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title pe-2" id="notification_{{ notification.id }}_label">{{ notification.title }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body" style="white-space: pre-wrap; overflow-wrap: anywhere;">{{ notification.body }}</div>
+    </div>
+  </div>
+</div>
+{% endfor %}
+
+{% if request.args.get("sent") %}
+<script type="module">
+  import { forgetNotificationDraft } from "{{ url_for('flexmeasures_ui.static', filename='js/notification-draft.js') }}?v={{ flexmeasures_version }}";
+  forgetNotificationDraft();
+</script>
+{% endif %}
+
+{% endblock %}
