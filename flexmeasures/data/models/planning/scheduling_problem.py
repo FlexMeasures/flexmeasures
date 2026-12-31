@@ -289,7 +289,9 @@ def convert_commitments_to_subcommitments(
         # in a single pass rather than by filtering the DataFrame once per group
         # (which would scale quadratically with the number of time steps, as each time step often forms its own group).
         group_column = df["group"]
-        grouped = df.drop(columns=["group"]).groupby(group_column, sort=False)
+        # The frame the groupby would have handed out, minus the column it grouped on.
+        without_group = df.drop(columns=["group"])
+        grouped = without_group.groupby(group_column, sort=False)
 
         # Catch non-uniqueness (vectorized across all groups)
         if (grouped["upwards deviation price"].nunique(dropna=False) > 1).any():
@@ -331,9 +333,6 @@ def convert_commitments_to_subcommitments(
         quantity_values = df["quantity"].to_numpy(dtype=float)
         j_values = df["j"].to_numpy(dtype=np.int64)
         group_positions = grouped.indices
-
-        # The frame the groupby would have handed out, minus the column it grouped on.
-        without_group = df.drop(columns=["group"])
 
         for group_key in pd.unique(group_column):
             positions = group_positions[group_key]
