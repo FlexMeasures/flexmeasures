@@ -412,7 +412,9 @@ class UserAPI(FlaskView):
             If the user is not an (account-)admin, they can only edit a few of their own fields.
             User role updates require explicit permission for every role being added or removed, generally by a user with a higher access level than the role being updated. Unsupported, unknown, or otherwise unresolved roles are denied.
             Changing another user's email address or active status requires having (or being allowed to add and remove) each of their roles.
-            Site admins are exempt, and custom roles are ignored for consultants. An account-admin cannot change these fields of an admin.
+            Site admins are exempt from the role check. For consultants acting on client accounts,
+            custom roles are ignored, but built-in roles are still checked.
+            An account-admin cannot change these fields of an admin.
             When the email address changes, the previous address is notified.
 
             The following fields are not allowed to be updated at all:
@@ -563,9 +565,10 @@ class UserAPI(FlaskView):
             It sets the current password to something random, invalidates cookies and auth tokens,
             and also sends an email for resetting the password to the user.
 
-            Users can reset their own passwords. Only admins can use this endpoint to reset passwords of other users.
-            Resetting another user's password requires having (or being allowed to add and remove) each of their roles.
-            Site admins are exempt, and custom roles are ignored for consultants.
+            Users can reset their own passwords. Resetting another user's password requires being a site admin,
+            or having (or being allowed to add and remove) each of their roles.
+            Site admins are exempt from the role check. For consultants acting on client accounts,
+            custom roles are ignored, but built-in roles are still checked.
           parameters:
             - in: path
               name: id

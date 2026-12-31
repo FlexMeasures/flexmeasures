@@ -14,10 +14,10 @@ from flexmeasures.data.services.users import find_user_by_email
 
 
 def _add_custom_role_to_client_user(fresh_db, requesting_user):
+    """Add a custom role to the consultancy client user, without granting extra roles to the requesting user."""
     account_admin_role = fresh_db.session.execute(
         select(Role).filter_by(name=ACCOUNT_ADMIN_ROLE)
     ).scalar_one()
-    requesting_user.flexmeasures_roles.append(account_admin_role)
     target = find_user_by_email("test_consultant_client@seita.nl")
     target.flexmeasures_roles.extend(
         [account_admin_role, Role(name="HA-FM-Integrator")]
@@ -102,6 +102,72 @@ def test_custom_role_still_blocks_account_admin_without_consultant_role(
     assert response.status_code == 403, response.json
     fresh_db.session.expire_all()
     assert find_user_by_email("test_prosumer_user@seita.nl").active is True
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_consultant_custom_role_exemption_does_not_apply_to_unrelated_accounts(
+    fresh_db, client, setup_roles_users_fresh_db, requesting_user
+):
+    """A consultant cannot ignore custom roles for users in accounts that are not their clients."""
+    target = find_user_by_email("test_prosumer_user@seita.nl")
+    target.flexmeasures_roles.append(Role(name="HA-FM-Integrator"))
+    fresh_db.session.commit()
+
+    response = client.patch(
+        url_for("UserAPI:patch", id=target.id), json={"active": False}
+    )
+
+    assert response.status_code == 403, response.json
+    fresh_db.session.expire_all()
+    assert find_user_by_email("test_prosumer_user@seita.nl").active is True
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_consultant_custom_role_exemption_does_not_apply_to_own_account(
+    fresh_db, client, setup_roles_users_fresh_db, requesting_user
+):
+    """A consultant with account-admin cannot ignore custom roles for colleagues in their own organisation."""
+    account_admin_role = fresh_db.session.execute(
+        select(Role).filter_by(name=ACCOUNT_ADMIN_ROLE)
+    ).scalar_one()
+    requesting_user.flexmeasures_roles.append(account_admin_role)
+    target = find_user_by_email(
+        "test_consultancy_user_without_consultant_access@seita.nl"
+    )
+    target.flexmeasures_roles.append(Role(name="HA-FM-Integrator"))
+    fresh_db.session.commit()
+
+    response = client.patch(
+        url_for("UserAPI:patch", id=target.id), json={"active": False}
+    )
+
+    assert response.status_code == 403, response.json
+    fresh_db.session.expire_all()
+    assert (
+        find_user_by_email(
+            "test_consultancy_user_without_consultant_access@seita.nl"
+        ).active
+        is True
+    )
+
+
+@pytest.mark.parametrize("requesting_user", ["test_consultant@seita.nl"], indirect=True)
+def test_consultant_cannot_reset_password_of_client_user_with_admin_role(
+    fresh_db, app, client, setup_roles_users_fresh_db, requesting_user
+):
+    """A consultant cannot reset the password of a client user who has a more privileged built-in role."""
+    target = _add_custom_role_to_client_user(fresh_db, requesting_user)
+    admin_role = fresh_db.session.execute(
+        select(Role).filter_by(name=ADMIN_ROLE)
+    ).scalar_one()
+    target.flexmeasures_roles.append(admin_role)
+    fresh_db.session.commit()
+
+    with app.mail.record_messages() as outbox:
+        response = client.patch(url_for("UserAPI:reset_user_password", id=target.id))
+
+    assert response.status_code == 403, response.json
+    assert not outbox
 
 
 @pytest.mark.parametrize(
