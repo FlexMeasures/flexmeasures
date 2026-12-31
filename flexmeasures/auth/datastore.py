@@ -11,6 +11,30 @@ from flexmeasures.data.models.user import User
 
 
 class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
+    def add_role_to_user(self, user, role) -> bool:
+        """Add a role to a user, who may be inactive. Returns True if the user did not have it yet.
+
+        Flask-Security adds it to ``user.roles``, which is a new, empty list for an inactive user (see ``User.roles``),
+        so the role would be lost.
+        """
+        role_obj = self._prepare_role_modify_args(role)
+        if not role_obj:
+            raise ValueError(f"Role: {role} doesn't exist")
+        if role_obj in user.flexmeasures_roles:
+            return False
+        user.flexmeasures_roles.append(role_obj)
+        self.put(user)
+        return True
+
+    def remove_role_from_user(self, user, role) -> bool:
+        """Remove a role from a user, who may be inactive. Returns True if the user had it."""
+        role_obj = self._prepare_role_modify_args(role)
+        if role_obj not in user.flexmeasures_roles:
+            return False
+        user.flexmeasures_roles.remove(role_obj)
+        self.put(user)
+        return True
+
     def _delete_refresh_trackers(self, user, *conditions):
         """Delete matching trackers for one user and invalidate any loaded collection."""
         self.db.session.execute(
