@@ -50,6 +50,7 @@ from flexmeasures.api.common.schemas.sensor_data import (  # noqa F401
 from flexmeasures.api.common.schemas.sensors import SensorId  # noqa F401
 from flexmeasures.api.common.schemas.users import AccountIdField
 from flexmeasures.api.common.rate_limiting import limit_triggers
+from flexmeasures.api.common.utils.args_parsing import load_optional_filters
 from flexmeasures.api.common.utils.attribute_etags import (
     check_if_match,
     etag_header,
@@ -2543,6 +2544,7 @@ class SensorAPI(FlaskView):
             This endpoint deletes data for a sensor.
             Optionally, filter by source, start time and/or end time.
             A missing source means all sources are deleted.
+            Without a request body, all data of the sensor is deleted.
           security:
             - ApiKeyAuth: []
           parameters:
@@ -2573,7 +2575,7 @@ class SensorAPI(FlaskView):
         schema = DeleteSensorDataSchema()
         schema.context = {"sensor": sensor}
         try:
-            body = schema.load(request.get_json(silent=True) or {})
+            body = schema.load(load_optional_filters(request))
         except ValidationError as e:
             return unprocessable_entity(e.messages)
 
@@ -2630,6 +2632,7 @@ class SensorAPI(FlaskView):
             This endpoint deletes the annotations of a sensor.
             Optionally, filter by source, start time and/or end time.
             Only annotations that lie entirely between the start and end times are deleted.
+            Without a request body, all annotations of the sensor are deleted.
             An annotation that is also registered on another sensor, an asset or an account is only removed from this sensor.
           security:
             - ApiKeyAuth: []
@@ -2673,9 +2676,7 @@ class SensorAPI(FlaskView):
             - Annotations
         """
         try:
-            body = DeleteSensorAnnotationsSchema().load(
-                request.get_json(silent=True) or {}
-            )
+            body = DeleteSensorAnnotationsSchema().load(load_optional_filters(request))
         except ValidationError as e:
             return unprocessable_entity(e.messages)
 
