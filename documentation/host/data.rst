@@ -258,8 +258,9 @@ and on the side of the import:
 
 (``alembic_version`` is left out, as your database has its own record of which migrations it had. ``flexmeasures db-ops restore`` skips it, too.)
 
-.. note:: Restoring into a database with the structure of FlexMeasures 1.1.0 up to 1.3.0 (not included) loses all time series data (beliefs): ``pg_restore`` then says that ``relation "sensor_data_source" does not exist``.
+.. note:: Restoring into a database whose tables were made with FlexMeasures 1.1.0 to 1.1.6, or 1.2.0 to 1.2.2, loses all time series data (beliefs): ``pg_restore`` then says that ``relation "sensor_data_source" does not exist``.
           The dump itself is complete, so you can still restore it with a newer version, after ``flexmeasures db-ops reset``.
+          Do not skip that reset: with a newer 1.1 or 1.2 version, it is what corrects an existing database (from 1.3.0, ``flexmeasures db upgrade`` does so, too).
           If you go back to one of these versions, and so cannot use a newer one, let a superuser of the database server restore the dump with the triggers off, after ``flexmeasures db-ops reset``:
 
           .. code-block:: bash
