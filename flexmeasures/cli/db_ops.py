@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from typing import NoReturn
 
+from alembic.runtime.migration import MigrationContext
 from flask import current_app as app
 from flask.cli import with_appcontext
 import flask_migrate as migrate
@@ -106,6 +107,7 @@ def restore(file: str):
 
     The database keeps its own record of which migrations it had (the alembic_version table),
     as that describes its structure, which does not come from the dump.
+    If the dump was made at another revision, this says so, as migrations do not change data that is restored after they ran.
     """
 
     db_uri = libpq_uri(app.config.get("SQLALCHEMY_DATABASE_URI"))
@@ -115,6 +117,7 @@ def restore(file: str):
         contents = subprocess.run(
             ["pg_restore", "--list", file], check=True, stdout=subprocess.PIPE
         ).stdout.decode()
+        _warn_about_other_revision(file, contents)
         with tempfile.TemporaryDirectory() as directory:
             list_file = Path(directory) / "contents.list"
             list_file.write_bytes(_leave_out_alembic_version(contents).encode())
@@ -136,6 +139,50 @@ def restore(file: str):
         raise click.Abort()
 
 
+def _holds_structure(contents: str) -> bool:
+    """Whether a dump also creates the tables, rather than only filling them, given its table of contents."""
+    return bool(
+        re.search(r"^\d+; \d+ \d+ TABLE \S+ alembic_version ", contents, re.MULTILINE)
+    )
+
+
+def _warn_about_other_revision(file: str, contents: str):
+    """Say so if a dump with only data was made at another database revision than that of the database to restore into.
+
+    The migrations between the two already ran on that database, so they will not change the data that is restored now,
+    and a table with a column that was renamed or removed in between will not be restored at all.
+    """
+    if _holds_structure(contents):
+        return
+    dumped = subprocess.run(
+        ["pg_restore", "--data-only", "--table=alembic_version", "--file=-", file],
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout.decode()
+    rows = re.search(
+        r"^COPY \S+ \(version_num\) FROM stdin;\n(.*?)^\\\.$",
+        dumped,
+        re.MULTILINE | re.DOTALL,
+    )
+    dump_revisions = set(rows.group(1).split()) if rows else set()
+    try:
+        with app.db.engine.connect() as connection:
+            database_revisions = set(
+                MigrationContext.configure(connection).get_current_heads()
+            )
+    except DBAPIError:
+        return  # pg_restore will say what is wrong with the database
+    if dump_revisions and database_revisions and dump_revisions != database_revisions:
+        click.secho(
+            f"This dump was made at database revision {' and '.join(sorted(dump_revisions))},"
+            f" but this database is at {' and '.join(sorted(database_revisions))}."
+            " Migrations between the two will not change the restored data, and tables with a renamed or removed column will not be restored."
+            " How to restore a dump from an older version, and then upgrade it:"
+            " https://flexmeasures.readthedocs.io/latest/host/data.html#restore-older-dump",
+            **MsgStyle.WARN,
+        )
+
+
 def _leave_out_alembic_version(contents: str) -> str:
     """Comment out the data of the alembic_version table in the table of contents of a dump, as listed by pg_restore.
 
@@ -144,7 +191,7 @@ def _leave_out_alembic_version(contents: str) -> str:
     or leaves the database at two revisions if the dump is from another one.
     A dump that also holds the structure is left as is, as it is meant for an empty database.
     """
-    if re.search(r"^\d+; \d+ \d+ TABLE \S+ alembic_version ", contents, re.MULTILINE):
+    if _holds_structure(contents):
         return contents
     return re.sub(
         r"^(?=\d+; \d+ \d+ TABLE DATA \S+ alembic_version )",

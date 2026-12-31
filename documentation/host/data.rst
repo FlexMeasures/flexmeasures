@@ -238,7 +238,7 @@ Then we import the data dump we made earlier:
 
 
 The command ends with "db restore successful". If it reports an error instead, some of the data is missing.
-The dump does not need to come from the same version of FlexMeasures, but all its tables and columns need to exist in your database.
+If the dump comes from an older version of FlexMeasures, follow :ref:`the steps for older dumps <restore-older-dump>` instead.
 You can also choose to import a complete db dump into a freshly created database, of course.
 
 These commands run ``pg_dump`` and ``pg_restore``, which come with PostgreSQL (use a version that is not older than your database server).
@@ -258,15 +258,28 @@ and on the side of the import:
 
 (``alembic_version`` is left out, as your database has its own record of which migrations it had. ``flexmeasures db-ops restore`` skips it, too.)
 
-.. note:: Restoring into a database with the structure of FlexMeasures 1.1.0 up to 1.3.0 (not included) loses all time series data (beliefs): ``pg_restore`` then says that ``relation "sensor_data_source" does not exist``.
-          The dump itself is complete, so you can still restore it with a newer version, after ``flexmeasures db-ops reset``.
-          If you go back to one of these versions, and so cannot use a newer one, let a superuser of the database server restore the dump with the triggers off, after ``flexmeasures db-ops reset``:
+.. _restore-older-dump:
+
+**A dump from an older version of FlexMeasures** needs the structure of that version first, and the upgrade after that.
+Restored right into the current structure, it misses the migrations that change data, and a table with a column that was renamed or removed since is not restored at all (such as the automations of version 1.1).
+``flexmeasures db-ops restore`` warns about this, and names the revision at which the dump was made (on the side of the export, ``flexmeasures db current`` tells, too).
+Start from a new, empty database (with the extensions from above), rather than with ``flexmeasures db-ops reset``:
+
+.. code-block:: bash
+
+   $ flexmeasures db upgrade <REVISION OF THE DUMP>
+   $ psql -d <DATABASE NAME> -c "TRUNCATE role CASCADE"  # a migration may have added roles, which the dump has, too
+   $ flexmeasures db-ops restore <DATABASE DUMP FILENAME>
+   $ flexmeasures db upgrade
+
+.. note:: If you run FlexMeasures 1.1 or 1.2, ``flexmeasures db-ops restore`` loses all time series data (beliefs): it then says that ``relation "sensor_data_source" does not exist``.
+          The dump itself is complete. To restore it with one of these versions, use a dump that was made with that same version, and run this between ``flexmeasures db-ops reset`` and ``flexmeasures db-ops restore``, as the database user of FlexMeasures:
 
           .. code-block:: bash
 
-             $ pg_restore --disable-triggers -U <SUPERUSER> -d <DATABASE NAME> <DATABASE DUMP FILENAME>
+             $ psql -d <DATABASE NAME> -c "ALTER FUNCTION record_sensor_data_sources() SET search_path FROM CURRENT"
 
-          Use a dump that was made with the version you go back to. You can ignore an error about a duplicate key in ``alembic_version``, but no other error.
+          The restore still ends in "db restore unsuccessful" on these versions, because of a duplicate key in ``alembic_version``. You can ignore that error, but no other.
 
 .. note:: To make sure passwords will be decrypted correctly when you authenticate, set the same SECURITY_PASSWORD_SALT value in your config as the one that was in use when the dumped passwords were encrypted! 
 

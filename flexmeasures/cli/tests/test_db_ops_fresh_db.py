@@ -678,6 +678,8 @@ def test_restore_leaves_out_alembic_version(
         assert command[0] == "pg_restore"
         if "--list" in command:
             return subprocess.CompletedProcess(command, 0, stdout=contents.encode())
+        if "--table=alembic_version" in command:
+            return subprocess.CompletedProcess(command, 0, stdout=b"")
         option = next(arg for arg in command if arg.startswith("--use-list="))
         used_lists.append(Path(option.removeprefix("--use-list=")).read_text())
         return subprocess.CompletedProcess(command, 0)
@@ -688,6 +690,55 @@ def test_restore_leaves_out_alembic_version(
     check_command_ran_without_error(result)
     assert "db restore successful" in result.output
     assert used_lists == [expected]
+
+
+@pytest.mark.parametrize(
+    "dump_revision, with_structure, warns",
+    [
+        ("d4b7e2a91c36", False, True),
+        ("c3e8b5f19a64", False, False),
+        # a dump made without alembic_version, such as with our recipe for Docker
+        (None, False, False),
+        # a dump that also holds the structure of its revision
+        ("d4b7e2a91c36", True, False),
+    ],
+)
+def test_restore_warns_about_a_dump_from_another_revision(
+    app, fresh_db, monkeypatch, tmp_path, dump_revision, with_structure, warns
+):
+    """Migrations do not change data that is restored after they ran, so the user should know if any were due."""
+    from flexmeasures.cli import db_ops
+
+    dump = tmp_path / "pgbackup.dump"
+    dump.touch()
+    contents = DATA_ONLY_CONTENTS
+    if with_structure:
+        contents += "217; 1259 24598 TABLE public alembic_version fm-user\n"
+    # what pg_restore writes for the data of this one table
+    revisions = "SET search_path = '';\n"
+    if dump_revision is not None:
+        revisions += f"COPY public.alembic_version (version_num) FROM stdin;\n{dump_revision}\n\\.\n\n"
+
+    def fake_pg_restore(command, **kwargs):
+        out = contents if "--list" in command else revisions
+        return subprocess.CompletedProcess(command, 0, stdout=out.encode())
+
+    monkeypatch.setattr(db_ops.subprocess, "run", fake_pg_restore)
+    monkeypatch.setattr(
+        db_ops.MigrationContext,
+        "get_current_heads",
+        lambda self: ("c3e8b5f19a64",),
+    )
+    result = app.test_cli_runner().invoke(db_ops.restore, [str(dump)])
+
+    check_command_ran_without_error(result)
+    assert ("This dump was made at database revision" in result.output) == warns
+    if warns:
+        assert (
+            "revision d4b7e2a91c36, but this database is at c3e8b5f19a64"
+            in result.output
+        )
+    assert "db restore successful" in result.output
 
 
 @pytest.mark.parametrize(
