@@ -59,6 +59,9 @@ The main CLI parameters that control this process are:
 - ``forecast-frequency``: Determines how often a new forecast is made within the forecast period (e.g. daily, hourly).
 - ``retrain-frequency``: Determines how often the model is trained again within the forecast period, and so the number of cycles.
 - ``train-period``: Define a window of historical data to use for training.
+- ``prior``: Only use data recorded before this time, to see what a forecast made back then would have looked like.
+  It applies to the first forecast, and moves along with each later one: with a ``prior`` of 6 hours before ``from-date`` and a daily ``forecast-frequency``, each day is forecast from the data recorded up to 6 hours before that day.
+  In the same way, each time the model is trained again, it learns from the data recorded up to the ``prior`` of the first forecast it is used for.
 
 Note that:
 

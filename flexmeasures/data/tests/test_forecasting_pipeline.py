@@ -1985,6 +1985,125 @@ def test_retraining_within_the_predict_period(
         )
 
 
+@pytest.mark.parametrize(
+    "retrain_frequency, as_job",
+    [
+        # The model is trained again for each day
+        ("PT24H", False),
+        ("PT24H", True),
+        # Each model is used for two days, so it has to be the same one in the separate runs
+        ("PT48H", False),
+    ],
+)
+@pytest.mark.parametrize("with_regressors", [False, True])
+def test_prior_moves_along_with_each_viewpoint(
+    app,
+    fresh_db,
+    setup_fresh_test_forecast_data,
+    clean_redis,
+    monkeypatch,
+    retrain_frequency: str,
+    as_job: bool,
+    with_regressors: bool,
+):
+    """A run of 4 days with a prior gives the same forecasts as 4 runs of a day, each with its own prior.
+
+    Every reading is recorded once it is over, and those of the last day before each viewpoint are corrected the next day.
+    So each viewpoint sees other data than the one before, about the same events, too.
+    """
+    names = ["solar-sensor"]
+    if with_regressors:
+        names.append("irradiance-sensor")
+    sensors = [setup_fresh_test_forecast_data[name] for name in names]
+    hour = pd.Timedelta(hours=1)
+    day = pd.Timedelta(days=1)
+    start = pd.Timestamp("2025-01-08T00:00+00:00")
+    source = DataSource(name="late meter", type="demo script")
+    fresh_db.session.add(source)
+    for n, sensor in enumerate(sensors):
+        fresh_db.session.execute(
+            sa_delete(TimedBelief).where(TimedBelief.sensor_id == sensor.id)
+        )
+        for i, event_start in enumerate(
+            pd.date_range(start - 7 * day, start + 4 * day, freq=hour, inclusive="left")
+        ):
+            value = 100 + 50 * np.sin(i / 24 * 2 * np.pi) + (i * 7 + n) % 11
+            for error, delay in ((20 + i % 5, hour), (0, day)):
+                fresh_db.session.add(
+                    TimedBelief(
+                        sensor=sensor,
+                        source=source,
+                        event_start=event_start,
+                        belief_time=event_start + delay,
+                        event_value=value + error,
+                    )
+                )
+    fresh_db.session.commit()
+
+    computed = []
+
+    def record(bdf):
+        computed.append(pd.DataFrame(bdf.reset_index()))
+        return len(bdf)
+
+    monkeypatch.setattr(forecasting_service, "save_forecast", record)
+
+    def forecast(first_day: int, n_days: int, as_job: bool = False) -> pd.Series:
+        """Forecast each of the given days, from 6 hours before it."""
+        first = start + first_day * day
+        config = {
+            "train-start": (start - 7 * day).isoformat(),
+            "retrain-frequency": retrain_frequency,
+        }
+        if with_regressors:
+            config["regressors"] = [sensors[1].id]
+        computed.clear()
+        TrainPredictPipeline(config=config).compute(
+            parameters={
+                "sensor": sensors[0].id,
+                "start": first.isoformat(),
+                "end": (first + n_days * day).isoformat(),
+                "max-forecast-horizon": "PT24H",
+                "forecast-frequency": "PT24H",
+                "prior": (first - 6 * hour).isoformat(),
+            },
+            as_job=as_job,
+        )
+        if as_job:
+            work_on_rq(
+                app.queues["forecasting"], exc_handler=handle_forecasting_exception
+            )
+        return (
+            pd.concat(computed)
+            .set_index(["belief_time", "event_start"])["event_value"]
+            .sort_index()
+        )
+
+    days_per_model = pd.Timedelta(retrain_frequency) // day
+    if days_per_model > 1:
+        # Let each separate run use the model of the cycle that its day belongs to
+        models = []
+        run = TrainPipeline.run
+
+        def keep_model(self, *args, **kwargs):
+            models.append(run(self, *args, **kwargs))
+            return models[-1]
+
+        monkeypatch.setattr(TrainPipeline, "run", keep_model)
+
+    in_one_run = forecast(0, 4, as_job=as_job)
+
+    separately = []
+    for i in range(4):
+        if days_per_model > 1:
+            model = models[i // days_per_model]
+            monkeypatch.setattr(TrainPipeline, "run", lambda self, **kwargs: model)
+        separately.append(forecast(i, 1))
+
+    assert len(in_one_run) == 4 * 24
+    pd.testing.assert_series_equal(in_one_run, pd.concat(separately).sort_index())
+
+
 # Test that missing data logging works and raises NotEnoughDataException when threshold exceeded
 @pytest.mark.parametrize(
     ["config", "params"],
