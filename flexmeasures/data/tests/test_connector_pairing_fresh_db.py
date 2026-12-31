@@ -7,12 +7,14 @@ import secrets
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import event, update
+from sqlalchemy.orm import Session
 
 from flexmeasures.auth.policy import ACCOUNT_MEMBER_ROLE
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Plan
+from flexmeasures.data.models.user import Plan, User
 from flexmeasures.data.services import connector_pairing as pairing
 from flexmeasures.data.services.connector_pairing import PairingError
 from flexmeasures.utils.connector_admin import slugify
@@ -376,6 +378,48 @@ def test_a_connector_without_an_active_user_has_to_pair_again(
         assert (exc.value.status, exc.value.code) == (401, "user_inactive")
     new_code = pairing.new_installation_code(registration).code
     assert pairing.initiate_session(connector_pairs(new_code)["access-token"])
+
+
+def test_a_revoke_racing_a_token_lookup_does_not_report_its_user_as_inactive(
+    registered, fresh_db
+):
+    """A revoke commits status and user activity together; a lookup must not see half of it."""
+    registration, code = registered
+    token = connector_pairs(code)["access-token"]
+    user_id = registration.user_id
+    other = Session(bind=fresh_db.engine)
+    revoke_committed = False
+
+    def revoke_before_the_user_is_read(
+        conn, cursor, statement, parameters, context, executemany
+    ):
+        nonlocal revoke_committed
+        if revoke_committed or "FROM fm_user" not in statement:
+            return
+        revoke_committed = True
+        with other.begin():
+            other.execute(
+                update(ConnectorRegistration)
+                .where(ConnectorRegistration.id == registration.id)
+                .values(status="revoked", revoked_at=server_now())
+            )
+            other.execute(update(User).where(User.id == user_id).values(active=False))
+
+    event.listen(
+        fresh_db.engine, "before_cursor_execute", revoke_before_the_user_is_read
+    )
+    try:
+        try:
+            pairing.initiate_session(token)
+            refusal = None
+        except PairingError as exc:
+            refusal = exc.code
+    finally:
+        event.remove(
+            fresh_db.engine, "before_cursor_execute", revoke_before_the_user_is_read
+        )
+        other.close()
+    assert refusal in (None, "revoked")
 
 
 def test_deleting_the_asset_leaves_the_connector_to_revoke(registered, fresh_db, home):
