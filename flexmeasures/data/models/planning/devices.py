@@ -13,6 +13,7 @@ deserialization, into a :class:`DeviceInventory`: the single source of truth for
 - which entries are schedulable devices, and their canonical solver indices,
 - which entries only carry SoC parameters for a shared stock (stock-only entries),
 - which entries are group entries, and which devices belong to each group,
+- which entries are ignored, as they name nothing to record a schedule on, or are a group of only such entries,
 - the inflexible devices from the flex-context, in canonical solver order, and
 - the stock groups (devices sharing a state-of-charge sensor).
 
@@ -74,6 +75,9 @@ class DeviceRole(Enum):
     GROUP = "group"
     #: An inflexible device from the flex-context (scheduled with a fixed profile).
     INFLEXIBLE = "inflexible"
+    #: An entry that is not a device, as it names nothing to record a schedule on (see :func:`_classify_ignored_entry`),
+    #: or a group whose members are all ignored; left out of the problem.
+    IGNORED = "ignored"
 
 
 @dataclass
@@ -85,7 +89,7 @@ class FlexDevice:
     """
 
     role: DeviceRole
-    #: Canonical solver device index; None for stock-only entries.
+    #: Canonical solver device index; None for entries that are not scheduled themselves (stock-only, group and ignored entries).
     index: int | None
     #: The deserialized flex-model entry (with underscore keys). Set for flexible,
     #: stock-only, group and flex-model-sourced inflexible entries; None only for the
@@ -387,6 +391,37 @@ def _classify_group_entry(inventory: DeviceInventory, fm: dict) -> bool:
     return True
 
 
+def _classify_ignored_entry(inventory: DeviceInventory, fm: dict) -> bool:
+    """Classify a flex-model entry as ignored, if it has nothing to record a schedule on, so that it cannot be a device.
+
+    Such an entry only has settings, such as a ``power-capacity`` stored on an asset that is not a device,
+    or the limits of a group none of whose members take part in the schedule.
+    Scheduling it would make up a device that other devices would then be planned around.
+
+    A port of a converter does count as a device without recording anything, as the converter's other ports depend on it.
+    In single-sensor mode, the schedule is recorded on the scheduler's target sensor, which the entry does not name.
+
+    :returns: True if the entry was classified (and registered) as ignored.
+    """
+    if (
+        inventory.is_single_sensor_mode
+        or _resolve_power_sensor(fm) is not None
+        or fm.get("state_of_charge") is not None
+        or fm.get("coupling") is not None
+    ):
+        return False
+    inventory.entries.append(
+        FlexDevice(
+            role=DeviceRole.IGNORED,
+            index=None,
+            flex_model=fm,
+            power_sensor=None,
+            asset=fm.get("asset"),
+        )
+    )
+    return True
+
+
 def _classify_flex_model_inflexible_entry(fm: dict) -> "FlexDevice | None":
     """Classify a flex-model entry that declares an inflexible device, or return None.
 
@@ -556,9 +591,10 @@ class DeviceInventory:
             # inflexible-consumption/production reference, so it is an inflexible device
             # (fixed power), not a schedulable one. Classify before the device logic so
             # its power sensor doesn't make it pass for a schedulable device.
+            # An entry with only settings is not a device at all, and is left out.
             if _register_flex_model_inflexible(
                 inventory, pending_inflexible, fm, is_single_sensor_mode
-            ):
+            ) or _classify_ignored_entry(inventory, fm):
                 continue
 
             if is_single_sensor_mode:
@@ -644,8 +680,32 @@ class DeviceInventory:
             device.index == len(inventory.devices) + i
             for i, device in enumerate(inventory.inflexible_devices)
         ), "Inflexible device indices must follow the flexible devices contiguously."
+        inventory._ignore_groups_without_devices()
         inventory._refuse_unsupported_group_overlaps()
         return inventory
+
+    def _ignore_groups_without_devices(self) -> None:
+        """Also ignore the groups whose members are all ignored, and in turn the groups with only such groups as members.
+
+        For instance, a phase of the connection with only a hub on it, which has no devices itself.
+        Such a group may name an output sensor: having members, it is known to be a group, rather than a device.
+        """
+        found_one = True
+        while found_one:
+            found_one = False
+            for key, fm in list(self.group_entries.items()):
+                members = [
+                    entry
+                    for entry in self.entries
+                    if key in resolve_group_shares(entry.flex_model)
+                ]
+                if any(member.role is not DeviceRole.IGNORED for member in members):
+                    continue
+                group = next(entry for entry in self.entries if entry.flex_model is fm)
+                group.role = DeviceRole.IGNORED
+                del self.group_entries[key]
+                self.referenced_group_keys.discard(key)
+                found_one = True
 
     def _refuse_unsupported_group_overlaps(self) -> None:
         """Refuse what is not supported (yet) for an entry that belongs to several groups.
@@ -729,6 +789,11 @@ class DeviceInventory:
                 )
                 index += 1
         return index
+
+    @property
+    def ignored_entries(self) -> list[FlexDevice]:
+        """The entries left out of the scheduling problem, as they name nothing to record a schedule on, or are a group without devices."""
+        return [entry for entry in self.entries if entry.role is DeviceRole.IGNORED]
 
     @property
     def num_flexible(self) -> int:

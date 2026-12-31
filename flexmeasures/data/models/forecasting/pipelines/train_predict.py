@@ -262,6 +262,11 @@ def _drop_lead(forecasts: BeliefsDataFrame, lead: timedelta) -> BeliefsDataFrame
     return forecasts[(event_starts >= first + lead).to_numpy()]
 
 
+def _drop_events_from(forecasts: BeliefsDataFrame, end: datetime) -> BeliefsDataFrame:
+    """Drop the forecasts of events that start at or after the given end."""
+    return forecasts[forecasts.index.get_level_values("event_start") < end]
+
+
 @dataclass
 class ForecastCycleResult:
     """Computed beliefs and file artifacts belonging to one training cycle."""
@@ -336,6 +341,13 @@ class TrainPredictPipeline(Forecaster):
         target = self._parameters["sensor"]
         return target.sensor if isinstance(target, SensorReference) else target
 
+    @property
+    def _predict_period(self) -> timedelta:
+        """How long the predict period is, as a whole number of the target's events."""
+        resolution = self._target_sensor.event_resolution
+        period = timedelta(hours=self._parameters["predict_period_in_hours"])
+        return period // resolution * resolution
+
     def run_wrap_up(self, cycle_job_ids: list[str], queue: str = "forecasting"):
         """Log the status of all cycle jobs after completion."""
         run_train_predict_wrap_up_job(cycle_job_ids, queue)
@@ -386,7 +398,16 @@ class TrainPredictPipeline(Forecaster):
             self._config.get("model", DEFAULT_MODEL)
         ).reads_missing_values
         requested_predict_start = predict_start
-        lead = self._target_lead(train_start, predict_start)
+        # Each cycle only forecasts from the viewpoints in its own part of the predict period, and dates them from its own start.
+        cycle_offset = predict_start - self._parameters["predict_start"]
+        cycle_period = min(
+            predict_end - predict_start, self._predict_period - cycle_offset
+        )
+        # The data that each cycle may use moves along with its dates.
+        beliefs_before = self._parameters.get("beliefs_before")
+        if beliefs_before is not None:
+            beliefs_before += cycle_offset
+        lead = self._target_lead(train_start, predict_start, beliefs_before)
         if lead:
             train_end = predict_start = predict_start - lead
         # State the training span, because it decides how much work the cycle is, and it is derived rather than configured.
@@ -408,7 +429,7 @@ class TrainPredictPipeline(Forecaster):
             event_starts_after=train_start,
             event_ends_before=train_end,
             save_belief_time=self._parameters["save_belief_time"],
-            beliefs_before=self._parameters.get("beliefs_before"),
+            beliefs_before=beliefs_before,
             regressors_known_until=requested_predict_start,
             probabilistic=self._parameters["probabilistic"],
             ensure_positive=self._config["ensure_positive"],
@@ -451,7 +472,8 @@ class TrainPredictPipeline(Forecaster):
                 if self._parameters["output_path"]
                 else None
             ),
-            n_steps_to_predict=self._parameters["predict_period_in_hours"] * multiplier,
+            n_steps_to_predict=cycle_period
+            // self._parameters["sensor"].event_resolution,
             max_forecast_horizon=(self._parameters["max_forecast_horizon"] + lead)
             // self._parameters["sensor"].event_resolution,
             forecast_frequency=self._parameters["forecast_frequency"]
@@ -459,8 +481,8 @@ class TrainPredictPipeline(Forecaster):
             probabilistic=self._parameters["probabilistic"],
             event_starts_after=train_start,  # use beliefs about events before the start of the predict period
             event_ends_before=predict_end,  # ignore any beliefs about events beyond the end of the predict period
-            save_belief_time=self._parameters["save_belief_time"],
-            beliefs_before=self._parameters.get("beliefs_before"),
+            save_belief_time=self._parameters["save_belief_time"] + cycle_offset,
+            beliefs_before=beliefs_before,
             regressors_known_until=requested_predict_start,
             predict_start=predict_start,
             predict_end=predict_end,
@@ -485,6 +507,8 @@ class TrainPredictPipeline(Forecaster):
             logging.info(
                 f"Forecast from the target's last known value at {predict_start}, {lead} before the requested start at {requested_predict_start}; the forecasts for that stretch are dropped."
             )
+        # Viewpoints later in the predict period look past its end, as each of them forecasts up to the full horizon.
+        forecasts = _drop_events_from(forecasts, self._parameters["end_date"])
         predict_runtime = time.time() - predict_start_time
         logging.info(
             f"{inflection.ordinalize(counter)} Prediction cycle completed in {predict_runtime:.2f} seconds. "
@@ -507,12 +531,19 @@ class TrainPredictPipeline(Forecaster):
         # DataGenerator.compute already loaded kwargs into self._parameters.
         return self.run(as_job=as_job)
 
-    def _target_lead(self, train_start: datetime, predict_start: datetime) -> timedelta:
+    def _target_lead(
+        self,
+        train_start: datetime,
+        predict_start: datetime,
+        beliefs_before: datetime | None = None,
+    ) -> timedelta:
         """How long before ``predict_start`` the target's last known value ends, or zero if it reaches the predictions.
 
         For example, day-ahead prices forecast at 14:00 for the day after tomorrow are known up to midnight tonight, so 24 hours before the predictions start.
         The lead is a whole number of the target's resolution, and at most the forecast's own horizon:
         a target that stopped longer ago than that is left to the gap filling, as before, with a warning.
+
+        :param beliefs_before:  Only count values recorded by this time, if given.
         """
         resolution = self._target_sensor.event_resolution
         horizon = self._parameters["max_forecast_horizon"]
@@ -525,7 +556,7 @@ class TrainPredictPipeline(Forecaster):
             forecast_frequency=1,
             event_starts_after=max(train_start, predict_start - horizon),
             event_ends_before=predict_start,
-            beliefs_before=self._parameters.get("beliefs_before"),
+            beliefs_before=beliefs_before,
         )
         known = probe.load_data_all_beliefs()[["event_start", probe.target]].dropna()
         if known.empty:
