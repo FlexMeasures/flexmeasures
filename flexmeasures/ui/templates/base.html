@@ -98,7 +98,7 @@
     {% block divs %}
 
     {% block breadcrumbs %}
-    {% if breadcrumb_info is defined %}
+    {% if breadcrumb_info %}
     <nav aria-label="breadcrumb ">
         <ol class="breadcrumb p-2">
             {% for breadcrumb in breadcrumb_info["ancestors"] %}
@@ -194,7 +194,7 @@
         import { setDefaultAssetView, setDefaultLegendPosition } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
 
         document.addEventListener("DOMContentLoaded", function() {
-            {% if breadcrumb_info is defined %}
+            {% if breadcrumb_info %}
                 const breadcrumbInfo = {{ breadcrumb_info | tojson }};
                 const defaultAssetView = document.getElementById("defaultAssetView");
                 const defaultLegendPosition = document.getElementById("defaultLegendPosition");

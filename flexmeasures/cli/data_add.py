@@ -535,7 +535,10 @@ def add_sensor(asset: GenericAsset, **args):
             **MsgStyle.ERROR,
         )
         raise click.Abort()
-    del args["attributes"]  # not part of schema
+    if not isinstance(attributes, dict):
+        click.secho("Attributes should be a dict.", **MsgStyle.ERROR)
+        raise click.Abort()
+    del args["attributes"]  # set as a dict below
     if args["event_resolution"].isdigit():
         click.secho(
             "DeprecationWarning: Use ISO8601 duration string for event-resolution, minutes in int will be deprecated from v0.16.0",
@@ -546,15 +549,14 @@ def add_sensor(asset: GenericAsset, **args):
         args["event_resolution"] = isodate_event_resolution
     args["generic_asset_id"] = asset.id
 
-    check_errors(SensorSchema().validate(args))
+    check_errors(
+        SensorSchema().validate({**args, "attributes": json.dumps(attributes)})
+    )
     args["event_resolution"] = EventResolutionField().deserialize(
         args["event_resolution"]
     )
 
     sensor = Sensor(**args)
-    if not isinstance(attributes, dict):
-        click.secho("Attributes should be a dict.", **MsgStyle.ERROR)
-        raise click.Abort()
     sensor.attributes = attributes
     db.session.add(sensor)
     db.session.flush()
@@ -1962,7 +1964,7 @@ def add_forecast(  # noqa: C901
     type=click.IntRange(1, MAX_DISPATCH_ATTEMPTS),
     default=None,
     help="How often a runner may try to queue the jobs of one scheduled run, the first try included. Defaults to 5."
-    " Forecast and schedule automations only.",
+    " An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
 )
 @click.option(
     "--dispatch-retry-delay",
@@ -1970,7 +1972,8 @@ def add_forecast(  # noqa: C901
     type=RetryDelayField(),
     default=None,
     help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
-    " By default, the wait grows after each try, up to an hour.",
+    " By default, the wait grows after each try, up to an hour."
+    " An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
 )
 @click.option(
     "--max-job-retries",
@@ -1979,7 +1982,8 @@ def add_forecast(  # noqa: C901
     default=0,
     show_default=True,
     help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
-    " Forecast and schedule automations only.",
+    " A job that lost its worker, or its connection to the database or Redis, is retried once or twice in any case."
+    " An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
 )
 @click.option(
     "--job-retry-delay",

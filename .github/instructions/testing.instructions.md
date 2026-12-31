@@ -17,6 +17,10 @@ Intermediate full test runs are encouraged when appropriate (e.g., after a signi
 During active development, targeted runs (`pytest path/to/test_module.py`) are acceptable for quick iteration,
 but must not substitute for the full suite at session close.
 
+CI runs the tests in parallel, with `-n 4 --dist loadfile` (pytest-xdist).
+Each worker uses a database of its own, named after the test database and the worker (e.g. `flexmeasures_test_gw0`), see `use_worker_database` in `flexmeasures/conftest.py`.
+To do the same locally, create those databases first (see `documentation/dev/setup-and-guidelines.rst`).
+
 ## Run the doctests too
 
 CI runs `pytest --doctest-modules`, with a list of `--ignore`s and a `-k` filter (see the test step in `.github/workflows/lint-and-test.yml`).

@@ -232,8 +232,15 @@ def _dispatch_claimed_runs(claimed_runs) -> tuple[int, int]:
                 )
                 n_run += 1
                 continue
+            n_already_queued = returns.get("n_jobs_already_queued", 0)
+            already_queued = ""
+            if n_already_queued and n_jobs:
+                n_jobs -= n_already_queued
+                already_queued = (
+                    f" (an earlier attempt already queued {n_already_queued})"
+                )
             click.secho(
-                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} queued {n_jobs} {automation.type} job(s) for asset {automation.asset_id}, scheduled for {format_automation_time(automation, claimed_run.run.scheduled_at)}.",
+                f"Automation {automation.id} ('{automation.name}') run {claimed_run.run.id} queued {n_jobs} {automation.type} job(s) for asset {automation.asset_id}{already_queued}, scheduled for {format_automation_time(automation, claimed_run.run.scheduled_at)}.",
                 **MsgStyle.SUCCESS,
             )
             n_run += 1
