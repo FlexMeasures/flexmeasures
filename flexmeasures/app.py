@@ -267,6 +267,7 @@ def create(  # noqa C901
                 endpoint = request.endpoint
                 if endpoint is None:
                     endpoint = "unknown"
+                # time-code-ok: names a folder, by the clock of the server itself
                 today = date.today()
                 profile_filename = f"pyinstrument_{endpoint}.html"
                 profile_output_path = Path(

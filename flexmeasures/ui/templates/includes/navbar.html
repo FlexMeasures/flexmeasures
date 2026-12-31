@@ -31,28 +31,6 @@
             {% set nav_ids = navigation_bar | map(attribute="1") | list %}
             {% set highlighted_page = "accounts" if active_page in ("assets", "users") and active_page not in nav_ids else active_page %}
             {% for href, id, caption, tooltip, icon in navigation_bar %}
-            {% if id == "tasks" %}
-            <li {% if id == highlighted_page %} class="nav-item dropdown active" {% else %} class="nav-item dropdown" {% endif %}>
-                <a class="nav-link dropdown-toggle" href="#" id="tasksDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">
-                <span class="fa fa-tasks" aria-hidden="true"></span>
-                    Tasks
-                </a>
-                <ul class="dropdown-menu" aria-labelledby="tasksDropdown">
-                {% for queue in queue_names %}
-                    <li {% if current_user.has_role('anonymous') %} class="disabled" {% endif %}>
-                    <a class="dropdown-item" {% if not current_user.has_role('anonymous') %} href="/tasks/0/view/jobs/{{ queue }}/started/10/asc/1" {% endif %}>
-                        {{ queue | capitalize }}
-                    </a>
-                    </li>
-                {% endfor %}
-                <li {% if current_user.has_role('anonymous') %} class="disabled" {% endif %}>
-                    <a class="dropdown-item" {% if not current_user.has_role('anonymous') %} href="/tasks/" {% endif %}>
-                        Overview
-                    </a>
-                </li>
-                </ul>
-            </li>
-            {% else %}
             <li {% if id == highlighted_page %} class="nav-item active" {% else %} class="nav-item" {% endif %}
                 data-bs-toggle="tooltip" title="{{ tooltip }}" data-placement="bottom"
                 {% if id == 'upload' or (current_user.has_role('anonymous') and id in ('tasks', 'users')) %}
@@ -68,6 +46,9 @@
                     {% endif %}
                 </a>
             </li>
+            {% if id == "logged-in-user" %}
+            {# The items after this one keep the current page open: the docs open in a new window, and the theme only changes its looks. #}
+            <li class="fm-menu-divider" role="separator"></li>
             {% endif %}
             {% endfor %}
             <li class="nav-item dropdown">

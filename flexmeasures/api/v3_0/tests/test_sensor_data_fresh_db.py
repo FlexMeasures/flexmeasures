@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from datetime import timedelta
 
 import pandas as pd
 import pytest
@@ -341,6 +342,126 @@ def test_post_sensor_data_refuses_an_unknown_cell_method(
     response = client.post(url_for("SensorAPI:post_data", id=sensor.id), json=post_data)
     assert response.status_code == 422
     assert "cell-method" in str(response.json)
+
+
+@pytest.mark.parametrize(
+    "cell_method, values, expected",
+    [
+        ("sum", [1, 2, 3, 4] + [None] * 4 + [1] * 4, [10, None, 4]),
+        ("sum", [None] * 4 + [1, None, 1, 1] + [None] * 4, [None, 3, None]),
+        ("sum", [0] * 4 + [None] * 8, [0, None, None]),  # a posted zero stays
+        ("sum", [None] * 12, [None] * 3),
+        ("mean", [1, 2, 3, 4] + [None] * 4 + [1] * 4, [2.5, None, 1]),
+        ("mean", [None] * 12, [None] * 3),
+    ],
+)
+@pytest.mark.parametrize("timing", [{}, {"horizon": "PT0H"}])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_post_nulls_at_a_finer_resolution(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    fresh_db,
+    cell_method,
+    values,
+    expected,
+    timing,
+):
+    """Hours for which only nulls are posted are not recorded, rather than recorded as a total of zero."""
+    sensor = Sensor(
+        name="hourly meter",
+        unit="kWh",
+        event_resolution=timedelta(hours=1),
+        timezone="Europe/Amsterdam",
+        attributes={"cell-method": cell_method},
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    start = pd.Timestamp("2026-01-01T10:00:00+01:00")
+    response = client.post(
+        url_for("SensorAPI:post_data", id=sensor.id),
+        json=dict(
+            start=start.isoformat(),
+            duration="PT3H",
+            values=values,
+            unit="kWh",
+            **timing,
+        ),
+    )
+    assert response.status_code == 200, response.json
+    beliefs = fresh_db.session.scalars(
+        select(TimedBelief)
+        .filter(TimedBelief.sensor_id == sensor.id)
+        .order_by(TimedBelief.event_start)
+    ).all()
+    assert [(b.event_start, b.event_value) for b in beliefs] == [
+        (start + pd.Timedelta(hours=i), value)
+        for i, value in enumerate(expected)
+        if value is not None
+    ]
+
+
+@pytest.mark.parametrize("leave_out_rows", [False, True])
+@pytest.mark.parametrize("measured_instantly", [False, True])
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([1, 2, 3, 4] + [None] * 4 + [1, None, 1, 1], [10, None, 3]),
+        ([0] * 4 + [None] * 4 + [1] * 4, [0, None, 4]),  # a zero in the file stays
+    ],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
+)
+def test_upload_missing_values_at_a_finer_resolution(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    fresh_db,
+    values,
+    expected,
+    measured_instantly,
+    leave_out_rows,
+):
+    """Hours for which a file has only empty cells, or no rows at all, are not recorded, rather than recorded as a total of zero."""
+    sensor = Sensor(
+        name="hourly meter",
+        unit="kWh",
+        event_resolution=timedelta(hours=1),
+        timezone="Europe/Amsterdam",
+        attributes={"cell-method": "sum"},
+        generic_asset=setup_api_fresh_test_data["some gas sensor"].generic_asset,
+    )
+    fresh_db.session.add(sensor)
+    fresh_db.session.commit()
+    start = pd.Timestamp("2026-01-01T10:00:00+01:00")
+    csv_content = "event_start,event_value\n" + "".join(
+        f"{(start + i * pd.Timedelta(minutes=15)).isoformat()},{'' if value is None else value}\n"
+        for i, value in enumerate(values)
+        if value is not None or not leave_out_rows
+    )
+    response = client.post(
+        url_for("SensorAPI:upload_data", id=sensor.id),
+        data={
+            "uploaded-files": (io.BytesIO(csv_content.encode("utf-8")), "test.csv"),
+            "belief-time-measured-instantly": measured_instantly,
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 200, response.json
+    beliefs = fresh_db.session.scalars(
+        select(TimedBelief)
+        .filter(TimedBelief.sensor_id == sensor.id)
+        .order_by(TimedBelief.event_start)
+    ).all()
+    assert [(b.event_start, b.event_value) for b in beliefs] == [
+        (start + pd.Timedelta(hours=i), value)
+        for i, value in enumerate(expected)
+        if value is not None
+    ]
 
 
 POSTED_START = "2021-06-07T00:00:00+02:00"

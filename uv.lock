@@ -1229,6 +1229,15 @@ wheels = [
 ]
 
 [[package]]
+name = "execnet"
+version = "2.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/bf/89/780e11f9588d9e7128a3f87788354c7946a9cbb1401ad38a48c4db9a4f07/execnet-2.1.2.tar.gz", hash = "sha256:63d83bfdd9a23e35b9c6a3261412324f964c2ec8dcd8d3c6916ee9373e0befcd", size = 166622, upload-time = "2025-11-12T09:56:37.75Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/84/02fc1827e8cdded4aa65baef11296a9bbe595c474f0d6d758af082d849fd/execnet-2.1.2-py3-none-any.whl", hash = "sha256:67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec", size = 40708, upload-time = "2025-11-12T09:56:36.333Z" },
+]
+
+[[package]]
 name = "fakeredis"
 version = "2.41.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1613,6 +1622,7 @@ test = [
     { name = "pytest-mock" },
     { name = "pytest-runner" },
     { name = "pytest-sugar" },
+    { name = "pytest-xdist" },
     { name = "requests" },
     { name = "requests-mock" },
     { name = "selenium" },
@@ -1688,7 +1698,7 @@ requires-dist = [
     { name = "setuptools", specifier = ">=84.1.0" },
     { name = "sqlalchemy", specifier = ">=2.0" },
     { name = "tabulate", specifier = ">=0.9.0" },
-    { name = "timely-beliefs", specifier = ">=6.0.0" },
+    { name = "timely-beliefs", specifier = ">=6.1.0" },
     { name = "tldextract", specifier = ">=5.3.1" },
     { name = "uniplot", specifier = ">=0.25.0" },
     { name = "urllib3", specifier = ">=2.7.0" },
@@ -1740,6 +1750,7 @@ test = [
     { name = "pytest-mock", specifier = ">=3.15.1" },
     { name = "pytest-runner", specifier = ">=6.0.1" },
     { name = "pytest-sugar", specifier = ">=1.1.1" },
+    { name = "pytest-xdist", specifier = ">=3.8" },
     { name = "requests", specifier = ">=2.32.5" },
     { name = "requests-mock", specifier = ">=1.12.1" },
     { name = "selenium", specifier = ">=4.36.0" },
@@ -3953,6 +3964,20 @@ wheels = [
 ]
 
 [[package]]
+name = "pytest-xdist"
+version = "3.9.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "execnet" },
+    { name = "pluggy" },
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c4/b3/4ffa3bf16345aa32a161d0cc68de837fb9a01824e37d855d6bedbe5ee57c/pytest_xdist-3.9.0.tar.gz", hash = "sha256:be6fc4abb8221993f209b7b10ff02a00c98c42b14cf891b917bd56910ac2d1c8", size = 95780, upload-time = "2026-12-11T10:54:03.92Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/65/9e/9993bf7c539a34201a31328348358bab41816f938a448eb59f25b31a2f73/pytest_xdist-3.9.0-py3-none-any.whl", hash = "sha256:e382b84c0dbd00d6183b03ca2e10a1f39778e0fadc9f36a50096417bbb577186", size = 48406, upload-time = "2026-12-11T10:54:02.553Z" },
+]
+
+[[package]]
 name = "python-dateutil"
 version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5294,7 +5319,7 @@ wheels = [
 
 [[package]]
 name = "timely-beliefs"
-version = "6.0.0"
+version = "6.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "importlib-metadata" },
@@ -5310,9 +5335,9 @@ dependencies = [
     { name = "pytz" },
     { name = "sqlalchemy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/b1/712be0d05e0d76aae243964c7150eac6bbfec87f20efdfa5f05beb43de07/timely_beliefs-6.0.0.tar.gz", hash = "sha256:32663f3ebad1fdcc9afcd9dde835fbbd1f9d6151041816cfb4d3e16fb726975d", size = 872307, upload-time = "2026-12-29T13:20:16.861Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/02/be/40e818b5f7305fdcecaeb604546d9c8cfd66f958ed7de8960f17d2ecaba4/timely_beliefs-6.1.0.tar.gz", hash = "sha256:9165dd39f55762d7a3f7cd9d5f7b498794b07a39b5e24f2d4ad3466d060155b0", size = 879411, upload-time = "2026-12-30T19:33:57.045Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/17/0b/266448affc610df58f2c03ec87c4cb34e165f2eddfbd3d31c7db2e31ef38/timely_beliefs-6.0.0-py2.py3-none-any.whl", hash = "sha256:b42b10d2ee555a60ec734285eb382cd23996e1ce47ff93fc9a83c74bdd3fa1c7", size = 887986, upload-time = "2026-12-29T13:20:15.421Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/fe/eaf1875cdd6c534cb140a5f59e278d17f8c928f41ad8339477b72355f53e/timely_beliefs-6.1.0-py2.py3-none-any.whl", hash = "sha256:7f9bfead95f0cbc98b6f25e33855b66b7c8b473498533016baf71f5945575645", size = 895612, upload-time = "2026-12-30T19:33:55.545Z" },
 ]
 
 [[package]]

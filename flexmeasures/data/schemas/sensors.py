@@ -52,6 +52,7 @@ from flexmeasures.data.schemas.utils import (
     convert_to_quantity,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
+from flexmeasures.data.services.time_series import sum_events
 from flexmeasures.utils.time_utils import (
     floor_to_event_start,
     floor_to_resolution,
@@ -73,6 +74,7 @@ from flexmeasures.utils.unit_utils import (
 )
 from flexmeasures.data.schemas.attributes import (
     JSONObject,
+    validate_cell_method_fits_resolution,
     validate_special_attributes,
 )
 from flexmeasures.data.schemas.times import (
@@ -141,9 +143,9 @@ class TimedEventSchema(Schema):
 
         for key in ("datetime", "start", "end"):
             if data.get(key) is not None:
-                data[key] = (
-                    pd.Timestamp(data[key]).floor(self.event_resolution).to_pydatetime()
-                )
+                data[key] = floor_to_resolution(
+                    pd.Timestamp(data[key]), self.event_resolution
+                ).to_pydatetime()
 
     @validates_schema
     def check_time_window(self, data, **kwargs):
@@ -289,8 +291,12 @@ class SensorSchemaMixin(Schema):
                 "posted at another resolution is resampled: changes over the interval "
                 "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
                 "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
-                "repeated and aggregated by maximum or minimum, and instants (`point`) "
-                "are repeated and the last value per interval is kept."
+                "repeated and aggregated by maximum or minimum. Instants (`point`) "
+                "need a sensor with a resolution of zero (`PT0M`). "
+                "`interpolate: monotone` lets forecasts of a sensor with a finer "
+                "resolution use a smooth curve that preserves this sensor's averages, "
+                "rather than hold each value. On charts of instantaneous sensors, "
+                "`interpolate` sets how the line is drawn."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
@@ -308,9 +314,26 @@ class SensorSchemaMixin(Schema):
             for key, value in attributes.items():
                 validate_special_attributes(key, value)
 
+    @validates_schema
+    def validate_cell_method(self, data, partial=None, **kwargs):
+        """Refuse a new sensor with `cell-method: point` and a resolution other than zero.
+
+        A change to an existing sensor (partial data) needs its current fields, too, so `update_sensor` checks that.
+        """
+        if partial or "event_resolution" not in data:
+            return
+        try:
+            validate_cell_method_fits_resolution(
+                data.get("attributes"), data["event_resolution"]
+            )
+        except ValidationError as e:
+            raise ValidationError(e.messages, field_name="attributes")
+
     @pre_load
     def set_default_timezone(self, data, **kwargs):
         """Set the default timezone to the server timezone only for a full load (POST, not PATCH)."""
+        if not isinstance(data, dict):
+            return data  # marshmallow refuses this next, as an invalid input type
         partial = kwargs.get("partial", False)
         if not partial and not data.get("timezone"):
             data["timezone"] = str(get_timezone())
@@ -991,7 +1014,11 @@ class SensorDataFileDescriptionSchema(Schema):
 
     uploaded_files = fields.List(
         fields.Raw(metadata={"type": "file"}),
+        required=True,
         data_key="uploaded-files",
+        error_messages={
+            "required": "Send at least one CSV or Excel file, as multipart/form-data."
+        },
     )
     belief_time_measured_instantly = fields.Boolean(
         metadata={"type": "boolean", "default": False},
@@ -1163,11 +1190,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                         is_stock_unit(from_unit)
                         for is_stock_unit in known_stock_unit_validators
                     ):
-                        bdf = bdf.resample_events(
-                            sensor.event_resolution,
-                            method="sum",
-                            keep_only_most_recent_belief=True,
-                        )
+                        bdf = sum_events(bdf, sensor.event_resolution)
                     else:
                         bdf = bdf.resample_events(
                             sensor.event_resolution,

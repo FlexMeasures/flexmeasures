@@ -8,7 +8,7 @@ This only replaces the function, and the trigger keeps calling it by the same na
 so it touches no rows and takes no lock on timed_belief.
 
 Revision ID: c3e8b5f19a64
-Revises: a4d7c2e91b58
+Revises: c4b8e1f72a96
 Create Date: 2026-12-30
 
 """
@@ -20,7 +20,7 @@ from flexmeasures.data.models.time_series import RECORD_SENSOR_DATA_SOURCES_FUNC
 
 # revision identifiers, used by Alembic.
 revision = "c3e8b5f19a64"
-down_revision = "a4d7c2e91b58"
+down_revision = "c4b8e1f72a96"
 branch_labels = None
 depends_on = None
 
