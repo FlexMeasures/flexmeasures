@@ -863,7 +863,13 @@ def _resample_by_cell_method(
         return df[df.index.get_level_values("source").notna()]
     except NotImplementedError:
         if method == "mean":
-            raise
+            if df.event_resolution != timedelta(0):
+                raise
+            abort(
+                f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
+                " The installed version of timely-beliefs does not support this for instantaneous readings"
+                " with several sources (or versions of a source) or recording times for the same event."
+            )
         abort(
             f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
             f" Its attribute 'cell-method: {cell_method}' asks for the {method} of the values in each new event,"
@@ -898,6 +904,39 @@ def _abort_if_window_cuts_through_new_event(
     if problems:
         abort(
             f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed. {' '.join(problems)}"
+        )
+
+
+def _abort_if_last_new_event_passes_window(
+    df_resampled: BeliefsDataFrame,
+    sensor: Sensor,
+    event_resolution: timedelta | NominalDuration,
+    event_ends_before: pd.Timestamp,
+):
+    """Abort if resampling to a coarser resolution gave a last event that runs past the end of the window.
+
+    New events are counted from the first recorded one. So even if the window starts and ends with a new event on the clock,
+    a whole number of them may not fit in it, such as weeks in 10 days, or 2 hours in the 23 hours of a day on which the clock changes.
+    """
+    if (
+        df_resampled.empty
+        or pd.isnull(event_ends_before)
+        # A reading at the end of the window belongs to it
+        or sensor.event_resolution == timedelta(0)
+        or typical_length(event_resolution) <= typical_length(sensor.event_resolution)
+    ):
+        return
+    event_starts = df_resampled.index.get_level_values("event_start").tz_convert(
+        sensor.timezone
+    )
+    last_event_end = event_starts.max() + event_resolution
+    if last_event_end > event_ends_before:
+        abort(
+            f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
+            f" New events are counted from the first recorded one, at {event_starts.min().isoformat()},"
+            f" so the last one would run until {last_event_end.tz_convert(sensor.timezone).isoformat()},"
+            f" which is after --until {event_ends_before.tz_convert(sensor.timezone).isoformat()}."
+            " Choose a window in which a whole number of new events fits."
         )
 
 
@@ -987,6 +1026,9 @@ def resample_sensor_data(
             df_resampled = df_resampled[
                 df_resampled.index.get_level_values("event_start") < event_ends_before
             ]
+        _abort_if_last_new_event_passes_window(
+            df_resampled, sensor, event_resolution, event_ends_before
+        )
         if not skip_integrity_check:
             message = ""
             if typical_length(sensor.event_resolution) < typical_length(

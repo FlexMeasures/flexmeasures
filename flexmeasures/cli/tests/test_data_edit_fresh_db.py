@@ -318,6 +318,111 @@ def test_resample_refuses_window_that_cuts_through_new_event(
     assert [sensor.event_resolution for sensor in sensors] == resolutions
 
 
+@pytest.mark.parametrize(
+    "resolution, new_resolution, first_event, start, end, last_event_end",
+    [
+        # One week and 3 days
+        (
+            *("P1D", "P7D", "2026-01-05T00:00+01:00"),
+            *("2026-01-05T00:00+01:00", "2026-01-15T00:00+01:00"),
+            "2026-01-19T00:00:00+01:00",
+        ),
+        # A day of 23 hours
+        (
+            *("PT15M", "PT2H", "2026-03-29T00:00+01:00"),
+            *("2026-03-29T00:00+01:00", "2026-03-30T00:00+02:00"),
+            "2026-03-30T01:00:00+02:00",
+        ),
+        # Nothing was recorded in the first half hour
+        (
+            *("PT15M", "PT1H", "2026-01-01T01:30+01:00"),
+            *("2026-01-01T01:00+01:00", "2026-01-01T03:00+01:00"),
+            "2026-01-01T03:30:00+01:00",
+        ),
+    ],
+)
+def test_resample_refuses_last_event_that_passes_window(
+    app,
+    fresh_db,
+    setup_generic_assets_fresh_db,
+    setup_sources_fresh_db,
+    resolution: str,
+    new_resolution: str,
+    first_event: str,
+    start: str,
+    end: str,
+    last_event_end: str,
+):
+    """Nothing changes if the last new event would run past the window, and so overlap with original data that is left alone."""
+    from flexmeasures.cli.data_edit import resample_sensor_data
+
+    sensor = add_sensor(
+        fresh_db, setup_generic_assets_fresh_db["test_battery"], resolution
+    )
+    step = timedelta(days=1) if resolution == "P1D" else timedelta(minutes=15)
+    first = pd.Timestamp(first_event)
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            source=setup_sources_fresh_db["Seita"],
+            event_start=first + i * step,
+            event_value=i,
+            belief_time=first,
+        )
+        # Also record some data after the window
+        for i in range((pd.Timestamp(end) - first) // step + 4)
+    )
+    fresh_db.session.commit()
+    old_resolution, beliefs = sensor.event_resolution, get_beliefs(fresh_db, sensor)
+
+    result = app.test_cli_runner().invoke(
+        resample_sensor_data,
+        [
+            *("--sensor", sensor.id, "--event-resolution", new_resolution),
+            *("--from", start, "--until", end, "--skip-integrity-check"),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert f"the last one would run until {last_event_end}" in result.output
+    fresh_db.session.commit()
+    assert get_beliefs(fresh_db, sensor) == beliefs
+    assert sensor.event_resolution == old_resolution
+
+
+def test_resample_refuses_readings_from_several_sources(
+    app, fresh_db, setup_generic_assets_fresh_db, setup_sources_fresh_db
+):
+    """Instantaneous readings that timely-beliefs cannot resample are refused with a message that says why."""
+    from flexmeasures.cli.data_edit import resample_sensor_data
+
+    sensor = add_sensor(fresh_db, setup_generic_assets_fresh_db["test_battery"], "PT0M")
+    start = pd.Timestamp("2026-01-01T00:00+01:00")
+    fresh_db.session.add_all(
+        TimedBelief(
+            sensor=sensor,
+            source=setup_sources_fresh_db[source],
+            event_start=start + i * timedelta(minutes=15),
+            event_value=i,
+            belief_time=start,
+        )
+        for source in ("Seita", "ENTSO-E")
+        for i in range(8)
+    )
+    fresh_db.session.commit()
+    beliefs = get_beliefs(fresh_db, sensor)
+
+    result = app.test_cli_runner().invoke(
+        resample_sensor_data,
+        ["--sensor", sensor.id, "--event-resolution", "PT1H", "--skip-integrity-check"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "does not support this for instantaneous readings" in result.output
+    fresh_db.session.commit()
+    assert get_beliefs(fresh_db, sensor) == beliefs
+
+
 def test_resample_to_readings_until(
     app, fresh_db, setup_generic_assets_fresh_db, setup_sources_fresh_db
 ):
