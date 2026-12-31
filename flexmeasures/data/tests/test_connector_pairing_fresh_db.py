@@ -7,16 +7,18 @@ import secrets
 from datetime import timedelta
 
 import pytest
+from flask_security.utils import hash_password, verify_password
 from sqlalchemy import event, update
 from sqlalchemy.orm import Session
 
 from flexmeasures.auth.policy import ACCOUNT_MEMBER_ROLE
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
-from flexmeasures.data.models.audit_log import AssetAuditLog
+from flexmeasures.data.models.audit_log import AssetAuditLog, AuditLog
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Plan, User
+from flexmeasures.data.models.user import Plan, Role, User
 from flexmeasures.data.services import connector_pairing as pairing
 from flexmeasures.data.services.connector_pairing import PairingError
+from flexmeasures.data.services.users import create_user
 from flexmeasures.utils.connector_admin import slugify
 from flexmeasures.utils.time_utils import server_now
 
@@ -270,6 +272,77 @@ def test_a_new_installation_code_replaces_the_token(registered):
     with pytest.raises(PairingError):
         pairing.initiate_session(old)
     assert pairing.initiate_session(new)
+
+
+@pytest.mark.parametrize(
+    "roles, expected",
+    [
+        (["account-member"], ["account-member"]),
+        (["account-member", "account-admin", "consultant"], ["account-member"]),
+        (["account-admin"], ["account-member"]),
+        # An admin who restricted the connector does not see it get more access again.
+        (["account-data-integrator"], ["account-data-integrator"]),
+        (["account-reader", "account-admin"], ["account-reader"]),
+    ],
+)
+def test_pairing_again_resets_the_connectors_user(
+    registered, fresh_db, app, roles, expected
+):
+    """Whatever an earlier installer or an admin changed, the user starts afresh, without a mail to whoever ran it before."""
+    registration, code = registered
+    connector_pairs(code)
+    user = registration.user
+    own_email, uniquifier, password = user.email, user.fs_uniquifier, "a password"
+    user.email = "earlier-installer@seita.nl"
+    user.password = hash_password(password)
+    user.flexmeasures_roles = [
+        fresh_db.session.scalar(fresh_db.select(Role).filter_by(name=name))
+        or Role(name=name)
+        for name in roles
+    ]
+    user.active = False
+    fresh_db.session.commit()
+    new_code = pairing.new_installation_code(registration).code
+    with app.mail.record_messages() as outbox:
+        connector_pairs(new_code)
+    assert outbox == []
+    assert registration.user is user
+    assert user.active
+    assert user.email == own_email
+    assert not verify_password(password, user.password)
+    assert user.fs_uniquifier != uniquifier
+    assert [role.name for role in user.flexmeasures_roles] == expected
+    event = fresh_db.session.scalars(
+        fresh_db.select(AuditLog.event)
+        .filter_by(affected_user_id=user.id)
+        .order_by(AuditLog.id.desc())
+    ).first()
+    assert "password and tokens were reset" in event
+    assert f"Email changed from 'earlier-installer@seita.nl' to '{own_email}'" in event
+    for role in set(roles) - set(expected):
+        assert role in event
+
+
+def test_a_taken_email_address_does_not_keep_a_connector_from_pairing(
+    registered, fresh_db
+):
+    """Users choose their own email address, so somebody may have taken the one meant for the connector's user."""
+    registration, code = registered
+    address = f"connector-{registration.id}@connectors.flexmeasures.io"
+    other = create_user(
+        email=address,
+        username="other",
+        password="testtest",
+        account_name=registration.account.name,
+        check_email_deliverability=False,
+    )
+    fresh_db.session.commit()
+    connector_pairs(code)
+    first_address = registration.user.email
+    assert first_address != address
+    connector_pairs(pairing.new_installation_code(registration).code)
+    assert registration.user.email not in (address, None)
+    assert other.email == address
 
 
 def test_revoking_invalidates_every_token_and_the_user(registered, fresh_db):
