@@ -256,6 +256,32 @@ def datatables_paths() -> list[str]:
 
 
 @pytest.fixture(scope="session")
+def map_libraries() -> list[str]:
+    """The URLs of the vendored Leaflet and its plugins for marker clusters, and of our map functions, in loading order.
+
+    Skips a test that needs the real libraries, when they have not been downloaded.
+    """
+    from flexmeasures.ui.utils.vendor_assets import VENDOR_LIBRARIES
+
+    paths = [
+        f"{key}/{VENDOR_LIBRARIES[key].version}/{file}"
+        for key, file in (
+            ("leaflet", "dist/leaflet-src.min.js"),
+            ("leafletmarkercluster", "dist/leaflet.markercluster.js"),
+            (
+                "leafletmarkerclusterlayersupport",
+                "dist/leaflet.markercluster.layersupport.js",
+            ),
+        )
+    ]
+    if not all((STATIC_VENDOR / path).is_file() for path in paths):
+        pytest.skip("the vendored Leaflet libraries are not downloaded")
+    return [f"/vendor/{paths[0]}", "/js/map-init.js"] + [
+        f"/vendor/{path}" for path in paths[1:]
+    ]
+
+
+@pytest.fixture(scope="session")
 def js_budgets() -> dict[str, float]:
     """The budgets the harness runs to.
 

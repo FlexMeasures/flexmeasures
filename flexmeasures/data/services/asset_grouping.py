@@ -40,7 +40,7 @@ def get_asset_group_queries(
 
     Note: Make sure the current user has the "read" permission on their account (on GenericAsset.__class__?? See https://github.com/FlexMeasures/flexmeasures/issues/200) or is an admin.
 
-    :param group_by_type: If True, groups will be made for assets with the same type. We prefer pluralised group names here. Defaults to True.
+    :param group_by_type: If True, groups will be made for assets with the same type. We prefer pluralised group names here. Asset types whose group names the dashboard would show alike share a group, which gets their IDs in its name if a custom group shows under that name, too: one with assets that the current user can see. Defaults to True.
     :param group_by_account: If True, groups will be made for assets within the same account. This makes sense for admins, as they can query across accounts.
     :param group_by_location: If True, groups will be made for assets at the same location. Naming of the location currently supports charge points (for EVSEs).
     :param custom_aggregate_type_groups: dict of asset type groupings (mapping group names to names of asset types). See also the setting FLEXMEASURES_ASSET_TYPE_GROUPS.
