@@ -618,6 +618,10 @@ class Scheduler(DataGenerator):
             self.flex_model = combined_flex_model[0]
         else:
             # Multi-asset case
+            if self.asset is None and not isinstance(self.flex_model, list):
+                # The passed flex-model describes the sensor being scheduled.
+                # As one of several entries, it needs to name that sensor, or its schedule would not be recorded.
+                amended_flex_model[0].setdefault("sensor", self.sensor.id)
             self.flex_model = combined_flex_model
 
         self.flex_context = _resolve_unset_sensor_references(

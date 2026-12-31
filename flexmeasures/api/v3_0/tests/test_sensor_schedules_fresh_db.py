@@ -1374,3 +1374,56 @@ def test_trigger_and_get_schedule_for_a_daily_sensor(
     assert response.json["start"] == "2015-01-01T00:00:00+01:00"
     assert response.json["duration"] == "PT48H"
     assert len(response.json["values"]) == 2
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_and_get_schedule_with_stored_flex_model_below(
+    app,
+    client,
+    fresh_db,
+    add_market_prices_fresh_db,
+    add_battery_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+):
+    """A stored flex-model on an asset below the battery, without a sensor to record a schedule on, does not change the battery's schedule."""
+    battery = add_battery_assets_fresh_db["Test battery"]
+    sensor = battery.sensors[0]
+    price_sensor_id = add_market_prices_fresh_db["epex_da"].id
+
+    def trigger_and_get_schedule() -> list[float]:
+        message = message_for_trigger_schedule(resolution="PT1H")
+        message["force_new_job_creation"] = True
+        message["flex-context"] = {
+            "consumption-price": {"sensor": price_sensor_id},
+            "production-price": {"sensor": price_sensor_id},
+            "site-power-capacity": "1 TW",  # big enough to avoid infeasibilities
+        }
+        response = client.post(
+            url_for("SensorAPI:trigger_schedule", id=sensor.id), json=message
+        )
+        assert response.status_code == 202, response.json
+        job_id = response.json["schedule"]
+        work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+        response = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_id)
+        )
+        assert response.status_code == 200, response.json
+        return response.json["values"]
+
+    values = trigger_and_get_schedule()
+    assert any(values)
+
+    fresh_db.session.add(
+        GenericAsset(
+            name="Test battery module",
+            generic_asset_type=battery.generic_asset_type,
+            owner=battery.owner,
+            parent_asset=battery,
+            flex_model={"power-capacity": "11 kW"},
+        )
+    )
+    fresh_db.session.commit()
+    assert trigger_and_get_schedule() == pytest.approx(values)
