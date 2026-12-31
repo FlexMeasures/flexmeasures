@@ -332,6 +332,8 @@ class SensorSchemaMixin(Schema):
     @pre_load
     def set_default_timezone(self, data, **kwargs):
         """Set the default timezone to the server timezone only for a full load (POST, not PATCH)."""
+        if not isinstance(data, dict):
+            return data  # marshmallow refuses this next, as an invalid input type
         partial = kwargs.get("partial", False)
         if not partial and not data.get("timezone"):
             data["timezone"] = str(get_timezone())
@@ -1012,7 +1014,11 @@ class SensorDataFileDescriptionSchema(Schema):
 
     uploaded_files = fields.List(
         fields.Raw(metadata={"type": "file"}),
+        required=True,
         data_key="uploaded-files",
+        error_messages={
+            "required": "Send at least one CSV or Excel file, as multipart/form-data."
+        },
     )
     belief_time_measured_instantly = fields.Boolean(
         metadata={"type": "boolean", "default": False},
