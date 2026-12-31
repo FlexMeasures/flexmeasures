@@ -52,7 +52,7 @@ def test_inspect_failed_job_uses_rq_result_exception_info(app, clean_job_redis):
         queue = app.queues["scheduling"]
         job = queue.enqueue("math.sqrt", -1)
         worker = SimpleWorker([queue], connection=queue.connection)
-        worker.perform_job(job, queue)
+        worker.execute_job(job, queue)
 
         # Simulate a plain RQ failure without FlexMeasures' exception handler metadata.
         job.meta.pop("exception", None)

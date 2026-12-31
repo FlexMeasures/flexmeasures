@@ -180,6 +180,6 @@ def work_on_rq(
     if job:
         if isinstance(job, str):
             job = Job.fetch(job, connection=redis_queue.connection)
-        worker.perform_job(job, redis_queue)
+        worker.execute_job(job, redis_queue)
     else:
         worker.work(burst=True, max_jobs=max_jobs)

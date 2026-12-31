@@ -43,6 +43,7 @@ New features
 
 Infrastructure / Support
 -------------------------
+* Support rq 3, on which ``flexmeasures jobs run-job`` crashed because ``SimpleWorker.perform_job`` was removed; jobs now run through ``execute_job``, which rq 2 and 3 both provide, and the rq cap is lifted to ``<4`` [see `PR #3111 <https://github.com/FlexMeasures/flexmeasures/pull/3111>`_]
 * Speed up the paths that look up all assets below an asset (such as the *Automations* page and automations listing of an asset with its child assets, checking the sensors of a schedule trigger, and deleting an asset), by fetching the whole asset tree with one database query instead of one query per asset in it [see `PR #3080 <https://www.github.com/FlexMeasures/flexmeasures/pull/3080>`_]
 * The documentation on commitments explains the sign of the deviation prices (a negative ``down-price`` penalises falling short of the baseline), with an example that rewards charging on own solar power [see `PR #3121 <https://www.github.com/FlexMeasures/flexmeasures/pull/3121>`_]
 * Five API tests that passed only after an earlier test had created the user they log in as now set up that user themselves, so each of them also passes when run on its own [see `PR #3079 <https://www.github.com/FlexMeasures/flexmeasures/pull/3079>`_]
