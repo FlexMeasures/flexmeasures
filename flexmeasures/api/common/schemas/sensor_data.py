@@ -762,10 +762,10 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         # Post-load validation against message type
         _type = data.get("type", None)
         if _type == "PostMeterDataRequest":
-            if any(h > timedelta(0) for h in bdf.belief_horizons):
+            if (bdf.belief_horizons > timedelta(0)).any():
                 raise ValidationError("Meter data must lie in the past.")
         elif _type == "PostPrognosisRequest":
-            if any(h < timedelta(0) for h in bdf.belief_horizons):
+            if (bdf.belief_horizons < timedelta(0)).any():
                 raise ValidationError("Prognoses must lie in the future.")
 
         return dict(bdf=bdf)

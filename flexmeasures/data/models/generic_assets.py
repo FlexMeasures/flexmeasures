@@ -1416,9 +1416,10 @@ class GenericAsset(db.Model, AuthModelMixin):
             if sensors
             else {}
         )
-        if as_json and not compress_json:
-            from flexmeasures.data.services.time_series import simplify_index
+        # Imported here, as the time series services import this module
+        from flexmeasures.data.services.time_series import simplify_index
 
+        if as_json and not compress_json:
             if sensors:
                 if resolution is not None:
                     minimum_resampling_resolution = resolution
