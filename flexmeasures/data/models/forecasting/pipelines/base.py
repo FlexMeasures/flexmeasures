@@ -13,7 +13,7 @@ from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
 from flexmeasures.data.models.forecasting.utils import should_smooth, smooth_averages
 from flexmeasures.data.schemas.sensors import SensorReference
-from flexmeasures.utils.time_utils import typical_length
+from flexmeasures.utils.time_utils import floor_to_resolution, typical_length
 
 
 class _AnnotationRegressorProxy:
@@ -530,16 +530,9 @@ class BasePipeline:
             try:
                 # We floor event starts to the target sensor's resolution so they align in time.
                 # Readings with a coarser resolution are spread over the rows they cover later on, when filling missing values.
-                event_starts = df.event_starts
-                try:
-                    floored = event_starts.floor(self.target_sensor.event_resolution)
-                except Exception:
-                    # DST ambiguity: convert to UTC, floor, convert back to original tz.
-                    floored = (
-                        event_starts.tz_convert("UTC")
-                        .floor(self.target_sensor.event_resolution)
-                        .tz_convert(event_starts.tz)
-                    )
+                floored = floor_to_resolution(
+                    df.event_starts, self.target_sensor.event_resolution
+                )
                 if self.event_starts_after is not None and typical_length(
                     sensor.event_resolution
                 ) > typical_length(self.target_sensor.event_resolution):
