@@ -10,8 +10,10 @@ import pandas as pd
 import pytest
 
 from flask import url_for
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from flexmeasures.data.models.annotations import Annotation
+from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures import Sensor
 from flexmeasures.api.v3_0.tests.utils import check_audit_log_event
@@ -228,3 +230,100 @@ def test_delete_sensor_data_instantaneous_sensor_same_datetime(
     assert not any(b.event_start == target_ts for b in remaining)
     # Other beliefs must be untouched
     assert len(remaining) == len(all_beliefs_before) - 1
+
+
+FILTERS = b'{"start": "2021-05-02T00:10:00+02:00"}'
+URL_FILTERS = {"start": "2021-05-02T00:10:00+02:00"}
+
+
+@pytest.mark.parametrize(
+    "query, body, content_type, expected_status_code",
+    [
+        ({}, FILTERS[:-1], "application/json", 400),
+        ({}, b"\xff\xfe\x00", "application/json", 400),
+        ({}, b"null", "application/json", 422),
+        ({}, b"[]", "application/json", 422),
+        ({}, b"0", "application/json", 422),
+        ({}, b'""', "application/json", 422),
+        # What curl -d sends, unless told that it is JSON
+        ({}, FILTERS, "application/x-www-form-urlencoded", 422),
+        ({}, FILTERS, None, 422),
+        # Filters in the URL, without a body, with an empty one and with other filters in the body
+        (URL_FILTERS, None, None, 422),
+        (URL_FILTERS, b"{}", "application/json", 422),
+        (URL_FILTERS, FILTERS, "application/json", 422),
+        # Not the name of a filter, such as a typo in one
+        ({"strat": "2021-05-02T00:10:00+02:00"}, None, None, 422),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ["delete_data", "delete_annotations"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_filters_that_cannot_be_read_delete_nothing(
+    client,
+    setup_api_fresh_test_data,
+    requesting_user,
+    fresh_db,
+    endpoint,
+    query,
+    body,
+    content_type,
+    expected_status_code,
+):
+    """Filters in a request body that we cannot read, or in the URL, are refused, rather than taken for a request to delete everything."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    add_annotation(fresh_db, sensor)
+    before = count_records(fresh_db, sensor)
+    assert min(before) > 0
+
+    response = client.delete(
+        url_for(f"SensorAPI:{endpoint}", id=sensor.id),
+        query_string=query,
+        data=body,
+        content_type=content_type,
+    )
+
+    print(f"Response: {response.json}")
+    assert response.status_code == expected_status_code
+    assert count_records(fresh_db, sensor) == before
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"json": {}}])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_delete_everything_without_filters(
+    client, setup_api_fresh_test_data, requesting_user, fresh_db, kwargs
+):
+    """Without a request body, or with an empty JSON object, all data and annotations of the sensor are deleted."""
+    sensor = setup_api_fresh_test_data["some gas sensor"]
+    add_annotation(fresh_db, sensor)
+    assert min(count_records(fresh_db, sensor)) > 0
+
+    for endpoint in ("delete_data", "delete_annotations"):
+        response = client.delete(
+            url_for(f"SensorAPI:{endpoint}", id=sensor.id), **kwargs
+        )
+        assert response.status_code in (200, 204)
+
+    assert count_records(fresh_db, sensor) == (0, 0)
+
+
+def add_annotation(db, sensor: Sensor):
+    """Add an annotation to the sensor."""
+    sensor.annotations.append(
+        Annotation(
+            content="Maintenance",
+            start=pd.Timestamp("2021-05-02T00:00:00+02:00"),
+            end=pd.Timestamp("2021-05-02T01:00:00+02:00"),
+            source=db.session.scalars(select(DataSource)).first(),
+            type="label",
+        )
+    )
+    db.session.commit()
+
+
+def count_records(db, sensor: Sensor) -> tuple[int, int]:
+    """The number of beliefs and annotations of the sensor in the database."""
+    db.session.expire_all()
+    beliefs = db.session.scalar(
+        select(func.count()).filter(TimedBelief.sensor_id == sensor.id)
+    )
+    return beliefs, len(sensor.annotations)
