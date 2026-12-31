@@ -187,6 +187,10 @@ def get_asset_group_queries(
                 asset_queries[account.name] = select(GenericAsset).filter_by(
                     account_id=account.id
                 )
+        # Public assets have no account, and everyone can see them
+        asset_queries["Public assets"] = select(GenericAsset).filter(
+            GenericAsset.account_id.is_(None)
+        )
 
     # 4. Finally, we can group assets by location
     if group_by_location:

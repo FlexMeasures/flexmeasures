@@ -16,6 +16,7 @@ from flexmeasures.data.models.reporting.aggregator import AggregatorReporter
 from flexmeasures.data.models.reporting.pandas_reporter import PandasReporter
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.services.automations import prepare_report_parameters
+from flexmeasures.data.services.generator_results import save_generator_results
 from flexmeasures.data.services.report_templates import (
     PLACEHOLDER,
     find_placeholders,
@@ -59,7 +60,7 @@ def test_energy_costs_template_validates(app, fresh_db, setup_dummy_asset_fresh_
         "power", generic_asset=asset, event_resolution=timedelta(hours=1), unit="MW"
     )
     cost_sensor = Sensor(
-        "costs", generic_asset=asset, event_resolution=timedelta(days=1), unit="EUR"
+        "costs", generic_asset=asset, event_resolution="P1D", unit="EUR"
     )
     fresh_db.session.add_all([price_sensor, power_sensor, cost_sensor])
     fresh_db.session.flush()
@@ -104,7 +105,7 @@ def test_energy_costs_template_computes_the_costs_of_a_kw_sensor(
     cost_sensor = Sensor(
         "daily costs",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     source = DataSource("meter and market")
@@ -170,7 +171,7 @@ def test_energy_costs_are_computed_with_the_prices_its_reference_filters_on(
         for name, resolution, unit in [
             ("price per kWh", timedelta(hours=1), "EUR/kWh"),
             ("consumption", timedelta(hours=1), "kW"),
-            ("daily costs", timedelta(days=1), "EUR"),
+            ("daily costs", "P1D", "EUR"),
         ]
     )
     # The market's prices belong to the supplier's organisation, and the forecaster's to the prosumer's.
@@ -342,7 +343,7 @@ def test_daily_energy_template_totals_a_power_sensor(
     daily_sensor = Sensor(
         "daily energy",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="MWh",
     )
     fresh_db.session.add_all([power_sensor, daily_sensor])
@@ -503,12 +504,12 @@ def test_dynamic_tariff_template_adds_taxes_and_vat(
         "day-ahead", generic_asset=asset, event_resolution=quarter, unit="EUR/MWh"
     )
     energy_tax = Sensor(
-        "energy tax", generic_asset=asset, event_resolution=day, unit="EUR/MWh"
+        "energy tax", generic_asset=asset, event_resolution="P1D", unit="EUR/MWh"
     )
     surcharge = Sensor(
-        "surcharge", generic_asset=asset, event_resolution=day, unit="EUR/MWh"
+        "surcharge", generic_asset=asset, event_resolution="P1D", unit="EUR/MWh"
     )
-    vat = Sensor("VAT", generic_asset=asset, event_resolution=day, unit="%")
+    vat = Sensor("VAT", generic_asset=asset, event_resolution="P1D", unit="%")
     tariff = Sensor(
         "tariff", generic_asset=asset, event_resolution=quarter, unit="EUR/MWh"
     )
@@ -660,6 +661,80 @@ def test_regularise_template_interpolates_onto_a_grid(
     )
 
 
+@pytest.mark.parametrize(
+    "timing",
+    [{"prior": "2023-04-11T02:00:00+00:00"}, {"belief-horizon": "PT0H"}],
+    ids=["prior", "belief-horizon"],
+)
+@pytest.mark.parametrize(
+    "template_name, output_resolution",
+    [
+        ("regularise", timedelta(0)),
+        ("regularise", timedelta(minutes=15)),
+        ("meter-readings-to-flow", timedelta(0)),
+        ("meter-readings-to-flow", timedelta(minutes=15)),
+    ],
+)
+def test_templates_without_resolution_check_record_the_report_belief_time(
+    app,
+    fresh_db,
+    setup_dummy_asset_fresh_db,
+    template_name,
+    output_resolution,
+    timing,
+):
+    """A template that does not check the output resolution records its results as believed at the time of the report, or at the belief horizon it asks for, on an instantaneous or an interval sensor.
+
+    The belief horizon is saved from the frame's resolution and read back with the sensor's,
+    so a frame keeping the resolution of its instantaneous input would be recorded as believed one interval later,
+    and a flow keeping the belief time of its opening reading as believed before its closing reading.
+    """
+    template = get_report_template(template_name)
+    config = deepcopy(template["config"])
+    if template_name == "meter-readings-to-flow":
+        config["transformations"][2]["args"] = [0]
+        config["transformations"][3]["args"] = [5]
+
+    asset = fresh_db.session.get(GenericAsset, setup_dummy_asset_fresh_db)
+    quarter = timedelta(minutes=15)
+    readings = Sensor(
+        "readings", generic_asset=asset, event_resolution=timedelta(0), unit="kWh"
+    )
+    output = Sensor(
+        "output", generic_asset=asset, event_resolution=output_resolution, unit="kWh"
+    )
+    fresh_db.session.add_all([readings, output])
+    fresh_db.session.flush()
+    start = datetime(2023, 4, 10, tzinfo=timezone.utc)
+    _save_values(fresh_db, readings, start, [10, 11, 13, 14, 16], quarter)
+    fresh_db.session.commit()
+
+    belief_time = datetime(2023, 4, 11, 2, tzinfo=timezone.utc)
+    parameters = _fill_sensors(template["parameters"], [readings.id], [output.id])
+    results = PandasReporter(config=config).compute(
+        parameters={
+            **{
+                field: value
+                for field, value in parameters.items()
+                if field not in ("start-offset", "end-offset")
+            },
+            "start": "2023-04-10T00:00:00+00:00",
+            "end": "2023-04-10T01:00:00+00:00",
+            **timing,
+        }
+    )
+    save_generator_results(results)
+    fresh_db.session.commit()
+
+    stored = output.search_beliefs(most_recent_beliefs_only=False)
+    assert not stored.empty
+    if "prior" in timing:
+        assert set(stored.belief_times) == {pd.Timestamp(belief_time)}
+    else:
+        # a horizon of 0 means known at the end of each event, as the output sensor defines it
+        assert set(stored.belief_horizons) == {timedelta(0)}
+
+
 def test_show_report_templates(app):
     """The show command lists all packaged templates, and prints a single template in full."""
     from flexmeasures.cli.data_show import show_report_templates
@@ -707,7 +782,7 @@ def test_add_and_run_report_automation_with_template(
     daily_sensor = Sensor(
         "daily self-consumption",
         generic_asset=report_sensor.generic_asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
     )
     fresh_db.session.add(daily_sensor)
     fresh_db.session.commit()
@@ -974,7 +1049,7 @@ def test_add_report_template_takes_an_override_in_its_legacy_spelling(
         for name, resolution, unit in [
             ("price", timedelta(hours=1), "EUR/MWh"),
             ("power", timedelta(hours=1), "MW"),
-            ("costs", timedelta(days=1), "EUR"),
+            ("costs", "P1D", "EUR"),
         ]
     )
     fresh_db.session.add_all([price, power, costs])
@@ -1066,7 +1141,7 @@ def test_self_consumption_is_undefined_without_production(
     daily_sensor = Sensor(
         "daily self-consumption with zero production",
         generic_asset=report_sensor.generic_asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
     )
     fresh_db.session.add(daily_sensor)
     fresh_db.session.execute(
@@ -1119,13 +1194,13 @@ def test_daily_templates_record_one_value_per_day_on_meter_data(
     daily_energy = Sensor(
         "daily consumption",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="kWh",
     )
     daily_share = Sensor(
         "daily self-consumption",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="",
     )
     source = DataSource("meter")

@@ -169,7 +169,7 @@ export function initListingTable({ table, endpoint, columns, mapRow, extraParams
           }
         },
         error: function (request, status, error) {
-          showToast(`Could not load the ${noun.many}: ${escapeHtml(error || status)}`, "error");
+          showToast(`Could not load the ${noun.many}: ${error || status}`, "error");
           callback({ data: [], recordsTotal: 0, recordsFiltered: 0 });
         },
       });

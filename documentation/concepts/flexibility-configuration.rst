@@ -540,6 +540,7 @@ Storage shared by several devices is valued once.
 Storage of a commodity without a price, such as a heat buffer behind a heat pump, gets its value from the commodities that feed it.
 Separate storages that could serve the same demand share its value.
 
+Limits and prices on a group of devices count after the schedule, too, with each device counting for its ``share`` (see :ref:`several_groups`).
 Peak prices do not count after the schedule, and neither does the minimum power of ``operation-modes``.
 Where ``operation-modes`` state their own efficiencies, those do count: the heat of a heat pump is worth what its compressor would use for it, unless the backup heater is needed, too.
 Storage gets no value if energy is free after the schedule, or if nothing limits how much energy it can take in.
@@ -623,6 +624,90 @@ The sensor-referenced form is convenient when you pass the whole flex-model in o
     ]
 
 Here, the battery and PV installation may each individually schedule up to 2 kW, but their combined power flowing through the shared inverter is hard-limited to 2.5 kW.
+
+A group only takes part in the schedule if at least one device in the flex-model belongs to it.
+A group without members (such as a phase of the connection with nothing on it) is left out, with a warning in the logs, as is any other entry with only settings, such as a ``power-capacity``, and no sensor to record a schedule on.
+The same goes for a group whose members are all left out, such as a phase with only a charging hub on it that has no charge points in the flex-model.
+An exception is a group without members that does have a ``consumption`` or ``production`` output sensor: it looks just like a device, and is scheduled as one, so leave its entry out of the flex-model.
+
+.. _several_groups:
+
+Several groups: the phases of a connection
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A device may sit behind several pieces of equipment that each have a limit of their own, with only a part of its power flowing through each.
+The ``group`` field then lists these groups, and gives the ``share`` of the device's own power that counts towards each,
+as a fraction (``"1/3"``), a percentage (``"50%"``) or a number (``0.5``).
+Without a ``share``, the device counts in full.
+
+The typical case is a three-phase connection, where the fuse on each phase limits the power on that phase.
+For example, a connection of 3 x 25 A at 230 V carries 5.75 kW per phase.
+Behind it are a three-phase battery (sensor 1), a three-phase charger (sensor 2) and a single-phase charger (sensor 3), and each phase is a group (sensors 11, 12 and 13):
+
+.. code-block:: json
+
+    [
+        {
+            "sensor": 1,
+            "power-capacity": "10 kW",
+            "group": [{"sensor": 11, "share": "1/3"}, {"sensor": 12, "share": "1/3"}, {"sensor": 13, "share": "1/3"}]
+        },
+        {
+            "sensor": 2,
+            "power-capacity": "11 kW",
+            "production-capacity": "0 kW",
+            "group": [{"sensor": 11, "share": "1/3"}, {"sensor": 12, "share": "1/3"}, {"sensor": 13, "share": "1/3"}]
+        },
+        {
+            "sensor": 3,
+            "power-capacity": "3.7 kW",
+            "production-capacity": "0 kW",
+            "group": {"sensor": 11}
+        },
+        {"sensor": 11, "power-capacity": "5.75 kW"},
+        {"sensor": 12, "power-capacity": "5.75 kW"},
+        {"sensor": 13, "power-capacity": "5.75 kW"}
+    ]
+
+The battery and the chargers are each scheduled as one device, and the summed power on each phase stays within 5.75 kW in both directions.
+While the single-phase charger runs, the three-phase devices have less room, set by the first phase.
+In general, a group with some room left has that room divided by the share for a device, in the device's own power: 1 kW left on a phase is 3 kW for a balanced three-phase device.
+
+**Which phase is which.** The groups are the phases of the *connection* (what the grid operator calls L1, L2 and L3), not the terminals of a device.
+Installers often rotate the phases from one device to the next, so that single-phase devices do not all load the first phase:
+the L1 terminal of a charger may be wired to L2 of the connection.
+FlexMeasures cannot see this, so whoever configures a device has to look up which phases of the connection it is wired to, and name those groups.
+For a balanced three-phase device, the rotation makes no difference, as it loads each phase alike.
+For a single-phase device it decides which limit it counts towards, so with the wrong phase, the schedule may overload one phase while it leaves room on another.
+
+**What to know about shares.**
+
+- The share is that of the device's own power, and it is the same for the whole schedule. A device that switches between one and three phases cannot be described this way yet.
+- The shares of a device need not add up to 100%, because groups need not divide the device's power among them: a device may, for instance, count in full towards two limits that do not contain one another.
+- A single group may have a share, too, in the same way: ``{"asset": 7, "share": "1/3"}``. In nested groups, the shares multiply.
+- Everything that is about a group's power counts each member for its share: the group's capacities, its scheduled aggregate power, a commitment that names the group, and a report over the group.
+
+**What is refused.** A device can only belong to several groups if none of them belongs to a group itself, and a group cannot belong to several groups.
+A device in several groups that sets ``react`` cannot have a group with a ``consumption-capacity`` or ``production-capacity`` among them:
+how far such breach-priced limits should give way to a deviation is not worked out yet for devices in several groups.
+A ``power-capacity``, such as that of the phases above, does go together with ``react`` (see :ref:`reaction_groups`).
+
+.. _absent_devices:
+
+Devices that are away
+~~~~~~~~~~~~~~~~~~~~~
+
+A device may be away for a while, such as a car that is not plugged in. How to leave it out of the schedule depends on where its flex-model is kept:
+
+- If you pass its whole flex-model with each request, just leave the device out.
+- If (part of) its flex-model is stored on its asset, the device takes part in every schedule of the site, also in those whose request does not mention it. Then pass an entry for it with a ``power-capacity`` of 0 kW, which overrides the stored one:
+
+.. code-block:: json
+
+    {"sensor": 3, "power-capacity": "0 kW"}
+
+The device then stays at zero power for the whole schedule, and needs no recent state of charge.
+For a device that is away for only a part of the schedule, pass its ``consumption-capacity`` and ``production-capacity`` as time series that are zero while it is away.
 
 .. _inflexible_devices_in_flex_model:
 

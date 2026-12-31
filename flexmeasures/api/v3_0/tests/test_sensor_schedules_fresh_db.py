@@ -6,6 +6,7 @@ import pytest
 from isodate import parse_datetime, parse_duration
 
 import pandas as pd
+from timely_beliefs import NominalDuration
 from rq.job import Job
 from unittest.mock import patch
 
@@ -1319,3 +1320,110 @@ def test_trigger_and_get_schedule_with_reaction(
     assert get_schedule_response.json["status"] == "UNKNOWN_SCHEDULE"
     assert "Trigger a new schedule" in get_schedule_response.json["message"]
     assert "have no curve" in get_schedule_response.json["message"]
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_and_get_schedule_for_a_daily_sensor(
+    app,
+    client,
+    add_market_prices_fresh_db,
+    add_battery_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+):
+    """The schedule is computed per hour, and recorded per calendar day of the sensor."""
+    sensor = add_battery_assets_fresh_db["Test battery"].sensors[0]
+    sensor.event_resolution = NominalDuration(days=1)
+    sensor.timezone = "Europe/Amsterdam"
+
+    def trigger(**kwargs):
+        message = message_for_trigger_schedule()
+        message["duration"] = "PT48H"
+        message["flex-context"] = {
+            "consumption-price": {"sensor": add_market_prices_fresh_db["epex_da"].id},
+            "production-price": {"sensor": add_market_prices_fresh_db["epex_da"].id},
+            "site-power-capacity": "1 TW",
+        }
+        message.update(kwargs)
+        return client.post(
+            url_for("SensorAPI:trigger_schedule", id=sensor.id), json=message
+        )
+
+    response = trigger(resolution="P1D")
+    assert response.status_code == 422
+    assert "fixed duration, such as PT1H or PT24H" in str(response.json)
+    response = trigger(resolution="PT7H")
+    assert response.status_code == 422
+    assert "PT7H is incompatible with" in str(response.json)
+
+    response = trigger()
+    assert response.status_code == 202, response.json
+    job_id = response.json["schedule"]
+    work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+    job = Job.fetch(job_id, connection=app.queues["scheduling"].connection)
+    assert job.is_finished
+    assert job.kwargs["resolution"] == timedelta(hours=1)
+
+    response = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    assert response.status_code == 200, response.json
+    assert response.json["start"] == "2015-01-01T00:00:00+01:00"
+    assert response.json["duration"] == "PT48H"
+    assert len(response.json["values"]) == 2
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_and_get_schedule_with_stored_flex_model_below(
+    app,
+    client,
+    fresh_db,
+    add_market_prices_fresh_db,
+    add_battery_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+):
+    """A stored flex-model on an asset below the battery, without a sensor to record a schedule on, does not change the battery's schedule."""
+    battery = add_battery_assets_fresh_db["Test battery"]
+    sensor = battery.sensors[0]
+    price_sensor_id = add_market_prices_fresh_db["epex_da"].id
+
+    def trigger_and_get_schedule() -> list[float]:
+        message = message_for_trigger_schedule(resolution="PT1H")
+        message["force_new_job_creation"] = True
+        message["flex-context"] = {
+            "consumption-price": {"sensor": price_sensor_id},
+            "production-price": {"sensor": price_sensor_id},
+            "site-power-capacity": "1 TW",  # big enough to avoid infeasibilities
+        }
+        response = client.post(
+            url_for("SensorAPI:trigger_schedule", id=sensor.id), json=message
+        )
+        assert response.status_code == 202, response.json
+        job_id = response.json["schedule"]
+        work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+        response = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_id)
+        )
+        assert response.status_code == 200, response.json
+        return response.json["values"]
+
+    values = trigger_and_get_schedule()
+    assert any(values)
+
+    fresh_db.session.add(
+        GenericAsset(
+            name="Test battery module",
+            generic_asset_type=battery.generic_asset_type,
+            owner=battery.owner,
+            parent_asset=battery,
+            flex_model={"power-capacity": "11 kW"},
+        )
+    )
+    fresh_db.session.commit()
+    assert trigger_and_get_schedule() == pytest.approx(values)

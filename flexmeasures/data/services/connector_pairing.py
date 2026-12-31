@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 from flask import current_app
 from flask_security.utils import hash_password
 from sqlalchemy import func, select
+from sqlalchemy.orm import joinedload
 
 from flexmeasures.auth.policy import (
     ACCOUNT_DATA_INTEGRATOR_ROLE,
@@ -481,8 +482,11 @@ def _account_member_role() -> Role:
 def _registration_by_token(column, token: str | None) -> ConnectorRegistration:
     if not token:
         raise PairingError(401, "unauthorized", "No token.")
+    # Load the user with the registration, so a revoke committing between reading the two cannot look like an inactive user.
     registration = db.session.execute(
-        select(ConnectorRegistration).filter(column == hash_token(token))
+        select(ConnectorRegistration)
+        .options(joinedload(ConnectorRegistration.user))
+        .filter(column == hash_token(token))
     ).scalar_one_or_none()
     if registration is not None and registration.status == "revoked":
         raise PairingError(401, "revoked", "This connector was removed.")

@@ -455,6 +455,33 @@ def test_a_stock_that_cannot_change_gets_no_value(app, db):
     assert _reported(scheduler) == []
 
 
+@pytest.mark.parametrize("limit", ["power-capacity", "production-capacity"])
+@pytest.mark.parametrize("share, sold_at_the_peak", [("50%", 4), ("100%", 2)])
+def test_limits_of_a_group_count_each_device_for_its_share(
+    app, db, limit, share, sold_at_the_peak
+):
+    """After the schedule, power sells at 300 for two hours, and at 100 otherwise, through a feeder of 1 kW.
+
+    A battery with half its power on that feeder can sell at 2 kW, so 4 kWh of what it has left are worth the peak price, rather than 2 kWh.
+    That holds for a hard limit as well as for a breach-priced one, which is a commitment.
+    """
+    battery = _battery(_sensor(db, "end value: battery"))
+    feeder = _sensor(db, "end value: feeder")
+    battery["group"] = {"sensor": feeder.id, "share": share}
+    prices = _hourly([100] * 24 + [300] * 2 + [100] * 46)
+    scheduler = _scheduler(
+        [battery, {"sensor": feeder.id, limit: "1 kW"}],
+        {"consumption-price": prices, "production-price": prices},
+    )
+    (pieces,) = _values(scheduler).values()
+    keep = 1 - DISCOUNT
+    assert pieces == [
+        # Relative to the 5 kWh that the battery starts with.
+        (pytest.approx(sold_at_the_peak - 5), pytest.approx(300 * keep)),
+        (pytest.approx(10 - 5), pytest.approx(100 * keep)),
+    ]
+
+
 def _heat_buffer(sensor: Sensor, modes: list[tuple[float, float]], **extra) -> dict:
     """A buffer of 40 kWh of heat, a quarter full, which 2 kW of heat is drawn from, with a heat pump that has the given modes: each a power (kW) and an efficiency."""
     return {
