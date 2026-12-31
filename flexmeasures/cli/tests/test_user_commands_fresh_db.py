@@ -1,7 +1,9 @@
 """Tests for the ``users`` and ``roles`` commands, which Flask-Security provides."""
 
 import pytest
+from sqlalchemy import select
 
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.services.users import find_user_by_email
 
 EMAIL = "test_prosumer_user@seita.nl"
@@ -39,3 +41,60 @@ def test_add_and_remove_role(app, fresh_db, setup_roles_users_fresh_db, active):
     assert role_names(fresh_db) == original_roles
     # Removing a role the user does not have is refused.
     assert not run(app, "roles", "remove", EMAIL, "consultant")
+
+
+@pytest.mark.parametrize(
+    "command, args, expected_event",
+    [
+        (
+            "users deactivate",
+            [],
+            "Active status changed from 'True' to 'False'.",
+        ),
+        (
+            "users activate",
+            [],
+            "Active status changed from 'False' to 'True'.",
+        ),
+        ("roles add", ["consultant"], "Added role(s): [consultant]."),
+        ("roles remove", ["account-member"], "Removed role(s): [account-member]."),
+        (
+            "users reset_access",
+            [],
+            "Reset access (sessions, tokens and two-factor authentication, not the password).",
+        ),
+    ],
+)
+def test_changes_are_recorded_in_audit_log(
+    app, fresh_db, setup_roles_users_fresh_db, command, args, expected_event
+):
+    """Each change leaves one record, for the user and their organisation. Changing nothing leaves none."""
+    user = find_user_by_email(EMAIL)
+    user_id, account_id, username = user.id, user.account_id, user.username
+    if command == "users activate":
+        user.active = False
+        fresh_db.session.commit()
+
+    def audit_records() -> list[AuditLog]:
+        fresh_db.session.expire_all()
+        return list(
+            fresh_db.session.scalars(
+                select(AuditLog)
+                .filter_by(affected_user_id=user_id)
+                .order_by(AuditLog.id)
+            )
+        )
+
+    records_before = audit_records()
+    assert run(app, *command.split(), EMAIL, *args)
+    new_records = audit_records()[len(records_before) :]
+    assert [record.event for record in new_records] == [
+        f"Updated user {username!r} (ID: {user_id}): {expected_event}"
+    ]
+    assert new_records[0].affected_account_id == account_id
+    # Nobody is logged in on the command line.
+    assert new_records[0].active_user_id is None
+
+    if command != "users reset_access":
+        run(app, *command.split(), EMAIL, *args)
+        assert len(audit_records()) == len(records_before) + 1
