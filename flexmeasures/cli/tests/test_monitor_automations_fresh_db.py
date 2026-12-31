@@ -1293,6 +1293,34 @@ def test_a_user_reads_what_is_wrong_and_what_to_do(
     assert "NotEnoughDataException" in host_digest.body
 
 
+def test_a_user_reads_about_each_kind_of_problem_once(
+    app, fresh_db, automations_per_organisation
+):
+    """Runs of one automation that failed for different reasons are each explained, starting with the most recent reason."""
+    prosumer = automations_per_organisation["prosumer"]
+    for hours, error in (
+        (1, MISSING_DATA),
+        (2, dict(last_error_type="InfeasibleProblemException")),
+        (3, dict(last_error_type="OperationalError")),
+    ):
+        add_run(
+            fresh_db,
+            prosumer,
+            DUE_AT + timedelta(hours=hours),
+            execution_state="failed",
+            **error,
+        )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    body = emails_by_user(outbox)["test_prosumer_user_2@seita.nl"]
+    assert "3 runs did not finish their forecast" in body
+    assert body.count("What is wrong: No schedule can meet all the limits") == 1
+    assert body.count("Before that: Sensor 512 ('inverter power') misses 80.0%") == 1
+    assert body.count("What you can do: ") == 2
+
+
 @pytest.mark.parametrize(
     "failure",
     [

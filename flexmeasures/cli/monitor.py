@@ -23,6 +23,7 @@ from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
 from flexmeasures.data.models.task_runs import LatestTaskRun
 from flexmeasures.data.services.automation_failure_explanations import (
+    FailureExplanation,
     explain_failure,
 )
 from flexmeasures.data.services.automation_monitoring import (
@@ -676,7 +677,15 @@ def explain_automation_failures(failures: AutomationFailures) -> str:
     """
     automation = failures.automation
     last_run = failures.last_run
-    explanation = explain_failure(last_run)
+    # Runs may have failed for different reasons, so explain each kind once, going by the most recent run it happened to.
+    explanations: dict[str, FailureExplanation] = {}
+    for failed_run in sorted(
+        failures.failed_runs,
+        key=lambda failed_run: (failed_run.run.scheduled_at, failed_run.run.id),
+        reverse=True,
+    ):
+        explanation = explain_failure(failed_run.run)
+        explanations.setdefault(explanation.advice, explanation)
     result = getattr(
         get_automation_types().get(automation.type), "result_noun", "result"
     )
@@ -693,9 +702,12 @@ def explain_automation_failures(failures: AutomationFailures) -> str:
     lines = [
         f"'{automation.name}' on asset '{automation.asset.name}' of organisation '{owner.name}' (id {owner.id})",
         f"  {what_failed}",
-        f"  What is wrong: {explanation.problem}",
-        f"  What you can do: {explanation.advice}",
     ]
+    for i, explanation in enumerate(explanations.values()):
+        lines += [
+            f"  {'What is wrong' if i == 0 else 'Before that'}: {explanation.problem}",
+            f"  What you can do: {explanation.advice}",
+        ]
     url = automation_page_url(automation)
     if url:
         lines.append(f"  Open the automation: {url}")
