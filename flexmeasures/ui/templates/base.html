@@ -98,7 +98,7 @@
     {% block divs %}
 
     {% block breadcrumbs %}
-    {% if breadcrumb_info is defined %}
+    {% if breadcrumb_info %}
     <nav aria-label="breadcrumb ">
         <ol class="breadcrumb p-2">
             {% for breadcrumb in breadcrumb_info["ancestors"] %}
@@ -172,7 +172,8 @@
                 pendingToast = null;
             }
             if (pendingToast) {
-                showToast(pendingToast, "info", { delay: 20000 });
+                // This may hold links, and what it names was escaped on the server.
+                showToast(pendingToast, "info", { delay: 20000, html: true });
             }
         });
     </script>
@@ -180,7 +181,7 @@
     {% if deleted_sensor_references_toast %}
     <script>
         document.addEventListener("DOMContentLoaded", function() {
-            showToast({{ deleted_sensor_references_toast | tojson }}, "info", { delay: 15000 });
+            showToast({{ deleted_sensor_references_toast | tojson }}, "info", { delay: 15000, html: true });
         });
     </script>
     {% endif %}
@@ -193,7 +194,7 @@
         import { setDefaultAssetView, setDefaultLegendPosition } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
 
         document.addEventListener("DOMContentLoaded", function() {
-            {% if breadcrumb_info is defined %}
+            {% if breadcrumb_info %}
                 const breadcrumbInfo = {{ breadcrumb_info | tojson }};
                 const defaultAssetView = document.getElementById("defaultAssetView");
                 const defaultLegendPosition = document.getElementById("defaultLegendPosition");

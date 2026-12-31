@@ -11,7 +11,9 @@ from timely_beliefs import utils as tb_utils
 
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.forecasting.exceptions import NotEnoughDataException
+from flexmeasures.data.models.forecasting.utils import should_smooth, smooth_averages
 from flexmeasures.data.schemas.sensors import SensorReference
+from flexmeasures.utils.time_utils import floor_to_resolution, typical_length
 
 
 class _AnnotationRegressorProxy:
@@ -143,6 +145,28 @@ def _drop_source_types(
     return df[kept]
 
 
+def _start_overlapping_reading_at(
+    event_starts: pd.DatetimeIndex, window_start: datetime
+) -> tuple[pd.DatetimeIndex, np.ndarray]:
+    """Let the reading that is ongoing at the start of the window start there.
+
+    A reading with a coarser resolution than the target's may have started before the window, while still covering its first rows.
+
+    :param event_starts:    Event starts of the loaded readings.
+    :param window_start:    Start of the window for which readings are loaded.
+    :returns:               The event starts, none of them before the window,
+                            and a mask of the readings to keep, which leaves out those that ended by the start of the window.
+    """
+    is_early = np.asarray(event_starts < window_start)
+    if not is_early.any():
+        return event_starts, np.ones(len(event_starts), dtype=bool)
+    # Only the last reading to start by the window's start is ongoing.
+    # An earlier one can be loaded, too, where a day is shorter than its sensor's resolution, due to a daylight saving time change.
+    ongoing_start = event_starts[np.asarray(event_starts <= window_start)].max()
+    is_kept = np.asarray(event_starts >= ongoing_start)
+    return event_starts.where(~is_early, pd.Timestamp(window_start)), is_kept
+
+
 def _realized_column(name: str) -> str:
     """Name of the column that flags which of a regressor's beliefs are realized."""
     return f"{name}__realized"
@@ -246,10 +270,12 @@ class BasePipeline:
         event_ends_before: datetime | None = None,
         save_belief_time: datetime | None = None,
         beliefs_before: datetime | None = None,
+        regressors_known_until: datetime | None = None,
         predict_start: datetime | None = None,
         predict_end: datetime | None = None,
         missing_threshold: float = 1.0,
         annotation_regressors: list[dict] | None = None,
+        fill_target_gaps: bool = True,
     ) -> None:
         self.future = future_regressors
         self.past = past_regressors
@@ -267,6 +293,9 @@ class BasePipeline:
         self.beliefs_before = (
             beliefs_before  # restrict input data to beliefs recorded before this time
         )
+        # Up to when the first viewpoint may read beliefs about its regressors, which defaults to where its target's history ends.
+        # The two differ if the target lags behind, as a meter that reports late does.
+        self.regressors_known_until = regressors_known_until
         self.target_sensor = target_sensor
         self.target = f"{target_sensor.name} (ID: {target_sensor.id})_target"
         self.future_regressors = [
@@ -286,6 +315,8 @@ class BasePipeline:
         )  # convert max_forecast_horizon to hours
         self.forecast_frequency = forecast_frequency
         self.missing_threshold = missing_threshold
+        # A model that reads missing values itself (see BaseModel.reads_missing_values) is better off with the target's gaps left as they are.
+        self.fill_target_gaps = fill_target_gaps
         self.annotation_regressors = annotation_regressors or []
         # Build column names and proxy objects for annotation regressors
         # Use `or` so that None or empty-string names fall back to the default.
@@ -497,18 +528,18 @@ class BasePipeline:
             # This is computed before event starts are floored onto the target's slots, which would move the knowledge times.
             df["is_realized"] = np.asarray(df.belief_horizons <= timedelta(0))
             try:
-                # We resample regressors to the target sensor's resolution so they align in time.
-                # This ensures the resulting DataFrame can be used directly for predictions.
-                event_starts = df.event_starts
-                try:
-                    floored = event_starts.floor(self.target_sensor.event_resolution)
-                except Exception:
-                    # DST ambiguity: convert to UTC, floor, convert back to original tz.
-                    floored = (
-                        event_starts.tz_convert("UTC")
-                        .floor(self.target_sensor.event_resolution)
-                        .tz_convert(event_starts.tz)
+                # We floor event starts to the target sensor's resolution so they align in time.
+                # Readings with a coarser resolution are spread over the rows they cover later on, when filling missing values.
+                floored = floor_to_resolution(
+                    df.event_starts, self.target_sensor.event_resolution
+                )
+                if self.event_starts_after is not None and typical_length(
+                    sensor.event_resolution
+                ) > typical_length(self.target_sensor.event_resolution):
+                    floored, is_kept = _start_overlapping_reading_at(
+                        floored, self.event_starts_after
                     )
+                    df, floored = df[is_kept], floored[is_kept]
                 df = tb_utils.replace_multi_index_level(df, "event_start", floored)
             except Exception as e:
                 logging.warning(f"Error during custom resample for {name}: {e}")
@@ -864,6 +895,10 @@ class BasePipeline:
                 first_belief_time = pd.to_datetime(
                     self.event_ends_before, utc=True
                 ).tz_localize(None)
+            if self.regressors_known_until:
+                first_belief_time = pd.to_datetime(
+                    self.regressors_known_until, utc=True
+                ).tz_localize(None)
 
             # The forecast window ends at target_end + max_forecast_horizon (+ 1 resolution).
             first_forecast_end = (
@@ -1011,10 +1046,62 @@ class BasePipeline:
 
                 return out.sort_values("event_start").reset_index(drop=True)
 
+            def _past_regressor_delays(
+                past_slice: pd.DataFrame, target_end: pd.Timestamp
+            ) -> dict[str, pd.Timedelta]:
+                """How long before the predictions start each past regressor's last known value ends.
+
+                For example, a load regressor published 2 hours after the fact, in a price forecast made at 16:00 for the day after tomorrow,
+                ends about 34 hours before the predictions start.
+                Delays are whole multiples of the target's resolution, and zero for a regressor known up to ``target_end``.
+                """
+                delays = {}
+                for sensor, column in zip(self.past, self.past_regressors):
+                    known = past_slice.loc[past_slice[column].notna(), "event_start"]
+                    if known.empty:
+                        delays[column] = pd.Timedelta(0)
+                        continue
+                    # A reading covers its own sensor's resolution, which can be coarser than the target's.
+                    resolution = typical_length(
+                        getattr(sensor, "event_resolution", target_sensor_resolution)
+                    )
+                    last_covered = known.max() + max(
+                        resolution - target_sensor_resolution, pd.Timedelta(0)
+                    )
+                    delays[column] = max(
+                        (target_end - last_covered)
+                        // target_sensor_resolution
+                        * target_sensor_resolution,
+                        pd.Timedelta(0),
+                    )
+                return delays
+
+            def _delay_past_regressors(
+                past_slice: pd.DataFrame, delays: dict[str, pd.Timedelta]
+            ) -> pd.DataFrame:
+                """Shift each past regressor later by its delay, so that its last known value lands at ``target_end``.
+
+                Without this shift, the gap between a regressor's last known value and the predictions' start was filled with that value held flat,
+                so the lags a model reads right before its predictions were made up (#3013).
+                With it, a lag of one step means the latest known value, in training as well as in prediction,
+                because both compute the delays at their first split, from beliefs known at the same time.
+                """
+                if not any(delays.values()):
+                    return past_slice
+                columns = []
+                for column in self.past_regressors:
+                    values = past_slice.set_index("event_start")[column].dropna()
+                    values.index = values.index + delays[column]
+                    columns.append(values)
+                shifted = pd.concat(columns, axis=1).sort_index()
+                shifted.index.name = "event_start"
+                return shifted.reset_index()
+
             target_list = []
             past_covariates_list = []
             future_covariates_list = []
             belief_timestamps_list = []
+            past_delays: dict[str, pd.Timedelta] = {}
 
             # Number of prediction iterations: all steps if predict pipeline, else just 1 (training)
             end_for_loop = self.n_steps_to_predict if is_predict_pipeline else 1
@@ -1046,6 +1133,7 @@ class BasePipeline:
                     sensor_names=[self.target],
                     start=target_start,
                     end=target_end,
+                    fill_gaps=self.fill_target_gaps,
                 )
 
                 # Past covariates split
@@ -1057,12 +1145,25 @@ class BasePipeline:
                         realized_only=True,
                     )
                     past_slice = _slice_closed(past_known, target_start, target_end)
+                    # A model that reads missing values gets a past regressor's values only up to its last known one;
+                    # other models get it shifted, so that its last known value lines up with the predictions' start (#3013).
+                    if self.fill_target_gaps:
+                        if index_offset == 0:
+                            past_delays = _past_regressor_delays(past_slice, target_end)
+                        past_slice = _slice_closed(
+                            _delay_past_regressors(past_slice, past_delays),
+                            target_start,
+                            target_end,
+                        )
                     past_covariates = self.detect_and_fill_missing_values(
                         df=past_slice,
                         sensors=self.past,
                         sensor_names=self.past_regressors,
                         start=target_start,
                         end=target_end,
+                        interpolate_kwargs=(
+                            None if self.fill_target_gaps else {"limit_area": "inside"}
+                        ),
                     )
                 else:
                     past_covariates = None
@@ -1210,11 +1311,14 @@ class BasePipeline:
         end: datetime,
         interpolate_kwargs: dict = None,
         fill: float = 0.0,
+        fill_gaps: bool = True,
     ) -> TimeSeries:
         """
         Detects and fills missing values in a time series.
 
-        This method interpolates missing values in the time series using the `pd.DataFrame.interpolate()` method.
+        A reading of a sensor with a coarser resolution than the target's is spread over the rows it covers:
+        repeated, or smoothed if the sensor's attributes ask for that (see `should_smooth`).
+        This method then interpolates missing values in the time series using the `pd.DataFrame.interpolate()` method.
 
         Parameters:
         - df (pd.DataFrame): The input dataframe containing time series data with a "time" column.
@@ -1223,6 +1327,7 @@ class BasePipeline:
         - end (datetime): The desired end time of the time series.
         - interpolate_kwargs (dict, optional): Additional keyword arguments passed to `pd.Series.interpolate()`.
         - fill (float): value used to fill gaps in case there is no data at all.
+        - fill_gaps (bool): whether to fill gaps at all; if not, they are left as NaN, though their share is still checked against the missing threshold.
         Returns:
         - TimeSeries: The time series with missing values filled.
 
@@ -1249,7 +1354,7 @@ class BasePipeline:
             constant_fill = None
             if df.empty:
                 last_event_start = end - pd.Timedelta(
-                    hours=sensor.event_resolution.total_seconds() / 3600
+                    hours=typical_length(sensor.event_resolution).total_seconds() / 3600
                 )
                 new_row_start = pd.DataFrame(
                     {"event_start": [start], sensor_name: [None]}
@@ -1278,7 +1383,14 @@ class BasePipeline:
             end = end.tz_localize(None)
 
             data_darts = self._fill_missing_values(
-                data, sensor, sensor_name, start, end, constant_fill, interpolate_kwargs
+                data,
+                sensor,
+                sensor_name,
+                start,
+                end,
+                constant_fill,
+                interpolate_kwargs,
+                fill_gaps=fill_gaps,
             )
 
             data_darts = _bound_input_series(data_darts, sensor)
@@ -1303,18 +1415,20 @@ class BasePipeline:
         end: pd.Timestamp,
         constant_fill: float | None,
         interpolate_kwargs: dict | None,
+        fill_gaps: bool = True,
     ) -> TimeSeries:
         """Pad one sensor's column to the expected window, check its share of missing rows and fill its gaps.
 
         Works in pandas and numpy, and converts to a Darts ``TimeSeries`` only at the end,
         because converting to Darts and back is most of the cost of preparing the inputs of a forecast step.
-        Fills gaps the way Darts' ``MissingValuesFiller`` does.
+        Spreads each reading over the rows its sensor's resolution spans, and fills the remaining gaps the way Darts' ``MissingValuesFiller`` does.
 
         :param data:                Frame with the columns "event_start" (naive UTC) and ``sensor_name``.
         :param start:               Naive UTC start of the expected window.
         :param end:                 Naive UTC end of the expected window.
         :param constant_fill:       Value to fill all gaps with, or None to interpolate.
         :param interpolate_kwargs:  Keyword arguments for ``pd.Series.interpolate()`` when interpolating.
+        :param fill_gaps:           Whether to fill the gaps at all, or to leave them as NaN.
         :raises ValueError:             If the "event_start" column contains missing timestamps.
         :raises NotEnoughDataException: If the fraction of missing rows exceeds the threshold.
         """
@@ -1340,24 +1454,23 @@ class BasePipeline:
         last = max(end, column.index[-1]) if len(column) else end
         index = pd.date_range(first, last, freq=resolution)
         values = column.reindex(index).to_numpy()
+        # A reading covers the rows its sensor's resolution spans, so an hourly regressor's reading covers four 15-minute rows,
+        # and an instantaneous one covers just its own row.
+        rows_per_reading = max(1, typical_length(sensor.event_resolution) // resolution)
+        if rows_per_reading > 1:
+            if should_smooth(sensor):
+                values = smooth_averages(values, rows_per_reading)
+            else:
+                values = pd.Series(values).ffill(limit=rows_per_reading - 1).to_numpy()
         is_missing = np.isnan(values)
 
         # Runs of consecutive missing rows are gaps
         edges = np.diff(np.concatenate(([0], is_missing.view(np.int8), [0])))
         gap_starts = np.flatnonzero(edges == 1)
         gap_ends = np.flatnonzero(edges == -1) - 1
-        # Count, at the target resolution, the window's rows that no reading covers.
-        # A reading covers the rows its sensor's resolution spans, so a complete hourly regressor leaves no 15-minute row uncovered,
-        # and an instantaneous one covers just its own row.
-        rows_per_reading = max(1, sensor.event_resolution // resolution)
-        is_covered = (
-            pd.Series(~is_missing)
-            .rolling(rows_per_reading, min_periods=1)
-            .max()
-            .to_numpy(dtype=bool)
-        )
+        # Count, at the target resolution, the window's rows that no reading covers
         in_window = (index >= start) & (index <= end)
-        total_missing = int((~is_covered & in_window).sum())
+        total_missing = int((is_missing & in_window).sum())
 
         # Total expected rows in full dataset
         total_expected = int((end - start) / resolution) + 1
@@ -1370,7 +1483,7 @@ class BasePipeline:
                 f"Sensor {sensor_name} has {missing_rows_fraction * 100:.1f}% missing values "
                 f"which exceeds the allowed threshold of {self.missing_threshold * 100:.1f}%"
             )
-        if len(gap_starts):
+        if len(gap_starts) and fill_gaps:
             if constant_fill is not None:
                 values = np.where(is_missing, constant_fill, values)
             else:

@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
@@ -332,6 +334,9 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 # Held by the process that fetches the libraries, so the other processes on the host leave it to that one.
 LOCK_FILE = ".fetch.lock"
 
+# Seconds to wait before each new try of a failed download.
+DOWNLOAD_RETRY_WAITS = (1, 3, 9)
+
 
 def _logger() -> logging.Logger:
     """The app's logger, or this module's outside an app, such as in the fetch command.
@@ -488,10 +493,35 @@ def unhashed_libraries(
 
 
 def download(url: str) -> bytes:
+    """Download a file, trying again after a short wait if the connection or the server fails.
+
+    An answer that another try would not change, such as 404 (Not Found), is raised at once.
+    """
     # Some CDNs refuse urllib's default User-Agent.
     request = urllib.request.Request(url, headers={"User-Agent": "FlexMeasures"})
+    for wait in DOWNLOAD_RETRY_WAITS:
+        try:
+            return _read(request)
+        except (OSError, http.client.HTTPException) as exc:
+            if not _may_pass(exc):
+                raise
+            _logger().warning(
+                f"Could not download {url}: {exc!r}. Trying again in {wait} s."
+            )
+            time.sleep(wait)
+    return _read(request)
+
+
+def _read(request: urllib.request.Request) -> bytes:
     with urllib.request.urlopen(request, timeout=60) as response:
         return response.read()
+
+
+def _may_pass(exc: Exception) -> bool:
+    """Whether a failed download may succeed when tried again: dropped connections, timeouts, and servers that are down or busy."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500 or exc.code in (408, 429)
+    return True
 
 
 def fetch(

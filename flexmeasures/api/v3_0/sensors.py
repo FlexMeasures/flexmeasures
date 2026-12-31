@@ -7,6 +7,8 @@ import math
 import isodate
 import numpy as np
 import pandas as pd
+from timely_beliefs import NominalDuration
+from timely_beliefs.utils import add_resolution, fits_in, subtract_resolution
 from datetime import datetime, timedelta
 
 from flexmeasures.data.services.attribute_namespaces import attribute_namespace_changes
@@ -59,7 +61,12 @@ from flexmeasures.api.common.utils.api_utils import (
     process_sensor_data_ingestion,
     refuse_annotation_end_change,
 )
-from flexmeasures.api.v3_0.utils import use_legacy_job_responses
+from flexmeasures.api.v3_0.utils import (
+    CLIENT_VERSION_HEADER,
+    MIN_CLIENT_VERSION_FOR_GROUP_SHARES,
+    client_ignores_group_shares,
+    use_legacy_job_responses,
+)
 from flexmeasures.data.services.utils import job_status_description
 from flexmeasures.api.common.utils.deprecation_utils import (
     _add_headers as add_deprecation_header,
@@ -88,6 +95,7 @@ from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.planning.utils import evaluate_curve
 from flexmeasures.data.queries.utils import id_prefix_filter, simplify_index
 from flexmeasures.data.schemas.annotations import AnnotationSchema
+from flexmeasures.data.schemas.attributes import validate_cell_method_fits_resolution
 from flexmeasures.data.schemas.sensors import (  # noqa F401
     SensorReference,
     SensorSchema,
@@ -107,20 +115,26 @@ from flexmeasures.data.schemas.scheduling import (
     ScheduleSignConvention,
 )
 from flexmeasures.data.schemas.units import UnitField
+from flexmeasures.data.schemas.utils import FMValidationError
 from flexmeasures.data.services.sensors import get_sensor_stats
 from flexmeasures.data.services.automation_status import (
     commit_refreshed_automation_statuses,
 )
 from flexmeasures.data.services.automations import get_automations_involving_sensor
 from flexmeasures.data.services.sensors import delete_sensor as delete_sensor_and_data
-from flexmeasures.data.services.sensors import sensor_contains_data
+from flexmeasures.data.services.sensors import sensor_contains_data, timezone_is_fixed
 from flexmeasures.data.services.scheduling import (
     create_scheduling_job,
     find_sequential_subjob,
     get_data_source_for_job,
     is_sequential_wrap_up_job,
 )
-from flexmeasures.utils.time_utils import duration_isoformat, server_now
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_scheduling_resolution,
+    typical_length,
+)
 from flexmeasures.utils.flexmeasures_inflection import join_words_into_a_list
 from flexmeasures.utils.unit_utils import convert_units, unit_fits
 from flexmeasures.data.models.forecasting import Forecaster
@@ -163,6 +177,28 @@ def _may_read_stock(stock: dict) -> bool:
         except (Forbidden, Unauthorized):
             return False
     return True
+
+
+def _has_group_shares(reaction_meta: dict) -> bool:
+    """Whether the device belongs to a group of which a member (the device itself or another one) counts for a share of its power only."""
+    return any(
+        "share" in member
+        for groups in reaction_meta.get("groups") or []
+        for group in groups or []
+        for member in group["members"]
+    )
+
+
+def _without_reaction(reaction_meta: dict) -> dict:
+    """The reaction rules of a device that keeps to its plan: a flat curve in every slot, and no groups.
+
+    The device still counts among those that react, as the references of the other devices leave out its power.
+    """
+    return {
+        **reaction_meta,
+        "curve": [None] * len(reaction_meta["reference"]),
+        "groups": None,
+    }
 
 
 def _build_reaction_response(  # noqa: C901
@@ -221,7 +257,11 @@ def _build_reaction_response(  # noqa: C901
             pd.Series(power_values, dtype=float),
             from_unit=from_unit,
             to_unit=to_unit,
-            event_resolution=resolution,
+            event_resolution=(
+                resolution.anchor(slot)
+                if isinstance(resolution, NominalDuration)
+                else resolution
+            ),
         )
         for value in converted:
             if not math.isfinite(value):
@@ -277,7 +317,7 @@ def _build_reaction_response(  # noqa: C901
         tolerance = abs(convert([1e-6], slot)[0])
         slot_start = pd.Timestamp(slot).tz_convert(rules.index.tz)
         window = rules[
-            (rules.index < slot_start + resolution)
+            (rules.index < slot + resolution)
             & (rules.index + rule_resolution > slot_start)
         ]
         if window.empty:
@@ -522,7 +562,9 @@ class DeleteSensorDataSchema(SupportsLegacyFieldAliases, Schema):
         sensor = self.context.get("sensor")
         if sensor is not None:
             resolution = sensor.event_resolution
-            if resolution > timedelta(0) and end < start + resolution:
+            if resolution > timedelta(0) and end < add_resolution(
+                start, resolution, sensor.timezone
+            ):
                 raise ValidationError(
                     {
                         "end": [
@@ -636,7 +678,9 @@ class TriggerScheduleKwargsSchema(SupportsLegacyFieldAliases, Schema):
     )
 
 
-def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
+def regular_series(
+    values: pd.Series, resolution: timedelta | NominalDuration
+) -> list[dict]:
     """Split values indexed by event start into regular series, in the shape of posted sensor data.
 
     A new series starts wherever two events are not one resolution apart in absolute time,
@@ -647,9 +691,17 @@ def regular_series(values: pd.Series, resolution: timedelta) -> list[dict]:
         return []
     if resolution == timedelta(0):
         breaks = [0, len(values)]
+    elif isinstance(resolution, NominalDuration) and resolution.months:
+        # Months do not follow each other up in fixed steps, so go by the calendar
+        starts = values.index
+        breaks = [0] + [
+            i for i in range(1, len(starts)) if starts[i - 1] + resolution != starts[i]
+        ]
+        breaks.append(len(values))
     else:
         steps = values.index.to_series().diff().iloc[1:]
-        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != resolution]
+        step_of_series = typical_length(resolution)
+        breaks = [0] + [i + 1 for i, step in enumerate(steps) if step != step_of_series]
         breaks.append(len(values))
     chunks = []
     for first, last in zip(breaks[:-1], breaks[1:]):
@@ -688,7 +740,34 @@ def update_sensor(sensor: Sensor, sensor_data: dict):
     """Set the sensor's new field values, auditing each change (changes to its attributes per namespace).
 
     Does not commit the session.
+
+    :raises FMValidationError: if the timezone would change while the sensor holds data per calendar day, month or year,
+                               or if the cell method or resolution would change into ``cell-method: point`` with a resolution other than zero.
     """
+    timezone = sensor_data.get("timezone", sensor.timezone)
+    if timezone != sensor.timezone and timezone_is_fixed(sensor):
+        raise FMValidationError(
+            {
+                "json": {
+                    "timezone": [
+                        f"The timezone of this sensor cannot be changed from {sensor.timezone} to {timezone}, as it already has data per day, month or year in {sensor.timezone}. "
+                        "To record data in another timezone, create a new sensor."
+                    ]
+                }
+            }
+        )
+
+    event_resolution = sensor_data.get("event_resolution", sensor.event_resolution)
+    attributes = sensor_data.get("attributes", sensor.attributes)
+    if event_resolution != sensor.event_resolution or (attributes or {}).get(
+        "cell-method"
+    ) != sensor.attributes.get("cell-method"):
+        try:
+            validate_cell_method_fits_resolution(attributes, event_resolution)
+        except ValidationError as e:
+            field = "attributes" if "attributes" in sensor_data else "event_resolution"
+            raise FMValidationError({"json": {field: e.messages}})
+
     audit_log_data = list()
     attribute_changes = list()
     for k, v in sensor_data.items():
@@ -1548,12 +1627,17 @@ class SensorAPI(FlaskView):
         """
 
         # Check if resolution is a multiple of the sensor resolution
-        if (
-            resolution is not None
-            and resolution % sensor.event_resolution != timedelta(0)
+        if isinstance(resolution, NominalDuration):
+            return unprocessable_entity(
+                f"Schedule resolution must be a fixed duration, such as PT1H or PT24H (rather than {resolution}, as not every one of these takes equally long)."
+            )
+        if resolution is not None and (
+            not fits_in(resolution, sensor.event_resolution)
+            if isinstance(sensor.event_resolution, NominalDuration)
+            else resolution % sensor.event_resolution != timedelta(0)
         ):
-            raise ValidationError(
-                f"Resolution of {resolution} is incompatible with the sensor's required resolution of {sensor.event_resolution}."
+            return unprocessable_entity(
+                f"Resolution of {duration_isoformat(resolution)} is incompatible with the sensor's required resolution of {duration_isoformat(sensor.event_resolution)}."
             )
 
         end_of_schedule = start_of_schedule + duration
@@ -1561,7 +1645,7 @@ class SensorAPI(FlaskView):
             asset_or_sensor=sensor,
             start=start_of_schedule,
             end=end_of_schedule,
-            resolution=resolution or sensor.event_resolution,
+            resolution=resolution or to_scheduling_resolution(sensor.event_resolution),
             belief_time=belief_time,  # server time if no prior time was sent
             flex_model=flex_model,
             flex_context=flex_context,
@@ -1765,6 +1849,7 @@ class SensorAPI(FlaskView):
                                 The capacities of groups the device belongs to are left to the client, by way of ``groups``.
                                 Whether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.
                                 A slot where the device does not react gets a single point at the scheduled value.
+                                So does every slot of a device in a group with a ``share`` among its members, if the ``FlexMeasures-Client-Version`` header names a version of the FlexMeasures Client that ignores shares (before v0.12.0); its ``groups`` are then left out.
                               items:
                                 type: array
                                 items:
@@ -1774,9 +1859,10 @@ class SensorAPI(FlaskView):
                             groups:
                               type: array
                               description: |
-                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.
+                                Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter,
+                                or to several groups, such as the phases of a connection.
                                 Per group, its own reference (its planned flow) and the range within which its flow may deviate from it.
-                                The client caps the device's setpoint so that the group's flow stays within ``reference + range``,
+                                The client caps the device's setpoint so that each group's flow stays within its ``reference + range``,
                                 given what the group's other members (``members``, by power sensor) run at that moment, and their plans for those it does not know;
                                 what the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.
                               items:
@@ -1789,7 +1875,19 @@ class SensorAPI(FlaskView):
                                     type: array
                                     items:
                                       type: object
-                                    description: 'The power sensors of the group''s devices, as sensor references, such as ``{"sensor": 15}``.'
+                                      properties:
+                                        sensor:
+                                          type: integer
+                                          description: The member's power sensor.
+                                        share:
+                                          type: number
+                                          description: |
+                                            The share of the member's power that counts towards the group, above 0 and below 1.
+                                            Only present for a member that does not count in full.
+                                    description: |
+                                      The power sensors of the group's devices, as sensor references, such as ``{"sensor": 15}``.
+                                      A member of which only a share of its power counts towards the group (such as a three-phase device on one phase) comes with that ``share``, such as ``{"sensor": 15, "share": 0.5}``:
+                                      a deviation of the member from its plan then moves the group's flow by that share of it, so in the member's own power, the group's room is divided by the share.
                                   reference:
                                     type: number
                                     description: The group's planned flow.
@@ -2003,6 +2101,8 @@ class SensorAPI(FlaskView):
 
         # Update the planning window
         resolution = sensor.event_resolution
+        # Calendar days are counted in the timezone of the sensor
+        consumption_schedule = consumption_schedule.tz_convert(sensor.timezone)
         start = consumption_schedule.index[0]
         duration = min(duration, consumption_schedule.index[-1] + resolution - start)
         consumption_schedule = consumption_schedule[
@@ -2056,6 +2156,15 @@ class SensorAPI(FlaskView):
                     and not db_consumption_is_positive
                 ):
                     response_sign = -1
+            if _has_group_shares(reaction_meta) and client_ignores_group_shares():
+                current_app.logger.warning(
+                    "The FlexMeasures Client %s ignores the share for which a device counts in a group, and may see room in a group that is not there. "
+                    "Sensor %s has such a group, so it is served a flat reaction curve at its schedule. Upgrade the client to v%s or later to let it react.",
+                    request.headers[CLIENT_VERSION_HEADER],
+                    sensor.id,
+                    MIN_CLIENT_VERSION_FOR_GROUP_SHARES,
+                )
+                reaction_meta = _without_reaction(reaction_meta)
             response["reaction"] = _build_reaction_response(
                 reaction_meta,
                 values=consumption_schedule,
@@ -2273,6 +2382,7 @@ class SensorAPI(FlaskView):
             - entity_address
 
             Only admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.
+            Changing the timezone of a sensor that records per day, month or year (such as `P1D`) is refused (422) once it has data.
 
             Send the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.
             Attributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.
@@ -2482,7 +2592,8 @@ class SensorAPI(FlaskView):
             #   event_start + resolution <= end  ⟺  event_start <= end - resolution
             # For instantaneous sensors (resolution = 0) this becomes event_start <= end.
             query = query.where(
-                TimedBelief.event_start <= end - sensor.event_resolution
+                TimedBelief.event_start
+                <= subtract_resolution(end, sensor.event_resolution, sensor.timezone)
             )
         db.session.execute(query)
 
@@ -3165,7 +3276,7 @@ class SensorAPI(FlaskView):
         last_event_start = forecasts["event_start"].max()
 
         resolution = sensor.event_resolution
-        duration = (last_event_start + resolution) - start
+        duration = add_resolution(last_event_start, resolution, sensor.timezone) - start
 
         response = dict(
             start=start.isoformat(),

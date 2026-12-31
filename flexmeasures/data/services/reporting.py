@@ -13,7 +13,11 @@ from rq.job import Job
 
 from flexmeasures.data import db
 from flexmeasures.data.schemas.reporting import ReporterParametersSchema
-from flexmeasures.data.services.automations import record_outcome_on_automation_run
+from flexmeasures.data.services.automations import (
+    REPORT_LOGICAL_JOB_KEY,
+    automation_run_job_id,
+    record_outcome_on_automation_run,
+)
 from flexmeasures.data.services.generator_results import (
     check_generator_results,
     describe_generator,
@@ -26,7 +30,10 @@ if TYPE_CHECKING:
 
 
 def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
-    """Queue a job that computes a report and stores its results."""
+    """Queue a job that computes a report and stores its results.
+
+    The job of an automation run gets an ID derived from that run, so that a second attempt at the run can recognise it.
+    """
     parameters = reporter._parameters_schema.dump(reporter._parameters)
     # Validate the dataflow with the reporter's own input and output fields, which may relax the base schema's
     # (a reporter that finds its own input, say), and with the base schema's fields where the reporter's schema has none.
@@ -82,8 +89,14 @@ def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
     if reporter._job_trigger:
         job_metadata["trigger"] = reporter._job_trigger
 
+    automation_run_id = (reporter._job_trigger or {}).get("automation_run_id")
     job = Job.create(
         run_report_job,
+        id=(
+            automation_run_job_id(automation_run_id, REPORT_LOGICAL_JOB_KEY)
+            if automation_run_id is not None
+            else None
+        ),
         kwargs={"data_source_id": data_source_id, "parameters": parameters},
         connection=current_app.queues[queue].connection,
         ttl=int(
@@ -99,14 +112,21 @@ def create_reporting_job(reporter: "Reporter", queue: str = "reporting") -> Job:
         meta=job_metadata,
     )
     current_app.queues[queue].enqueue_job(job)
+    index_reporting_job(job.id, output_sensor_ids, queue=queue)
+    return job
+
+
+def index_reporting_job(
+    job_id: str, output_sensor_ids: list[int], queue: str = "reporting"
+) -> None:
+    """Index a report job under each sensor it records on, which is how the job listings of those sensors find it."""
     for sensor_id in output_sensor_ids:
         current_app.job_map.add(
             sensor_id,
-            job_id=job.id,
+            job_id=job_id,
             queue=queue,
             asset_or_sensor_type="sensor",
         )
-    return job
 
 
 def count_persistable_values(data) -> int:

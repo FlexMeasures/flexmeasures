@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 import pytz
+from timely_beliefs import NominalDuration
 
 from flexmeasures import Sensor
 from flexmeasures.data.models.charts.belief_charts import create_line_layer
@@ -1096,3 +1097,33 @@ def test_only_fixed_value_sensors_use_step_after(battery_with_soc_flex_model):
     )
 
     assert layer["mark"]["interpolate"] == "step-after"
+
+
+def test_bars_of_a_monthly_sensor_run_until_the_end_of_the_month(
+    battery_with_soc_flex_model,
+):
+    """Months have no single width, so the charts are told which calendar to use, rather than an average length alone."""
+    _, sensor = battery_with_soc_flex_model
+    window = dict(
+        event_starts_after=datetime(2015, 1, 1, tzinfo=pytz.utc),
+        event_ends_before=datetime(2015, 4, 1, tzinfo=pytz.utc),
+    )
+    encoding = sensor.chart(include_data=False, **window)["layer"][0]["encoding"]
+    assert "timeUnit" in encoding["x"] and "x2" not in encoding
+    assert "calendar" not in sensor.as_dict
+
+    original_resolution = sensor.event_resolution
+    sensor.event_resolution = NominalDuration(months=1)
+    sensor.__dict__.pop("as_dict", None)
+    try:
+        layer = sensor.chart(include_data=False, **window)["layer"][0]
+        assert "timeUnit" not in layer["encoding"]["x"]
+        assert layer["encoding"]["x2"] == {"field": "event_end"}
+        (event_end,) = [t for t in layer["transform"] if t.get("as") == "event_end"]
+        assert "timeOffset('month', datum.event_start, 1)" in event_end["calculate"]
+        assert sensor.as_dict["calendar"] == dict(
+            months=1, days=0, timezone=sensor.timezone
+        )
+    finally:
+        sensor.event_resolution = original_resolution
+        sensor.__dict__.pop("as_dict", None)

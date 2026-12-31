@@ -14,11 +14,12 @@ def get_timerange(sensor_ids: list[int]) -> tuple[datetime, datetime]:
     In case of no data, defaults to (now, now).
     """
     from flexmeasures.data.models.time_series import Sensor, TimedBelief
+    from flexmeasures.data.queries.utils import event_end
 
     least_recent_event_start_and_most_recent_event_end = db.session.execute(
         select(
             func.min(TimedBelief.event_start),
-            func.max(TimedBelief.event_start + Sensor.event_resolution),
+            func.max(event_end(TimedBelief.event_start, Sensor)),
         )
         .select_from(TimedBelief)
         .join(Sensor, TimedBelief.sensor_id == Sensor.id)
