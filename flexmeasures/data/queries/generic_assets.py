@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection, Sequence
 from itertools import groupby
 from flask_login import current_user
 
@@ -156,47 +157,128 @@ def get_asset_group_queries(
         for asset_type in db.session.scalars(select(GenericAssetType)).all():
             # Add asset type as a group if not already covered by custom group
             if asset_type.name not in asset_types_to_remove:
-                asset_queries[pluralize(asset_type.name)] = query_assets_by_type(
-                    asset_type.name
+                # By ID rather than by name, which an asset type may lack.
+                asset_queries[_asset_type_group_name(asset_type, asset_queries)] = (
+                    potentially_limit_assets_query_to_accounts(
+                        select(GenericAsset).filter_by(
+                            generic_asset_type_id=asset_type.id
+                        )
+                    )
                 )
 
     # 3. Include a group per account
     if group_by_account:
-        eligible_accounts = [current_user.account]
-        if user_has_admin_access(current_user, "read"):
-            # show all accounts that are not clients
-            # if they are consultants, we query assets from all their clients
-            eligible_accounts = db.session.scalars(
-                select(Account).filter(
-                    or_(
-                        Account.consultancy_account_id == None,  # noqa E711
-                        Account.consultancy_account_id == current_user.account_id,
-                    )
-                )
-            ).all()
-            for account in eligible_accounts:
-                asset_queries[account.name] = select(GenericAsset).filter(
-                    GenericAsset.account_id.in_(
-                        [account.id] + [c.id for c in account.get_all_client_accounts()]
-                    )
-                )
-        elif current_user.has_role("consultant"):
-            # show only their account and all its client accounts, at any depth
-            eligible_accounts += current_user.account.get_all_client_accounts()
-            for account in eligible_accounts:
-                asset_queries[account.name] = select(GenericAsset).filter_by(
-                    account_id=account.id
-                )
-        # Public assets have no account, and everyone can see them
-        asset_queries["Public assets"] = select(GenericAsset).filter(
-            GenericAsset.account_id.is_(None)
-        )
+        account_group_queries, _ = get_account_group_queries()
+        asset_queries.update(account_group_queries)
 
     # 4. Finally, we can group assets by location
     if group_by_location:
         asset_queries.update(get_location_queries())
 
     return asset_queries
+
+
+def get_account_group_queries() -> tuple[dict[str, Select], dict[str, int]]:
+    """Asset queries for the groups by organisation that the current user gets (see get_asset_group_queries), by group name, and the ID of the organisation that each group stands for.
+
+    Admins get a group for each organisation that is no client of another organisation, and for each client of their own organisation.
+    Consultants get a group for their own organisation and for each of its clients, at any depth.
+    Everyone gets the group of public assets, which stands for no organisation.
+    A group is named after its organisation, or after the ID of an organisation without a name: the name column allows NULL and defaults to an empty string, and a name may be only whitespace.
+    The name made from the ID is not the name of another of these organisations, so the group takes the place of none of their groups.
+    Organisations that the current user gets no group for have no say in it, so the name tells nothing of them.
+
+    :returns: The asset query of each group, and the ID of the organisation of each group that stands for one, both by group name.
+    """
+    accounts: Sequence[Account] = []
+    user_is_admin = user_has_admin_access(current_user, "read")
+    if user_is_admin:
+        # show all accounts that are not clients
+        accounts = db.session.scalars(
+            select(Account).filter(
+                or_(
+                    Account.consultancy_account_id == None,  # noqa E711
+                    Account.consultancy_account_id == current_user.account_id,
+                )
+            )
+        ).all()
+    elif current_user.has_role("consultant"):
+        # show only their account and all its client accounts, at any depth
+        accounts = [
+            current_user.account,
+            *current_user.account.get_all_client_accounts(),
+        ]
+    names = {account.name for account in accounts if _is_name(account.name)}
+    asset_queries: dict[str, Select] = {}
+    account_ids: dict[str, int] = {}
+    for account in accounts:
+        group_name = (
+            account.name
+            if _is_name(account.name)
+            else _numbered_if_in_use(f"Organisation {account.id}", names)
+        )
+        account_ids[group_name] = account.id
+        if user_is_admin:
+            # if they are consultants, we query assets from all their clients
+            asset_queries[group_name] = select(GenericAsset).filter(
+                GenericAsset.account_id.in_(
+                    [account.id] + [c.id for c in account.get_all_client_accounts()]
+                )
+            )
+        else:
+            asset_queries[group_name] = select(GenericAsset).filter_by(
+                account_id=account.id
+            )
+    # Public assets have no account, and everyone can see them
+    asset_queries["Public assets"] = select(GenericAsset).filter(
+        GenericAsset.account_id.is_(None)
+    )
+    # Their group stands for no organisation, not even for one of that name.
+    account_ids.pop("Public assets", None)
+    return asset_queries, account_ids
+
+
+def _asset_type_group_name(
+    asset_type: GenericAssetType, names_in_use: Collection[str]
+) -> str:
+    """Name the group of an asset type after its pluralised name, or after its ID if it has no name.
+
+    The name column allows NULL and defaults to an empty string, and a name may be only whitespace: pluralize raises for each of these.
+    The name made from the ID is in lower case, as the dashboard capitalises the names of these groups.
+    It is none of the names in use, so the group takes the place of no group that is already there.
+    """
+    if _is_name(asset_type.name):
+        return pluralize(asset_type.name)
+    return _numbered_if_in_use(f"asset type {asset_type.id}", names_in_use)
+
+
+def _is_name(name: str | None) -> bool:
+    """Whether this is a name to show: not NULL, and not empty or only whitespace.
+
+    Example::
+
+        >>> [_is_name(name) for name in ("solar", " ", "", None)]
+        [True, False, False, False]
+    """
+    return bool((name or "").strip())
+
+
+def _numbered_if_in_use(name: str, names_in_use: Collection[str]) -> str:
+    """Add a number to a name that is in use, so that it no longer is.
+
+    Example::
+
+        >>> _numbered_if_in_use("Organisation 7", {"Organisation 1"})
+        'Organisation 7'
+        >>> _numbered_if_in_use("Organisation 7", {"Organisation 7", "Organisation 7 (2)"})
+        'Organisation 7 (3)'
+    """
+    numbered_name = name
+    number = 1
+    while numbered_name in names_in_use:
+        number += 1
+        numbered_name = f"{name} ({number})"
+    return numbered_name
 
 
 def query_assets_by_search_terms(

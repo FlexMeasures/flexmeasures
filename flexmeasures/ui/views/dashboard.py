@@ -1,18 +1,16 @@
 from flask import request, current_app
 from flask_security import login_required
 from flask_security.core import current_user
-from sqlalchemy import Select, select
+from sqlalchemy import Select
 
 from flexmeasures.auth.policy import user_has_admin_access
-from flexmeasures.data.queries.generic_assets import get_asset_group_queries
-from flexmeasures.data import db
+from flexmeasures.data.queries.generic_assets import (
+    get_account_group_queries,
+    get_asset_group_queries,
+)
 from flexmeasures.ui.views import flexmeasures_ui
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template, clear_session
-from flexmeasures.data.models.generic_assets import (
-    GenericAssetType,
-    get_bounding_box_of_assets,
-)
-from flexmeasures.data.models.user import Account
+from flexmeasures.data.models.generic_assets import get_bounding_box_of_assets
 from flexmeasures.data.services.asset_grouping import (
     AssetGroup,
 )
@@ -55,12 +53,13 @@ def dashboard_view():
             )
         )
     }
+    # The organisation to whose page each group by organisation links
+    account_ids: dict[str, int] = {}
     if user_has_admin_access(current_user, "read") or current_user.has_role(
         "consultant"
     ):
-        groupings["organisation"] = load_asset_groups(
-            get_asset_group_queries(group_by_type=False, group_by_account=True)
-        )
+        account_group_queries, account_ids = get_account_group_queries()
+        groupings["organisation"] = load_asset_groups(account_group_queries)
     group_by_accounts = request.args.get("group_by_accounts", "0") != "0"
     selected_grouping = (
         "organisation" if group_by_accounts and "organisation" in groupings else "type"
@@ -72,20 +71,12 @@ def dashboard_view():
     }.values()
     num_assets_without_location = sum(asset.location is None for asset in assets)
 
-    # Organisation names are unique, so they tell which organisation page a group links to
-    account_ids = dict(
-        db.session.execute(
-            select(Account.name, Account.id).filter(
-                Account.name.in_(
-                    [group.name for group in groupings.get("organisation", [])]
-                )
-            )
-        ).all()
+    # The asset types of the assets on the map, for making icons, which the map refers to by the ID of the asset type:
+    # the names of asset types are free text, so they make no names for JavaScript variables.
+    asset_types = sorted(
+        {asset.generic_asset_type for asset in assets if asset.location},
+        key=lambda asset_type: asset_type.id,
     )
-    # Get known asset types for making icons
-    known_asset_types = [
-        gat.name for gat in db.session.scalars(select(GenericAssetType)).all()
-    ]
 
     bounding_box = get_bounding_box_of_assets(user=current_user)
 
@@ -101,7 +92,7 @@ def dashboard_view():
         mapboxAccessToken=current_app.config.get("MAPBOX_ACCESS_TOKEN", ""),
         bounding_box=bounding_box,
         prompt_user_for_location=prompt_user_for_location,
-        known_asset_types=known_asset_types,
+        asset_types=asset_types,
         assets=assets,
         groupings=groupings,
         selected_grouping=selected_grouping,
