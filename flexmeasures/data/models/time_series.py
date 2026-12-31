@@ -36,7 +36,6 @@ from flexmeasures.data.services.timerange import get_timerange
 from flexmeasures.data.queries.utils import get_source_criteria
 from flexmeasures.data.services.time_series import (
     aggregate_values,
-    resample_events,
     unique_sources,
 )
 from flexmeasures.utils.entity_address_utils import (
@@ -1396,10 +1395,8 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
 
             # NB resampling will be triggered if resolutions are not an exact match (also in case of str vs timedelta)
             if resolution is not None and resolution != bdf.event_resolution:
-                bdf = resample_events(
-                    bdf,
-                    resolution,
-                    keep_only_most_recent_belief=most_recent_beliefs_only,
+                bdf = bdf.resample_events(
+                    resolution, keep_only_most_recent_belief=most_recent_beliefs_only
                 )
                 # Workaround (2nd half) for https://github.com/FlexMeasures/flexmeasures/issues/484:
                 # keep the resampled slots by the same rules the query above keeps events by, skipping a bound that was not given:
