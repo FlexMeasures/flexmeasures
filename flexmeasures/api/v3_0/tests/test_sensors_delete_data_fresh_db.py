@@ -233,20 +233,27 @@ def test_delete_sensor_data_instantaneous_sensor_same_datetime(
 
 
 FILTERS = b'{"start": "2021-05-02T00:10:00+02:00"}'
+URL_FILTERS = {"start": "2021-05-02T00:10:00+02:00"}
 
 
 @pytest.mark.parametrize(
-    "body, content_type, expected_status_code",
+    "query, body, content_type, expected_status_code",
     [
-        (FILTERS[:-1], "application/json", 400),
-        (b"\xff\xfe\x00", "application/json", 400),
-        (b"null", "application/json", 422),
-        (b"[]", "application/json", 422),
-        (b"0", "application/json", 422),
-        (b'""', "application/json", 422),
+        ({}, FILTERS[:-1], "application/json", 400),
+        ({}, b"\xff\xfe\x00", "application/json", 400),
+        ({}, b"null", "application/json", 422),
+        ({}, b"[]", "application/json", 422),
+        ({}, b"0", "application/json", 422),
+        ({}, b'""', "application/json", 422),
         # What curl -d sends, unless told that it is JSON
-        (FILTERS, "application/x-www-form-urlencoded", 422),
-        (FILTERS, None, 422),
+        ({}, FILTERS, "application/x-www-form-urlencoded", 422),
+        ({}, FILTERS, None, 422),
+        # Filters in the URL, without a body, with an empty one and with other filters in the body
+        (URL_FILTERS, None, None, 422),
+        (URL_FILTERS, b"{}", "application/json", 422),
+        (URL_FILTERS, FILTERS, "application/json", 422),
+        # Not the name of a filter, such as a typo in one
+        ({"strat": "2021-05-02T00:10:00+02:00"}, None, None, 422),
     ],
 )
 @pytest.mark.parametrize("endpoint", ["delete_data", "delete_annotations"])
@@ -257,11 +264,12 @@ def test_filters_that_cannot_be_read_delete_nothing(
     requesting_user,
     fresh_db,
     endpoint,
+    query,
     body,
     content_type,
     expected_status_code,
 ):
-    """A request body that we cannot read as filters is refused, rather than taken for a request to delete everything."""
+    """Filters in a request body that we cannot read, or in the URL, are refused, rather than taken for a request to delete everything."""
     sensor = setup_api_fresh_test_data["some gas sensor"]
     add_annotation(fresh_db, sensor)
     before = count_records(fresh_db, sensor)
@@ -269,6 +277,7 @@ def test_filters_that_cannot_be_read_delete_nothing(
 
     response = client.delete(
         url_for(f"SensorAPI:{endpoint}", id=sensor.id),
+        query_string=query,
         data=body,
         content_type=content_type,
     )

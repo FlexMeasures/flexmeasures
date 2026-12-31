@@ -121,12 +121,17 @@ def load_optional_filters(request: Request) -> dict:
     """The filters in the JSON body of a request that deletes data, where a request without a body has no filters.
 
     Any other body is refused rather than ignored, because ignoring filters which we cannot read would delete all data.
+    The same goes for query parameters in the URL, which these endpoints do not read.
 
     :param request:            The incoming Flask request object.
     :returns:                  The JSON object in the body, or an empty dict if there is no body.
     :raises JsonError:         When the body is not valid JSON.
-    :raises FMValidationError: When the body is not sent as JSON, or is not a JSON object.
+    :raises FMValidationError: When the URL has query parameters, or when the body is not sent as JSON, or is not a JSON object.
     """
+    if request.args:
+        raise FMValidationError(
+            message="Send the filters in the JSON body, rather than in the URL. Nothing was deleted."
+        )
     if not request.get_data(cache=True):
         return {}
     if not request.is_json:
