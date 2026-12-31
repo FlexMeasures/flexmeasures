@@ -32,7 +32,9 @@ A single forecasting cycle consists of the following steps:
 
 1. **Training**: Fit the model on a historical window defined by ``train-start`` and ``train-end``.
 2. **Prediction**: Produce forecasts for a time window defined by ``predict-start`` and ``predict-end``.
-3. **Repeat**: Extend the training window and move the prediction window forward, both by ``forecast-frequency``.
+3. **Repeat**: Extend the training window and move the prediction window forward, both by ``retrain-frequency``.
+
+Within a cycle, the trained model makes a new forecast every ``forecast-frequency``, so ``retrain-frequency`` is rounded up to a whole number of forecasts.
 
 Cycles repeat until ``predict-end`` reaches the global ``to-date``.
 This way, forecasts can cover long ranges while still being based on updated training data in each cycle.
@@ -54,7 +56,8 @@ The main CLI parameters that control this process are:
 - ``from-date``: Defines the first ``predict-start``.
 - ``to-date``: The global cutoff point. Training and prediction cycles continue until the ``predict-end`` reaches this date.
 - ``max-forecast-horizon``: The maximum length of a forecast into the future.
-- ``forecast-frequency``: Determines the number of prediction cycles within the forecast period (e.g. daily, hourly).
+- ``forecast-frequency``: Determines how often a new forecast is made within the forecast period (e.g. daily, hourly).
+- ``retrain-frequency``: Determines how often the model is trained again within the forecast period, and so the number of cycles.
 - ``train-period``: Define a window of historical data to use for training.
 
 Note that:
@@ -157,6 +160,7 @@ Technical specs
 -----------------
 
 In a nutshell, FlexMeasures uses a LightGBM regression model (``darts.models.LightGBMModel``) as its base model to forecast future values.
+Plugins can add other models, which the ``model`` field of the forecaster config then chooses (see :ref:`plugin_forecasting_models`).
 
 Note that the most important factor is often the features provided to the model ― lagged values (e.g., the value at the same time yesterday) and regressors (e.g., wind speed prediction to forecast wind power production).  
 Most assets have yearly seasonality (e.g. wind, solar) and therefore forecasts benefit from at least two years of historical data.

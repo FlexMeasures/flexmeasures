@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import builtins
 import warnings
@@ -8,6 +9,7 @@ import pytz
 from random import random, seed
 from datetime import datetime, timedelta
 from sqlalchemy import Integer, delete, func, or_, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 from isodate import parse_duration
 import pandas as pd
@@ -42,6 +44,7 @@ from flexmeasures.data.models.planning.utils import initialize_index
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.user import User, Role, Account, AccountRole
 
+from flexmeasures.utils.config_defaults import TestingConfig
 from flexmeasures.utils.time_utils import as_server_time, server_now
 
 from flexmeasures import Asset
@@ -52,6 +55,7 @@ Useful things for all tests.
 # App
 
 One application is made per test session.
+With pytest-xdist (`pytest -n 4 --dist loadfile`), each worker is a session of its own, with a database of its own (see use_worker_database).
 
 # Database
 
@@ -85,9 +89,31 @@ class CustomFlaskCliRunner(FlaskCliRunner):
         return super().invoke(*args, **kwargs)
 
 
+def use_worker_database():
+    """Give each pytest-xdist worker a database of its own, as tests empty the tables they share.
+
+    The worker's name is added to the name of the test database, for instance flexmeasures_test_gw0.
+    These databases need to exist (see the testing section of the developer docs).
+    Without pytest-xdist, this does nothing.
+    """
+    worker = os.getenv("PYTEST_XDIST_WORKER")
+    if worker is None:
+        return
+    uri = (
+        os.getenv("SQLALCHEMY_TEST_DATABASE_URI")
+        or TestingConfig.SQLALCHEMY_DATABASE_URI
+    )
+    worker_uri = make_url(uri)
+    worker_uri = worker_uri.set(database=f"{worker_uri.database}_{worker}")
+    os.environ["SQLALCHEMY_TEST_DATABASE_URI"] = worker_uri.render_as_string(
+        hide_password=False
+    )
+
+
 @pytest.fixture(scope="session")
 def app():
     print("APP FIXTURE")
+    use_worker_database()
     test_app = create_app(env="testing")
     test_app.test_cli_runner_class = CustomFlaskCliRunner
 
@@ -147,14 +173,25 @@ def get_test_schema(app: Flask, request: pytest.FixtureRequest) -> SQLAlchemy:
 
 @pytest.fixture(scope="module")
 def db(app, request):
-    """Empty test db per module."""
+    """Empty test db (and Redis) per module."""
+    empty_test_redis(app)
     return truncate_test_db(get_test_schema(app, request))
 
 
 @pytest.fixture(scope="function")
 def fresh_db(app, request):
-    """Empty test db per function."""
+    """Empty test db (and Redis) per function."""
+    empty_test_redis(app)
     return truncate_test_db(get_test_schema(app, request))
+
+
+def empty_test_redis(app: Flask):
+    """Forget the jobs of earlier tests, whenever the test database starts from blank.
+
+    Emptying the database restarts its ids, so jobs indexed under, say, an earlier sensor 1 would otherwise show up as jobs of the new sensor 1.
+    The Redis of a testing app is a fake one, which lives in the memory of the test process.
+    """
+    app.redis_connection.flushdb()
 
 
 def truncate_test_db(_db: SQLAlchemy) -> SQLAlchemy:

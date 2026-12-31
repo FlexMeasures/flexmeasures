@@ -5,10 +5,20 @@ on:
     types:
       - opened
       - synchronize
+# A new commit in a pull request cancels the run for its previous commit.
+# Push runs each get a group of their own, so they never cancel each other, nor a pull request's run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 jobs:
   check:
     runs-on: ubuntu-latest
     name: Check (on Python 3.12)
+    permissions:
+      contents: read
+      actions: read  # to look up the pull request runs of a commit
+    outputs:
+      run_tests: ${{ steps.duplicate.outputs.run_tests }}
     steps:
       - uses: actions/checkout@v6
       - name: "Set up Python"
@@ -29,17 +39,38 @@ jobs:
       # pre-commit itself comes from the locked dev group, so CI does not follow its latest release.
       - name: Run pre-commit hooks
         run: uv run --no-sync pre-commit run --all-files --show-diff-on-failure --color=always
+      # A push to a branch with a pull request triggers this workflow twice: for the push and for the pull request.
+      # The push run then leaves the tests to the pull request's run.
+      # We look for that run, rather than for an open pull request, because GitHub starts none for a pull request with merge conflicts.
+      # We look only now, after the hooks, to also find the run of a pull request opened right after the push.
+      # When in doubt (the lookup fails), run the tests.
+      - name: Leave the tests to the pull request's run, if this commit has one
+        id: duplicate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALWAYS_TEST: ${{ github.event_name != 'push' || github.ref_type == 'tag' || github.ref_name == 'main' || endsWith(github.ref_name, '.x') }}
+        run: |
+          run_tests=true
+          if [ "$ALWAYS_TEST" != "true" ]; then
+            count=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/lint-and-test.yml/runs" \
+              -f event=pull_request -f head_sha="$GITHUB_SHA" --jq .total_count) || count=0
+            echo "Pull request runs for $GITHUB_SHA: $count"
+            if [ "$count" -gt 0 ]; then run_tests=false; fi
+          fi
+          echo "run_tests=$run_tests" | tee -a "$GITHUB_OUTPUT"
 
   test:
     needs: check
+    if: needs.check.outputs.run_tests == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         py_version: [ "3.11", "3.12", "3.13", "3.14" ]
         include:
-        # Include coverage for Python 3.12
-          - py_version: 3.12
+        # Record coverage on Python 3.14 only.
+        # There, coverage.py can use sys.monitoring for branch coverage, which slows the tests down far less than its tracer does on older versions.
+          - py_version: "3.14"
             coverage: yes
     name: "Test (on Python ${{ matrix.py_version }})"
     steps:
@@ -65,11 +96,21 @@ jobs:
         # so a cache hit costs no downloads, and the step fails if a download does not match its hash.
         run: uv run python -m flexmeasures.ui.utils.fetch_vendor_assets
 
-      - name: Run all tests AND record coverage
+      - name: Create a test database for each parallel test worker
+        # As copies of the test database, so that they have its extensions.
+        run: |
+          for i in $(seq 0 $((TEST_WORKERS - 1))); do
+            createdb --template=flexmeasures_test "flexmeasures_test_gw$i"
+          done
+
+      - name: Run all tests (and record coverage, on one Python version)
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
         # but only to ignore some modules with doctests that do not (yet) pass (e.g. requiring app contexts)
+        # Each file stays on one worker (loadfile), as the tests in a file may share a database.
         run: |
           uv run pytest -v \
+          -n "$TEST_WORKERS" --dist loadfile \
+          --durations=25 \
           --doctest-modules \
           --ignore documentation \
           --ignore wsgi.py \
@@ -84,15 +125,14 @@ jobs:
           --ignore flexmeasures/data/migrations \
           --ignore flexmeasures/data/scripts \
           -k "not get_object_or_literal and not get_or_create_model" \
-          --cov=flexmeasures \
-          --cov-branch \
-          --cov-report=lcov
+          ${{ matrix.coverage == 'yes' && '--cov=flexmeasures --cov-branch --cov-report=lcov' || '' }}
       - name: Coveralls
         uses: coverallsapp/github-action@v2
         with:
           fail-on-error: false
         if: ${{ matrix.coverage == 'yes' }}
     env:
+      TEST_WORKERS: 4  # one per core of the runner
       PGHOST: 127.0.0.1
       PGPORT: 5432
       PGUSER: flexmeasures_test
@@ -124,6 +164,7 @@ jobs:
   # as migrations that build or drop indexes CONCURRENTLY fail there.
   test-timescaledb:
     needs: check
+    if: needs.check.outputs.run_tests == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

@@ -22,7 +22,10 @@ from sqlalchemy import delete, select
 from flexmeasures import Sensor, Asset
 from flexmeasures.data import db
 from flexmeasures.data.queries.generic_assets import asset_is_in_subtree
-from flexmeasures.data.schemas.attributes import validate_special_attributes
+from flexmeasures.data.schemas.attributes import (
+    validate_cell_method_fits_resolution,
+    validate_special_attributes,
+)
 from flexmeasures.data.schemas import AssetIdField
 from flexmeasures.data.schemas.sensors import SensorIdField
 from flexmeasures.data.models.generic_assets import GenericAsset
@@ -67,7 +70,11 @@ from flexmeasures.cli.utils import (
     warn_plan_quota_restrictions,
 )
 from flexmeasures.utils.flexmeasures_inflection import pluralize
-from flexmeasures.utils.time_utils import duration_isoformat, typical_length
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    floor_to_event_start,
+    typical_length,
+)
 from flexmeasures.utils.secrets_utils import store_account_secret, store_asset_secret
 
 
@@ -233,7 +240,8 @@ def fm_edit_data():
     type=OrDefault(click.IntRange(1, MAX_DISPATCH_ATTEMPTS)),
     default=None,
     help="How often a runner may try to queue the jobs of one scheduled run, the first try included."
-    " Pass 'default' to go back to the default of 5.",
+    " Pass 'default' to go back to the default of 5."
+    " An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
 )
 @click.option(
     "--dispatch-retry-delay",
@@ -241,7 +249,8 @@ def fm_edit_data():
     type=OrDefault(RetryDelayField()),
     default=None,
     help="How long to wait before trying again to queue a run's jobs, as an ISO 8601 duration, such as PT10M."
-    " Pass 'default' to wait longer after each try again, up to an hour.",
+    " Pass 'default' to wait longer after each try again, up to an hour."
+    " An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
 )
 @click.option(
     "--max-job-retries",
@@ -249,7 +258,7 @@ def fm_edit_data():
     type=OrDefault(click.IntRange(0, MAX_JOB_RETRIES)),
     default=None,
     help="How often a failed job of a scheduled run is queued again, until the automation's next run is due."
-    " Pass 0 or 'default' to stop retrying failed jobs.",
+    " Pass 0 or 'default' to only retry a job that lost its worker, or its connection to the database or Redis, which is retried once or twice in any case.",
 )
 @click.option(
     "--job-retry-delay",
@@ -689,6 +698,16 @@ def edit_attribute(
 
     # Some attributes with special in meaning in FlexMeasures must pass validation
     validate_special_attributes(attribute_key, attribute_value)
+    if attribute_key == "cell-method":
+        for sensor in sensors:
+            if sensor.attributes.get(attribute_key) == attribute_value:
+                continue
+            try:
+                validate_cell_method_fits_resolution(
+                    {attribute_key: attribute_value}, sensor.event_resolution
+                )
+            except ValidationError as e:
+                abort(f"Cannot edit {sensor}: {' '.join(e.messages)}")
 
     # Set attribute
     for account in accounts:
@@ -815,30 +834,109 @@ def _resample_by_cell_method(
     Aborts if that is not possible.
     """
     try:
+        cell_method = sensor.get_attribute("cell-method")
         method = downsampling_method(sensor, posted_unit=sensor.unit)
+        validate_cell_method_fits_resolution(
+            {"cell-method": cell_method}, event_resolution
+        )
     except ValidationError as e:
-        abort("\n".join(e.messages))
-    is_instantaneous = sensor.event_resolution == timedelta(0)
+        abort(
+            f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed. {' '.join(e.messages)}"
+        )
     is_upsampling = typical_length(event_resolution) < typical_length(
         sensor.event_resolution
     )
-    if (is_upsampling and method != "sum") or (is_instantaneous and method == "last"):
-        # Values are repeated, or, for instantaneous sensors, the ones at the start of each new event are kept, which is what the default method does.
+    if is_upsampling and method != "sum":
+        # Values are repeated, which is what the default method does.
         method = "mean"
     if method == "sum":
         # Missing values are not zero
         df = df.dropna(subset=["event_value"])
+    if event_resolution == timedelta(0) and cell_method == "point":
+        # Keep each reading at the start of its event, and do not fill in missing values
+        df = df.copy()
+        df.event_resolution = event_resolution
+        return df
     try:
         df = df.resample_events(event_resolution, method=method)
         # Leave out new events without any recorded data, for which timely-beliefs gives a sum of 0 without a source
         return df[df.index.get_level_values("source").notna()]
     except NotImplementedError:
         if method == "mean":
-            raise
+            if df.event_resolution != timedelta(0):
+                raise
+            abort(
+                f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
+                " The installed version of timely-beliefs does not support this for instantaneous readings"
+                " with several sources (or versions of a source) or recording times for the same event."
+            )
         abort(
             f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
-            f" Its attribute 'cell-method: {sensor.get_attribute('cell-method')}' asks for the {method} of the values in each new event,"
+            f" Its attribute 'cell-method: {cell_method}' asks for the {method} of the values in each new event,"
             f" which the installed version of timely-beliefs does not support for this data."
+        )
+
+
+def _abort_if_window_cuts_through_new_event(
+    sensor: Sensor,
+    event_resolution: timedelta | NominalDuration,
+    window: dict[str, pd.Timestamp],
+):
+    """Abort if resampling to a coarser resolution would give an event that lies only partly within the window.
+
+    Such an event would be based on part of its data, and overlap with the original data that is left alone outside the window.
+
+    :param window: the start and end of the window (NaT if open), by the name of the option that sets it
+    """
+    if typical_length(event_resolution) <= typical_length(sensor.event_resolution):
+        return
+    problems = []
+    for option, time in window.items():
+        if pd.isnull(time):
+            continue
+        time = time.tz_convert(sensor.timezone)
+        event_start = floor_to_event_start(time, event_resolution, sensor.timezone)
+        if event_start != time:
+            event_end = (event_start + event_resolution).tz_convert(sensor.timezone)
+            problems.append(
+                f"{option} {time.isoformat()} falls within a new event. The nearest times that fit are {event_start.isoformat()} and {event_end.isoformat()}."
+            )
+    if problems:
+        abort(
+            f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed. {' '.join(problems)}"
+        )
+
+
+def _abort_if_last_new_event_passes_window(
+    df_resampled: BeliefsDataFrame,
+    sensor: Sensor,
+    event_resolution: timedelta | NominalDuration,
+    event_ends_before: pd.Timestamp,
+):
+    """Abort if resampling to a coarser resolution gave a last event that runs past the end of the window.
+
+    New events are counted from the first recorded one. So even if the window starts and ends with a new event on the clock,
+    a whole number of them may not fit in it, such as weeks in 10 days, or 2 hours in the 23 hours of a day on which the clock changes.
+    """
+    if (
+        df_resampled.empty
+        or pd.isnull(event_ends_before)
+        # A reading at the end of the window belongs to it
+        or sensor.event_resolution == timedelta(0)
+        or typical_length(event_resolution) <= typical_length(sensor.event_resolution)
+    ):
+        return
+    event_starts = df_resampled.index.get_level_values("event_start").tz_convert(
+        sensor.timezone
+    )
+    last_event_end = event_starts.max() + event_resolution
+    if last_event_end > event_ends_before:
+        abort(
+            f"Cannot resample {sensor} to {duration_isoformat(event_resolution)}, so nothing was changed."
+            f" New events are counted from the first recorded one, at {event_starts.min().isoformat()},"
+            f" so the last one would run until {last_event_end.tz_convert(sensor.timezone).isoformat()},"
+            f" which is after --until {event_ends_before.tz_convert(sensor.timezone).isoformat()}."
+            " Choose a window in which a whole number of new events fits."
         )
 
 
@@ -867,13 +965,15 @@ def _resample_by_cell_method(
     "--from",
     "start_str",
     required=False,
-    help="Resample only data from this datetime onwards. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Resample only data from this datetime onwards. Follow up with a timezone-aware datetime in ISO 6801 format."
+    " When going to a coarser resolution, this must be the start of a new event, such as a whole hour for PT1H.",
 )
 @click.option(
     "--until",
     "end_str",
     required=False,
-    help="Resample only data until this datetime. Follow up with a timezone-aware datetime in ISO 6801 format.",
+    help="Resample only data until this datetime. Follow up with a timezone-aware datetime in ISO 6801 format."
+    " When going to a coarser resolution, this must be the end of a new event, such as a whole hour for PT1H.",
 )
 @click.option(
     "--skip-integrity-check",
@@ -893,23 +993,42 @@ def resample_sensor_data(
     """Assign a new event resolution to an existing sensor and resample its data accordingly.
 
     The sensor attribute 'cell-method' decides how: amounts per event, such as a meter's kWh ('sum'), are split or summed,
-    and other values are repeated or averaged, unless it asks for their 'maximum', 'minimum' or 'point' value.
+    and other values are repeated or averaged, unless it asks for their 'maximum' or 'minimum'.
+    Values that stand for an instant ('point') need a resolution of zero, so they cannot be given another one.
+    A sensor from before v1.3.0 that has another resolution can be given one of zero ('PT0M'): each value then stands for the start of its event.
     """
     event_starts_after = pd.Timestamp(start_str)  # note that "" or None becomes NaT
     event_ends_before = pd.Timestamp(end_str)
-    for sensor_id in sensor_ids:
-        sensor = db.session.get(Sensor, sensor_id)
+    sensors = [db.session.get(Sensor, sensor_id) for sensor_id in sensor_ids]
+    # Check all sensors before changing any of them
+    for sensor in sensors:
+        _abort_if_window_cuts_through_new_event(
+            sensor,
+            event_resolution,
+            {"--from": event_starts_after, "--until": event_ends_before},
+        )
+    for sensor in sensors:
         if sensor.event_resolution == event_resolution:
             click.echo(f"{sensor} already has the desired event resolution.")
             continue
         df_original = sensor.search_beliefs(
             most_recent_beliefs_only=False,
+            # All versions of a source are deleted below, so resample them all
+            use_latest_version_per_event=False,
             event_starts_after=event_starts_after,
             event_ends_before=event_ends_before,
         ).sort_values("event_start")
         df_resampled = _resample_by_cell_method(
             df_original, sensor, event_resolution
         ).sort_values("event_start")
+        if event_resolution == timedelta(0) and not pd.isnull(event_ends_before):
+            # The last event also gives a reading for when it ends, which is up to the event that starts there
+            df_resampled = df_resampled[
+                df_resampled.index.get_level_values("event_start") < event_ends_before
+            ]
+        _abort_if_last_new_event_passes_window(
+            df_resampled, sensor, event_resolution, event_ends_before
+        )
         if not skip_integrity_check:
             message = ""
             if typical_length(sensor.event_resolution) < typical_length(
@@ -935,19 +1054,27 @@ def resample_sensor_data(
             f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to {duration_isoformat(event_resolution)} from {duration_isoformat(sensor.event_resolution)}",
         )
 
+        # Delete the original data that was resampled, which are the events that occur at least in part within the window.
+        # This needs the original resolution, so it comes before updating the sensor.
+        query = delete(TimedBelief).filter_by(sensor=sensor)
+        if sensor.event_resolution == timedelta(0):
+            if not pd.isnull(event_starts_after):
+                query = query.filter(TimedBelief.event_start >= event_starts_after)
+            if not pd.isnull(event_ends_before):
+                query = query.filter(TimedBelief.event_start <= event_ends_before)
+        else:
+            if not pd.isnull(event_starts_after):
+                query = query.filter(
+                    event_end(TimedBelief.event_start, sensor) > event_starts_after
+                )
+            if not pd.isnull(event_ends_before):
+                query = query.filter(TimedBelief.event_start < event_ends_before)
+        db.session.execute(query)
+
         # Update sensor
         sensor.event_resolution = event_resolution
         db.session.add(sensor)
 
-        # Update sensor data
-        query = delete(TimedBelief).filter_by(sensor=sensor)
-        if not pd.isnull(event_starts_after):
-            query = query.filter(TimedBelief.event_start >= event_starts_after)
-        if not pd.isnull(event_ends_before):
-            query = query.filter(
-                event_end(TimedBelief.event_start, sensor) <= event_ends_before
-            )
-        db.session.execute(query)
         save_to_db(df_resampled, bulk_save_objects=True)
     db.session.commit()
     click.secho("Successfully resampled sensor data.", **MsgStyle.SUCCESS)
