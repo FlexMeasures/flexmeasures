@@ -438,8 +438,8 @@ def test_a_sequential_schedule_run_records_the_devices_it_could_not_schedule(
     [
         (ValueError("The database is read-only today."), None),
         (
-            UnknownPricesException("Prices unknown for planning window. (sensor 1)"),
-            "There are no prices on sensor 1 for the period to plan.",
+            UnknownPricesException("Prices unknown for planning window."),
+            "There are no prices for the period to plan.",
         ),
     ],
 )

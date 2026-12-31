@@ -27,7 +27,7 @@ def _explain(error: Exception):
     )
 
 
-def test_a_sensor_that_misses_data_is_named(app):
+def test_a_sensor_that_misses_data_is_named(db):
     """The pipeline's own error is explained, whichever role the sensor has in the forecast."""
     from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
 
@@ -56,19 +56,19 @@ def test_a_sensor_that_misses_data_is_named(app):
     )
 
 
-def test_a_price_sensor_without_prices_is_named(app):
+def test_a_price_sensor_without_prices_is_named(db):
     from flexmeasures import Asset, AssetType, Sensor
     from flexmeasures.data.models.planning.utils import ensure_prices_are_not_empty
 
     with pytest.raises(UnknownPricesException) as exc_info:
         market = Asset(name="market", generic_asset_type=AssetType(name="market"))
         prices = Sensor(name="prices", generic_asset=market)
-        prices.id = 12
+        prices.id = 1012
         ensure_prices_are_not_empty(pd.DataFrame(), prices)
 
     assert (
         _explain(exc_info.value).problem
-        == "There are no prices on sensor 12 for the period to plan."
+        == "There are no prices on sensor 1012 for the period to plan."
     )
 
 
@@ -100,6 +100,45 @@ def test_errors_that_users_can_act_on_are_explained(error, problem):
 
     assert explanation.problem == problem
     assert explanation.advice
+
+
+@pytest.mark.parametrize(
+    "permission, plain_words",
+    [("read", "may not read"), ("create-children", "may not save data on")],
+)
+def test_a_missing_permission_is_put_in_plain_words(permission, plain_words):
+    refusal = f"Automation 3 runs as Ann (user 5), who does not have '{permission}' permission on sensor 8."
+
+    assert _explain(RunsRefused(refusal, 3)).problem == (
+        f"Automation 3 runs as Ann (user 5), who {plain_words} sensor 8."
+    )
+
+
+@pytest.mark.parametrize("public", [True, False])
+def test_data_missing_on_a_public_sensor_is_up_to_the_host(
+    db, setup_accounts, public: bool
+):
+    """Only the host can add data to a public sensor, such as one with day-ahead prices."""
+    from flexmeasures import Asset, AssetType, Sensor
+
+    asset = Asset(
+        name=f"market (public: {public})",
+        generic_asset_type=AssetType(name=f"market (public: {public})"),
+        owner=None if public else setup_accounts["Prosumer"],
+    )
+    sensor = Sensor(name="prices", generic_asset=asset)
+    db.session.add(sensor)
+    db.session.flush()
+
+    for error in (
+        UnknownPricesException(
+            f"Prices unknown for planning window. (sensor {sensor.id})"
+        ),
+        NotEnoughDataException(
+            f"Sensor prices (ID: {sensor.id})_FR-0 has 80.0% missing values which exceeds the allowed threshold of 50.0%"
+        ),
+    ):
+        assert (_explain(error) is None) == public
 
 
 def test_other_errors_are_not_explained():

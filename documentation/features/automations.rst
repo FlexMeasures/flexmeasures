@@ -626,13 +626,13 @@ Automations on public assets belong to no organisation, so they only appear in y
 
 Users only hear about failures they can do something about, and read in plain words what is wrong and what they can do:
 
-- a sensor misses too much data to forecast with, or there is too little historical data,
+- a sensor misses more data than the forecaster's ``missing-threshold`` allows (by default, any gap is filled in, so the forecast does not fail), or there is too little historical data,
 - there are no prices for the period to schedule,
 - no schedule can meet the limits that are set for the devices and the site,
 - the user whom the automation runs as is inactive, or has no access to the asset or a sensor.
 
 All other failures are left to you as the host, and only appear in your digest:
-those of the platform (such as a lost database connection or a worker that disappeared), runs that are stuck, whose jobs no worker started or that were not dispatched, and errors FlexMeasures has no explanation for.
+those of the platform (such as a lost database connection or a worker that disappeared), data missing on a public sensor (such as day-ahead prices, which only you can add), runs that are stuck, whose jobs no worker started or that were not dispatched, and errors FlexMeasures has no explanation for.
 A user with no failures they can do something about gets no email.
 
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
