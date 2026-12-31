@@ -290,9 +290,8 @@ class BasePipeline:
         self.save_belief_time = (
             save_belief_time  # non floored belief time to save forecasts with
         )
-        self.beliefs_before = (
-            beliefs_before  # restrict input data to beliefs recorded before this time
-        )
+        # Restrict the first viewpoint's input data to beliefs recorded before this time, which moves along with each later viewpoint.
+        self.beliefs_before = beliefs_before
         # Up to when the first viewpoint may read beliefs about its regressors, which defaults to where its target's history ends.
         # The two differ if the target lags behind, as a meter that reports late does.
         self.regressors_known_until = regressors_known_until
@@ -407,6 +406,7 @@ class BasePipeline:
         self,
         sensor_names: list[str],
         sensors: list[Sensor | SensorReference],
+        beliefs_before: datetime | None = None,
     ) -> tuple[list[tuple], dict[tuple, pd.DataFrame]]:
         """Load the beliefs each pipeline entry needs, querying each distinct search only once.
 
@@ -416,8 +416,11 @@ class BasePipeline:
 
         :param sensor_names:    Column name per entry, in the order the entries are loaded.
         :param sensors:         Sensor or sensor reference per entry, in the same order.
+        :param beliefs_before:  Only load beliefs recorded by this time. Defaults to the pipeline's own limit, if it has one.
         :returns:               The entries as (name, sensor or sensor reference, search key) tuples, and the loaded beliefs per search key.
         """
+        if beliefs_before is None:
+            beliefs_before = self.beliefs_before
         entries = []
         searches: dict[tuple, dict] = {}
         for name, regressor_or_sensor in zip(sensor_names, sensors):
@@ -446,7 +449,7 @@ class BasePipeline:
                 event_starts_after=sensor_event_starts_after,
                 event_ends_before=sensor_event_ends_before,
                 most_recent_beliefs_only=most_recent_beliefs_only,
-                beliefs_before=self.beliefs_before,
+                beliefs_before=beliefs_before,
                 source_filters=source_filters,
             )
             search_key = _belief_search_key(search)
@@ -495,10 +498,14 @@ class BasePipeline:
         )
         return entries, beliefs_per_search
 
-    def load_data_all_beliefs(self) -> pd.DataFrame:
+    def load_data_all_beliefs(
+        self, beliefs_before: datetime | None = None
+    ) -> pd.DataFrame:
         """
         This function fetches data for each sensor.
         If a sensor is listed as a future regressor, it fetches all available beliefs (including forecasts).
+
+        :param beliefs_before:  Only load beliefs recorded by this time. Defaults to the pipeline's own limit, if it has one.
 
         Returns:
         - pd.DataFrame: A DataFrame containing all the data from each sensor.
@@ -516,7 +523,7 @@ class BasePipeline:
         sensor_names = self.future_regressors + self.past_regressors + [self.target]
         sensors = self.future + self.past + [self.target_sensor]
         entries, beliefs_per_search = self._search_beliefs_per_entry(
-            sensor_names, sensors
+            sensor_names, sensors, beliefs_before
         )
         for name, regressor_or_sensor, search_key in entries:
             sensor, _ = _sensor_and_source_filters(regressor_or_sensor)
@@ -785,8 +792,38 @@ class BasePipeline:
         -----
         The detailed semantics of how past/future covariates and targets
         are constructed for each split are documented in `_generate_splits`.
+
+        The given data is what the first split may use.
+        If the pipeline was told to use only beliefs recorded before some time, that time moves along with each later split,
+        whose data is therefore loaded anew: a value corrected later on may differ from one split to the next.
         """
         logging.debug("Splitting data target and covariates.")
+        is_autoregressive = not (self.past or self.future or self.annotation_regressors)
+
+        def _select_inputs(
+            data: pd.DataFrame,
+        ) -> tuple[pd.DataFrame | None, pd.DataFrame | None, pd.DataFrame]:
+            """Select the past regressors, the future regressors and the target from the loaded data."""
+            y = data[["event_start", "belief_time", self.target]].copy()
+            if is_autoregressive:
+                return None, None, y
+            X_past_regressors_df = (
+                self._regressor_frame(data, self.past_regressors)
+                if self.past_regressors
+                else None
+            )
+            X_future_regressors_df = (
+                self._regressor_frame(
+                    data, self.future_regressors, self.annotation_regressor_names
+                )
+                if self.future or self.annotation_regressors
+                else None
+            )
+            return (
+                X_past_regressors_df,
+                X_future_regressors_df,
+                y.dropna().reset_index(drop=True),
+            )
 
         def _generate_splits(
             X_past_regressors_df: pd.DataFrame | None,
@@ -917,11 +954,14 @@ class BasePipeline:
                     self.save_belief_time, utc=True
                 ).tz_localize(None)
 
-            y_clean = (
-                y.drop(columns=["belief_time"])
-                .sort_values("event_start")
-                .reset_index(drop=True)
-            )
+            def _without_belief_times(y_: pd.DataFrame) -> pd.DataFrame:
+                return (
+                    y_.drop(columns=["belief_time"])
+                    .sort_values("event_start")
+                    .reset_index(drop=True)
+                )
+
+            y_clean = _without_belief_times(y)
 
             # Helper function: fast closed-interval slice by event_start
             def _slice_closed(
@@ -1114,6 +1154,14 @@ class BasePipeline:
                     seconds=index_offset * target_sensor_resolution.total_seconds()
                 )
                 belief_time = first_belief_time + delta
+                if self.beliefs_before is not None and index_offset > 0:
+                    # Let this viewpoint use what was recorded since the previous one
+                    X_past_regressors_df, X_future_regressors_df, y = _select_inputs(
+                        self.load_data_all_beliefs(
+                            beliefs_before=pd.Timestamp(self.beliefs_before) + delta
+                        )
+                    )
+                    y_clean = _without_belief_times(y)
 
                 # Update the save belief time for the next forecasting cycle:
                 # - if no self.save_belief_time date exists, set the current belief_time
@@ -1256,44 +1304,15 @@ class BasePipeline:
                 belief_timestamps_list,
             )
 
-        # Autoregressive-only case
-        if not self.past and not self.future and not self.annotation_regressors:
+        if is_autoregressive:
             logging.info("Using autoregressive forecasting.")
-
-            y = df[["event_start", "belief_time", self.target]].copy()
-
-            _, _, target_list, belief_timestamps_list = _generate_splits(None, None, y)
-
-            logging.debug("Data split successfully with autoregressive lags.")
-            return None, None, target_list, belief_timestamps_list
-
-        # With regressors
-        X_past_regressors_df = (
-            self._regressor_frame(df, self.past_regressors)
-            if self.past_regressors
-            else None
-        )
-        X_future_regressors_df = (
-            self._regressor_frame(
-                df, self.future_regressors, self.annotation_regressor_names
-            )
-            if self.future != [] or self.annotation_regressors
-            else None
-        )
-
-        y = (
-            df[["event_start", "belief_time", self.target]]
-            .dropna()
-            .reset_index(drop=True)
-            .copy()
-        )
 
         (
             past_covariates_list,
             future_covariates_list,
             target_list,
             belief_timestamps_list,
-        ) = _generate_splits(X_past_regressors_df, X_future_regressors_df, y)
+        ) = _generate_splits(*_select_inputs(df))
 
         return (
             past_covariates_list,
