@@ -260,6 +260,13 @@ and on the side of the import:
 
 .. note:: Restoring into a database with the structure of FlexMeasures 1.1.0 up to 1.3.0 (not included) loses all time series data (beliefs): ``pg_restore`` then says that ``relation "sensor_data_source" does not exist``.
           The dump itself is complete, so you can still restore it with a newer version, after ``flexmeasures db-ops reset``.
+          If you go back to one of these versions, and so cannot use a newer one, let a superuser of the database server restore the dump with the triggers off, after ``flexmeasures db-ops reset``:
+
+          .. code-block:: bash
+
+             $ pg_restore --disable-triggers -U <SUPERUSER> -d <DATABASE NAME> <DATABASE DUMP FILENAME>
+
+          Use a dump that was made with the version you go back to. You can ignore an error about a duplicate key in ``alembic_version``, but no other error.
 
 .. note:: To make sure passwords will be decrypted correctly when you authenticate, set the same SECURITY_PASSWORD_SALT value in your config as the one that was in use when the dumped passwords were encrypted! 
 
