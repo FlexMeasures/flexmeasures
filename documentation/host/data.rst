@@ -272,8 +272,10 @@ Start from a new, empty database (with the extensions from above), rather than w
    $ flexmeasures db-ops restore <DATABASE DUMP FILENAME>
    $ flexmeasures db upgrade
 
-.. note:: If you run FlexMeasures 1.1 or 1.2, ``flexmeasures db-ops restore`` loses all time series data (beliefs): it then says that ``relation "sensor_data_source" does not exist``.
-          The dump itself is complete. To restore it with one of these versions, use a dump that was made with that same version, and run this between ``flexmeasures db-ops reset`` and ``flexmeasures db-ops restore``, as the database user of FlexMeasures:
+.. note:: Restoring into a database whose tables were made with FlexMeasures 1.1.0 to 1.1.6, or 1.2.0 to 1.2.2, loses all time series data (beliefs): ``flexmeasures db-ops restore`` then says that ``relation "sensor_data_source" does not exist``.
+          The dump itself is complete, so you can restore it again.
+          With a newer 1.1 or 1.2 version, do not skip ``flexmeasures db-ops reset`` before that: it is what corrects an existing database (from 1.3.0, ``flexmeasures db upgrade`` does so, too).
+          To restore with one of the versions above, use a dump that was made with that same version, and run this between ``flexmeasures db-ops reset`` and ``flexmeasures db-ops restore``, as the database user of FlexMeasures:
 
           .. code-block:: bash
 
