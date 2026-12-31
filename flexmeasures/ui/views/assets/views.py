@@ -12,7 +12,11 @@ from pytz import all_timezones
 
 from flexmeasures.data import db
 from flexmeasures.data.automations import get_automation_types
-from flexmeasures.data.services.automations import user_administers_automations
+from flexmeasures.data.services.automations import (
+    retries_failed_jobs,
+    types_retrying_dispatch,
+    user_administers_automations,
+)
 from flexmeasures.auth.policy import check_access
 from flexmeasures.auth.error_handling import unauthorized_handler
 from flexmeasures.data.schemas import StartEndTimeSchema
@@ -56,6 +60,7 @@ from flexmeasures.ui.views.assets.utils import (
 )
 from flexmeasures.ui.utils.breadcrumb_utils import (
     ANOTHER_ORGANISATION,
+    get_breadcrumb_info,
     viewer_may_read,
 )
 from flexmeasures.data.services.sensors import (
@@ -100,6 +105,14 @@ def _account_and_parent_for_new_asset(
             # A parent in another account than the given one is fine, if the user may place assets there
             check_parent_asset_access(parent_asset, account.id)
     return account, parent_asset, None
+
+
+def _breadcrumb_for_new_asset(
+    account: Account | None, parent_asset: GenericAsset | None
+) -> dict | None:
+    """Say where a new asset will belong: under its parent asset, or else its account, if either is known already."""
+    entity = parent_asset or account
+    return get_breadcrumb_info(entity) if entity is not None else None
 
 
 def child_asset_row(asset: GenericAsset) -> dict:
@@ -164,6 +177,7 @@ class AssetCrudUI(FlaskView):
             assets=assets,
             msg=msg,
             user_can_create_assets=user_can_create_assets(),
+            breadcrumb_info=get_breadcrumb_info(account) if account else None,
         )
 
     @login_required
@@ -218,6 +232,7 @@ class AssetCrudUI(FlaskView):
                 parent_asset_id=parent_asset_id,
                 account=account,
                 asset_types=asset_types,
+                breadcrumb_info=_breadcrumb_for_new_asset(account, parent_asset),
             )
 
         # otherwise, redirect to the default asset view
@@ -375,6 +390,11 @@ class AssetCrudUI(FlaskView):
             available_timezones=all_timezones,
             automation_types=automation_types,
             always_shown_automation_types=always_shown_automation_types,
+            # The forms only offer the retry settings that the chosen type takes.
+            automation_types_retrying_jobs=[
+                type_id for type_id in registered_types if retries_failed_jobs(type_id)
+            ],
+            automation_types_retrying_dispatch=types_retrying_dispatch(),
             automation_types_shown_at_first=automation_types_shown_at_first,
             automation_counts_at_first=automation_counts_at_first,
             automation_type_open_at_first=automation_type_open_at_first,
@@ -456,6 +476,14 @@ class AssetCrudUI(FlaskView):
             if asset is None:
                 # Display the errors
                 bounding_box = get_bounding_box_of_assets(user=current_user)
+                parent_asset_id = str(asset_form.parent_asset_id.data or "")
+                parent_asset = (
+                    db.session.get(GenericAsset, int(parent_asset_id))
+                    if parent_asset_id.isdigit()
+                    else None
+                )
+                if parent_asset is not None and not viewer_may_read(parent_asset):
+                    parent_asset = None
                 return render_flexmeasures_template(
                     "assets/asset_new.html",
                     asset_form=asset_form,
@@ -463,6 +491,7 @@ class AssetCrudUI(FlaskView):
                     parent_asset_id=asset_form.parent_asset_id.data or "",
                     bounding_box=bounding_box,
                     mapboxAccessToken=current_app.config.get("MAPBOX_ACCESS_TOKEN", ""),
+                    breadcrumb_info=_breadcrumb_for_new_asset(account, parent_asset),
                 )
 
         else:

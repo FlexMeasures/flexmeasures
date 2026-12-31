@@ -95,6 +95,7 @@ from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.planning.utils import evaluate_curve
 from flexmeasures.data.queries.utils import id_prefix_filter, simplify_index
 from flexmeasures.data.schemas.annotations import AnnotationSchema
+from flexmeasures.data.schemas.attributes import validate_cell_method_fits_resolution
 from flexmeasures.data.schemas.sensors import (  # noqa F401
     SensorReference,
     SensorSchema,
@@ -740,7 +741,8 @@ def update_sensor(sensor: Sensor, sensor_data: dict):
 
     Does not commit the session.
 
-    :raises FMValidationError: if the timezone would change while the sensor holds data per calendar day, month or year.
+    :raises FMValidationError: if the timezone would change while the sensor holds data per calendar day, month or year,
+                               or if the cell method or resolution would change into ``cell-method: point`` with a resolution other than zero.
     """
     timezone = sensor_data.get("timezone", sensor.timezone)
     if timezone != sensor.timezone and timezone_is_fixed(sensor):
@@ -754,6 +756,17 @@ def update_sensor(sensor: Sensor, sensor_data: dict):
                 }
             }
         )
+
+    event_resolution = sensor_data.get("event_resolution", sensor.event_resolution)
+    attributes = sensor_data.get("attributes", sensor.attributes)
+    if event_resolution != sensor.event_resolution or (attributes or {}).get(
+        "cell-method"
+    ) != sensor.attributes.get("cell-method"):
+        try:
+            validate_cell_method_fits_resolution(attributes, event_resolution)
+        except ValidationError as e:
+            field = "attributes" if "attributes" in sensor_data else "event_resolution"
+            raise FMValidationError({"json": {field: e.messages}})
 
     audit_log_data = list()
     attribute_changes = list()

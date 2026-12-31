@@ -355,7 +355,10 @@ def get_most_recent_clocktime_window(
 
 
 def get_first_day_of_next_month() -> datetime:
-    return (datetime.now().replace(day=1) + timedelta(days=32)).replace(day=1)
+    """The first day of the next month in UTC, at the current time of day."""
+    return (datetime.now(timezone.utc).replace(day=1) + timedelta(days=32)).replace(
+        day=1
+    )
 
 
 def timedelta_to_pandas_freq_str(resolution: timedelta) -> str:
@@ -470,7 +473,7 @@ def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
     and a day that begins in a DST gap begins when the gap ends.
     """
     if dt.tz is None:
-        return dt.floor(freq)
+        return dt.floor(freq)  # time-code-ok: this timestamp has no timezone
     return (
         dt.tz_localize(None)
         .floor(freq)
