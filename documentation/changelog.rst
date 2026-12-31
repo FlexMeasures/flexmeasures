@@ -92,6 +92,7 @@ Bugfixes
 * Creating a sensor, or triggering a schedule or forecasts, with a request body that is not a JSON object, and uploading sensor data without a file, is refused with a message on what is wrong, rather than failing with a server error; a test now sends malformed request bodies to every API endpoint, so that new endpoints are covered, too; deleting the data or annotations of a sensor through the API with filters that cannot be read (such as broken JSON, or JSON sent without its content type) is refused, too, rather than deleting everything [see `PR #3162 <https://www.github.com/FlexMeasures/flexmeasures/pull/3162>`_]
 * Revoking a connector while it checks in no longer tells the connector that its user was deactivated rather than that it was revoked [see `PR #3138 <https://www.github.com/FlexMeasures/flexmeasures/pull/3138>`_]
 * ``flexmeasures roles add`` and ``flexmeasures roles remove`` also work for inactive users, where adding a role used to report success without adding it [see `PR #3166 <https://www.github.com/FlexMeasures/flexmeasures/pull/3166>`_]
+* The audit log also records changes to a user that a host makes with the CLI: activating or deactivating the user, adding or removing a role, and resetting the user's access; password changes and resets now also show up in the audit log of the user's organisation [see `PR #3167 <https://www.github.com/FlexMeasures/flexmeasures/pull/3167>`_]
 
 
 v1.2.2 | December 29, 2026
