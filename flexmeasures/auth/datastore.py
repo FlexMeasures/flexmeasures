@@ -23,7 +23,7 @@ class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
         from flexmeasures.data.services.users import create_user_audit_log
 
         if user.id is None:
-            # The user is still being created, which gets an audit record of its own.
+            # The user is still being created, so this is no change to an existing user.
             return
         self.put(create_user_audit_log(event, user))
 
@@ -70,6 +70,10 @@ class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
                 user, "Active status changed from 'True' to 'False'."
             )
         return changed
+
+    def toggle_active(self, user) -> bool:
+        """Activate an inactive user or deactivate an active one, and record it in the audit log. Always returns True."""
+        return self.deactivate_user(user) if user.active else self.activate_user(user)
 
     def reset_user_access(self, user) -> None:
         """Reset the user's sessions, tokens and two-factor secrets, and record it in the audit log."""

@@ -98,3 +98,40 @@ def test_changes_are_recorded_in_audit_log(
     if command != "users reset_access":
         run(app, *command.split(), EMAIL, *args)
         assert len(audit_records()) == len(records_before) + 1
+
+
+def test_password_change_is_recorded_in_audit_log(
+    app, fresh_db, setup_roles_users_fresh_db
+):
+    """Changing a password leaves one record, for the user and their organisation."""
+    user = find_user_by_email(EMAIL)
+    user_id, account_id = user.id, user.account_id
+    event = f"Password changed for user {user.username}"
+
+    assert run(app, "users", "change_password", EMAIL, "--password", "a-new-Passw0rd")
+    record = fresh_db.session.scalars(select(AuditLog).filter_by(event=event)).one()
+    assert record.affected_user_id == user_id
+    assert record.affected_account_id == account_id
+
+
+def test_toggling_active_status_is_recorded_in_audit_log(
+    app, fresh_db, setup_roles_users_fresh_db
+):
+    """Plugins can also change the active status with ``toggle_active``."""
+    user = find_user_by_email(EMAIL)
+    for _ in range(2):
+        app.security.datastore.toggle_active(user)
+    fresh_db.session.commit()
+    assert user.active
+    events = fresh_db.session.scalars(
+        select(AuditLog.event)
+        .filter(
+            AuditLog.affected_user_id == user.id,
+            AuditLog.event.contains("Active status"),
+        )
+        .order_by(AuditLog.id)
+    ).all()
+    assert [event.split("): ", 1)[1] for event in events] == [
+        "Active status changed from 'True' to 'False'.",
+        "Active status changed from 'False' to 'True'.",
+    ]
