@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from flask import current_app
@@ -60,6 +61,20 @@ def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsData
                 level="event_start",
             )  # we only look at the event_start index level and sum up duplicates that level
     return data_as_bdf
+
+
+def sum_events(
+    bdf: tb.BeliefsDataFrame, event_resolution: timedelta | tb.NominalDuration
+) -> tb.BeliefsDataFrame:
+    """Resample changes over the interval (such as kWh) to another resolution, keeping only the most recent belief per event.
+
+    Missing values are not zero: they are skipped, and new events without any value are left out.
+    """
+    bdf = bdf.dropna(subset=["event_value"]).resample_events(
+        event_resolution, method="sum", keep_only_most_recent_belief=True
+    )
+    # For a new event without any data, timely-beliefs gives a sum of 0 without a source
+    return bdf[bdf.index.get_level_values("source").notna()]
 
 
 def drop_unchanged_beliefs(bdf: tb.BeliefsDataFrame) -> tb.BeliefsDataFrame:

@@ -32,7 +32,9 @@ A single forecasting cycle consists of the following steps:
 
 1. **Training**: Fit the model on a historical window defined by ``train-start`` and ``train-end``.
 2. **Prediction**: Produce forecasts for a time window defined by ``predict-start`` and ``predict-end``.
-3. **Repeat**: Extend the training window and move the prediction window forward, both by ``forecast-frequency``.
+3. **Repeat**: Extend the training window and move the prediction window forward, both by ``retrain-frequency``.
+
+Within a cycle, the trained model makes a new forecast every ``forecast-frequency``, so ``retrain-frequency`` is rounded up to a whole number of forecasts.
 
 Cycles repeat until ``predict-end`` reaches the global ``to-date``.
 This way, forecasts can cover long ranges while still being based on updated training data in each cycle.
@@ -54,7 +56,8 @@ The main CLI parameters that control this process are:
 - ``from-date``: Defines the first ``predict-start``.
 - ``to-date``: The global cutoff point. Training and prediction cycles continue until the ``predict-end`` reaches this date.
 - ``max-forecast-horizon``: The maximum length of a forecast into the future.
-- ``forecast-frequency``: Determines the number of prediction cycles within the forecast period (e.g. daily, hourly).
+- ``forecast-frequency``: Determines how often a new forecast is made within the forecast period (e.g. daily, hourly).
+- ``retrain-frequency``: Determines how often the model is trained again within the forecast period, and so the number of cycles.
 - ``train-period``: Define a window of historical data to use for training.
 
 Note that:
@@ -124,7 +127,7 @@ Bounding runs after missing values are filled, so a value interpolated across a 
 
 These three fields belong to the sensor reference itself, rather than to forecasting, so a flex-model or flex-context reference takes them too, and the scheduler cleans what it reads in the same way: see :ref:`cleaning_referenced_data`. How data is referenced, cleaned and bounded across forecasting, scheduling and reporting is described in :ref:`data_pipelining`.
 
-.. [#interpolation] Filling first also means that an out-of-range reading is used to interpolate its neighbours before it is itself corrected. Given readings of ``10``, ``-9999``, a gap, and ``14`` with ``lower: 0``, the gap interpolates from ``-9999`` and is then clipped to ``0``, rather than filling to roughly ``12``. Where readings are wrong rather than merely out of range, correcting them at the source is still the better fix.
+.. [#interpolation] Filling first also means that an out-of-range reading is used to interpolate its neighbours before it is itself corrected. Given readings of ``10``, ``-9999``, a gap, and ``14`` with ``lower: 0``, the gap interpolates from ``-9999`` and is then clipped to ``0``, rather than filling to roughly ``12``. If the sensor asks for a smooth curve (see :ref:`forecasting_regressors`), such a reading also bends the curve of the readings next to it, which keep their averages. Where readings are wrong rather than merely out of range, correcting them at the source is still the better fix.
 
 Forecasting via the UI
 -----------------------
@@ -157,6 +160,7 @@ Technical specs
 -----------------
 
 In a nutshell, FlexMeasures uses a LightGBM regression model (``darts.models.LightGBMModel``) as its base model to forecast future values.
+Plugins can add other models, which the ``model`` field of the forecaster config then chooses (see :ref:`plugin_forecasting_models`).
 
 Note that the most important factor is often the features provided to the model ― lagged values (e.g., the value at the same time yesterday) and regressors (e.g., wind speed prediction to forecast wind power production).  
 Most assets have yearly seasonality (e.g. wind, solar) and therefore forecasts benefit from at least two years of historical data.
@@ -196,6 +200,8 @@ Unlike previous rolling forecasts, where each prediction covers the same relativ
 - Predictions are made for multiple future horizons from that point.
 - Periodic retraining ensures forecasts remain accurate.
 
+.. _forecasting_regressors:
+
 Regressors
 -------------
 
@@ -204,6 +210,15 @@ If you want to take regressors into account, in addition to merely past measurem
 - past regressors : sensors that only have realizations (historical data).
 - future regressors : sensors that only have forecasts (e.g. weather forecasts).
 - regressors : sensors that have both historical data and forecasts (e.g. weather forecasts).
+
+A regressor may have a coarser resolution than the sensor being forecast: each of its readings then holds for the whole time it covers, so a daily value applies to every quarter-hour of its day.
+Readings of an instantaneous sensor (one with a resolution of zero) are interpolated instead.
+This suits values that were measured or predicted for a moment, such as the temperature at the start of each hour, better than an hourly resolution does.
+
+Holding suits signals that move in steps, such as prices, tariffs and weekend flags.
+For averages of a signal that changes gradually, such as the hourly average wind speed, set the attribute ``interpolate`` to ``monotone`` on the regressor's sensor.
+The forecaster then sees a smooth curve, which preserves the average of each reading and stays within the range of the readings.
+This applies to sensors whose ``cell-method`` is ``mean`` (the default, see :ref:`how data is resampled <cell_method>`), and does not change the recorded data.
 
 Including regressors can significantly improve forecasting accuracy, especially when they are highly correlated with the target variable. For example, using irradiation forecasts as regressors can substantially improve solar production predictions.
 In `this weather forecast plugin <https://github.com/flexmeasures/flexmeasures-weather>`_, we enable you to collect regressor data for ``["temperature", "wind speed", "cloud cover", "irradiance"]``, at a location you select.

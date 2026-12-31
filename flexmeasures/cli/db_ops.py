@@ -61,6 +61,7 @@ def dump():
     db_host_and_db_name = db_uri.split("@")[-1]
     click.echo(f"Backing up {db_host_and_db_name} database")
     db_name = db_host_and_db_name.split("/")[-1]
+    # time-code-ok: names a file for whoever makes the dump, by the clock of their own machine
     time_of_saving = datetime.now().strftime("%F-%H%M")
     dump_filename = f"pgbackup_{db_name}_{time_of_saving}.dump"
     # An argument list rather than a shell command, so that no character in the URI (e.g. in a password) can break it.

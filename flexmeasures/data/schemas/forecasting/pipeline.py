@@ -35,6 +35,11 @@ from flexmeasures.data.schemas.times import (
     DurationField,
     PlanningDurationField,
 )
+from flexmeasures.data.models.forecasting.custom_models import (
+    DEFAULT_MODEL,
+    MODEL_REGISTRY,
+    unknown_model_message,
+)
 from flexmeasures.data.models.forecasting.utils import floor_to_resolution
 from flexmeasures.utils.bound_utils import bound_validation_errors
 from flexmeasures.data.schemas.account import AccountIdField
@@ -151,6 +156,15 @@ def _refuse_too_many_leaves(model_params: dict) -> list[str]:
     ]
 
 
+def validate_model_name(name: str) -> None:
+    """Refuse a model that is not registered.
+
+    The registry is read when validating rather than when the schema is defined, so that models registered later (e.g. by plugins) count.
+    """
+    if name not in MODEL_REGISTRY:
+        raise ValidationError(unknown_model_message(name))
+
+
 def validate_model_params_from_api(model_params) -> None:
     """Refuse model params from the API other than bounded numeric tuning knobs (see API_MODEL_PARAM_BOUNDS).
 
@@ -184,7 +198,14 @@ def validate_model_params_from_api(model_params) -> None:
 
 class TrainPredictPipelineConfigSchema(Schema):
 
-    model = fields.String(load_default="CustomLGBM")
+    model = fields.String(
+        load_default=DEFAULT_MODEL,
+        validate=validate_model_name,
+        metadata={
+            "description": "Which model to train and forecast with. Defaults to 'CustomLGBM' (LightGBM).",
+            "example": "CustomLGBM",
+        },
+    )
     future_regressors = fields.List(
         ForecastInputField(),
         data_key="future-regressors",
@@ -817,7 +838,7 @@ class ForecasterParametersSchema(Schema):
                 predict_period,
             )
 
-        predict_period_in_hours = int(predict_period.total_seconds() / 3600)
+        predict_period_in_hours = predict_period / timedelta(hours=1)
 
         if data.get("sensor_to_save") is None:
             # Forecasts are recorded on a sensor, never on a source-filtered view of one,

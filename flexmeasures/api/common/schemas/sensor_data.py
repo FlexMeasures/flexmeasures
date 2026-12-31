@@ -40,7 +40,7 @@ from flexmeasures.data.schemas.times import (
     validate_storable_belief_time,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.data.services.time_series import simplify_index
+from flexmeasures.data.services.time_series import simplify_index, sum_events
 from flexmeasures.utils.recurrence import (
     RecurrenceError,
     RecurrenceReport,
@@ -50,6 +50,7 @@ from flexmeasures.utils.time_utils import (
     decide_resolution,
     duration_isoformat,
     floor_to_event_start,
+    floor_to_resolution,
     server_now,
     to_calendar_offset,
     typical_length,
@@ -497,7 +498,9 @@ def _aggregate_events(
             lambda start: floor_to_event_start(start, resolution, bdf.sensor.timezone)
         )
     else:
-        df["event_start"] = df["event_start"].dt.floor(resolution)
+        df["event_start"] = floor_to_resolution(
+            pd.DatetimeIndex(df["event_start"]), resolution
+        )
     df = (
         df.groupby(["event_start", "source", "cumulative_probability"], sort=True)
         .agg(belief_time=("belief_time", "max"), event_value=("event_value", method))
@@ -849,6 +852,8 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         :param method: how to aggregate the values (see `downsampling_method`): ``sum`` for changes over the interval
                        (1 kWh in each quarter-hour is 4 kWh in the hour), ``mean`` for levels, flows and prices,
                        ``max`` or ``min`` for bounds, or ``last`` for instants
+
+        Missing values are skipped, and an event with only missing values is not recorded.
         """
         if required_resolution == timedelta(hours=0):
             return bdf
@@ -859,14 +864,17 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
                 # Posted with a horizon, each value has its own belief time; aggregating them needs one belief per event.
                 bdf = bdf.convert_index_from_belief_horizon_to_time()
             if method == "sum":
-                bdf = bdf.resample_events(
-                    required_resolution, method="sum", keep_only_most_recent_belief=True
-                )
+                bdf = sum_events(bdf, required_resolution)
             elif method == "mean":
                 bdf = bdf.resample_events(
                     required_resolution, keep_only_most_recent_belief=from_horizon
                 )
             else:
+                if method == "last":
+                    current_app.logger.warning(
+                        f"Sensor {getattr(bdf.sensor, 'id', '')} has 'cell-method: point' and a resolution other than zero, which is no longer allowed for new sensors."
+                        " Of the values posted for each event, only the last one is saved."
+                    )
                 bdf = _aggregate_events(bdf, required_resolution, method)
         return bdf
 
@@ -931,6 +939,7 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         ):
             return floor_to_event_start(start, sensor.event_resolution, sensor.timezone)
         elif frequency := sensor.get_attribute("frequency"):
+            # time-code-ok: the start of posted data has a fixed UTC offset, for which no hour occurs twice
             return pd.Timestamp(start).round(frequency)
         return start
 
