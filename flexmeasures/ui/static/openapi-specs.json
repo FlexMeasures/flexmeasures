@@ -318,7 +318,7 @@
     "/api/v3_0/sensors/{id}/data": {
       "delete": {
         "summary": "Delete sensor data",
-        "description": "This endpoint deletes data for a sensor. Optionally, filter by source, start time and/or until time. A missing source means all sources are deleted.\n",
+        "description": "This endpoint deletes data for a sensor. Optionally, filter by source, start time and/or until time. A missing source means all sources are deleted. Without a request body, all data of the sensor is deleted.\n",
         "security": [
           {
             "ApiKeyAuth": []

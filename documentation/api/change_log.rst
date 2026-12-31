@@ -5,6 +5,11 @@ API change log
 
 .. note:: The FlexMeasures API follows its own versioning scheme. This is also reflected in the URL (e.g. `/api/v3_0`), allowing developers to upgrade at their own pace.
 
+v3.0-33 (FlexMeasures v1.0.7) | January xx, 2027
+""""""""""""""""""""""""""""""""""""""""""""""""
+
+- ``DELETE /api/v3_0/sensors/<id>/data`` refuses a request body that it cannot read as filters, with a 400 if it is broken JSON, and with a 422 if it is not a JSON object or is sent without ``Content-Type: application/json``. It also refuses query parameters in the URL (such as ``?start=...``) with a 422, as filters belong in the request body. It used to ignore all of these, and so delete everything. Without any filters (no request body, or ``{}``), it still deletes everything [see `PR #3162 <https://www.github.com/FlexMeasures/flexmeasures/pull/3162>`_].
+
 v3.0-33 (FlexMeasures v1.0.6) | January xx, 2027
 """"""""""""""""""""""""""""""""""""""""""""""""
 

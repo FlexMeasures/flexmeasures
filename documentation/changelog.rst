@@ -12,6 +12,7 @@ Bugfixes
 * ``flexmeasures delete beliefs`` says which data sources and period it deletes beliefs of, rather than suggesting that a sensor lost all its data, and with ``--end`` it keeps the events still going on at that time, some of which it used to delete without counting them [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_]
 * ``flexmeasures delete beliefs --asset`` deletes the beliefs of child assets only if ``--offspring`` is given, where it used to delete them anyway, so add ``--offspring`` to any script that relies on that [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_]
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of saving a loop in the asset tree [see `PR #3127 <https://www.github.com/FlexMeasures/flexmeasures/pull/3127>`_]
+* Deleting the data of a sensor through the API with filters that cannot be read (such as broken JSON, or JSON sent without its content type), or with filters in the URL, is refused with a message on how to send them, rather than deleting everything [see `PR #3162 <https://www.github.com/FlexMeasures/flexmeasures/pull/3162>`_]
 
 
 v1.0.6 | December 29, 2026
