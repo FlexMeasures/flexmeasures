@@ -11,6 +11,22 @@ from flexmeasures.data.models.user import User
 
 
 class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
+    """The user datastore of the app, which Flask-Security's CLI commands (``users`` and ``roles``) use, too.
+
+    Changes to a user's roles, active status or access made through this datastore are recorded in the audit log.
+    The API endpoints do not make these changes through this datastore, and write their own audit records.
+    """
+
+    def _add_audit_record(self, user, event: str):
+        """Record a change in the audit log of the user and their organisation, leaving the commit to the caller."""
+        # Imported here, as the models these services use depend on the auth package.
+        from flexmeasures.data.services.users import create_user_audit_log
+
+        if user.id is None:
+            # The user is still being created, which gets an audit record of its own.
+            return
+        self.put(create_user_audit_log(event, user))
+
     def add_role_to_user(self, user, role) -> bool:
         """Add a role to a user, who may be inactive. Returns True if the user did not have it yet.
 
@@ -24,6 +40,7 @@ class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
             return False
         user.flexmeasures_roles.append(role_obj)
         self.put(user)
+        self._add_audit_record(user, f"Added role(s): [{role_obj.name}].")
         return True
 
     def remove_role_from_user(self, user, role) -> bool:
@@ -33,7 +50,34 @@ class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
             return False
         user.flexmeasures_roles.remove(role_obj)
         self.put(user)
+        self._add_audit_record(user, f"Removed role(s): [{role_obj.name}].")
         return True
+
+    def activate_user(self, user) -> bool:
+        """Activate a user, and record it in the audit log. Returns True if the user was inactive."""
+        changed = super().activate_user(user)
+        if changed:
+            self._add_audit_record(
+                user, "Active status changed from 'False' to 'True'."
+            )
+        return changed
+
+    def deactivate_user(self, user) -> bool:
+        """Deactivate a user, and record it in the audit log. Returns True if the user was active."""
+        changed = super().deactivate_user(user)
+        if changed:
+            self._add_audit_record(
+                user, "Active status changed from 'True' to 'False'."
+            )
+        return changed
+
+    def reset_user_access(self, user) -> None:
+        """Reset the user's sessions, tokens and two-factor secrets, and record it in the audit log."""
+        super().reset_user_access(user)
+        self._add_audit_record(
+            user,
+            "Reset access (sessions, tokens and two-factor authentication, not the password).",
+        )
 
     def _delete_refresh_trackers(self, user, *conditions):
         """Delete matching trackers for one user and invalidate any loaded collection."""
