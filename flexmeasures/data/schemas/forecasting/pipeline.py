@@ -625,7 +625,8 @@ class ForecasterParametersSchema(Schema):
         data_key="prior",
         metadata={
             "description": "The forecaster is only allowed to take into account sensor data that has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time). "
-            "By default, the most recent sensor data is used. This field is especially useful for running simulations.",
+            "By default, the most recent sensor data is used. This field is especially useful for running simulations. "
+            "With forecasts from multiple viewpoints (see forecast-frequency), it applies to the first one, and moves along with each later one.",
             "example": "2026-01-15T10:00+01:00",
             "cli": {
                 "option": "--prior",
@@ -838,7 +839,7 @@ class ForecasterParametersSchema(Schema):
                 predict_period,
             )
 
-        predict_period_in_hours = int(predict_period.total_seconds() / 3600)
+        predict_period_in_hours = predict_period / timedelta(hours=1)
 
         if data.get("sensor_to_save") is None:
             # Forecasts are recorded on a sensor, never on a source-filtered view of one,

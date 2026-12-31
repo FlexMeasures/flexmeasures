@@ -50,6 +50,7 @@ from flexmeasures.utils.time_utils import (
     decide_resolution,
     duration_isoformat,
     floor_to_event_start,
+    floor_to_resolution,
     server_now,
     to_calendar_offset,
     typical_length,
@@ -497,7 +498,9 @@ def _aggregate_events(
             lambda start: floor_to_event_start(start, resolution, bdf.sensor.timezone)
         )
     else:
-        df["event_start"] = df["event_start"].dt.floor(resolution)
+        df["event_start"] = floor_to_resolution(
+            pd.DatetimeIndex(df["event_start"]), resolution
+        )
     df = (
         df.groupby(["event_start", "source", "cumulative_probability"], sort=True)
         .agg(belief_time=("belief_time", "max"), event_value=("event_value", method))
@@ -759,10 +762,10 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         # Post-load validation against message type
         _type = data.get("type", None)
         if _type == "PostMeterDataRequest":
-            if any(h > timedelta(0) for h in bdf.belief_horizons):
+            if (bdf.belief_horizons > timedelta(0)).any():
                 raise ValidationError("Meter data must lie in the past.")
         elif _type == "PostPrognosisRequest":
-            if any(h < timedelta(0) for h in bdf.belief_horizons):
+            if (bdf.belief_horizons < timedelta(0)).any():
                 raise ValidationError("Prognoses must lie in the future.")
 
         return dict(bdf=bdf)
@@ -936,6 +939,7 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         ):
             return floor_to_event_start(start, sensor.event_resolution, sensor.timezone)
         elif frequency := sensor.get_attribute("frequency"):
+            # time-code-ok: the start of posted data has a fixed UTC offset, for which no hour occurs twice
             return pd.Timestamp(start).round(frequency)
         return start
 
