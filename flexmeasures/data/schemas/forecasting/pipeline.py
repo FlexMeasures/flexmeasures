@@ -838,7 +838,7 @@ class ForecasterParametersSchema(Schema):
                 predict_period,
             )
 
-        predict_period_in_hours = int(predict_period.total_seconds() / 3600)
+        predict_period_in_hours = predict_period / timedelta(hours=1)
 
         if data.get("sensor_to_save") is None:
             # Forecasts are recorded on a sensor, never on a source-filtered view of one,
