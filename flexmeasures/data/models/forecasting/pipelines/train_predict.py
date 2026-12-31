@@ -341,6 +341,13 @@ class TrainPredictPipeline(Forecaster):
         target = self._parameters["sensor"]
         return target.sensor if isinstance(target, SensorReference) else target
 
+    @property
+    def _predict_period(self) -> timedelta:
+        """How long the predict period is, as a whole number of the target's events."""
+        resolution = self._target_sensor.event_resolution
+        period = timedelta(hours=self._parameters["predict_period_in_hours"])
+        return period // resolution * resolution
+
     def run_wrap_up(self, cycle_job_ids: list[str], queue: str = "forecasting"):
         """Log the status of all cycle jobs after completion."""
         run_train_predict_wrap_up_job(cycle_job_ids, queue)
@@ -393,8 +400,9 @@ class TrainPredictPipeline(Forecaster):
         requested_predict_start = predict_start
         # Each cycle only forecasts from the viewpoints in its own part of the predict period, and dates them from its own start.
         cycle_offset = predict_start - self._parameters["predict_start"]
-        predict_period = timedelta(hours=self._parameters["predict_period_in_hours"])
-        cycle_period = min(predict_end - predict_start, predict_period - cycle_offset)
+        cycle_period = min(
+            predict_end - predict_start, self._predict_period - cycle_offset
+        )
         lead = self._target_lead(train_start, predict_start)
         if lead:
             train_end = predict_start = predict_start - lead

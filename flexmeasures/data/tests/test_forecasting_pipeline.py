@@ -1832,20 +1832,26 @@ def test_train_predict_pipeline(  # noqa: C901
 
 
 @pytest.mark.parametrize(
-    "duration, retrain_frequency, forecast_frequency, prior, viewpoints, n_cycles",
+    "duration, retrain_frequency, forecast_frequency, prior, viewpoints, n_cycles, resolution",
     [
         # Each cycle forecasts from its own viewpoint
-        ("PT48H", "PT24H", "PT24H", None, [0, 24], 2),
+        ("PT48H", "PT24H", "PT24H", None, [0, 24], 2, "PT1H"),
         # Several viewpoints per cycle
-        ("PT48H", "PT24H", "PT12H", None, [0, 12, 24, 36], 2),
+        ("PT48H", "PT24H", "PT12H", None, [0, 12, 24, 36], 2, "PT1H"),
         # The model is trained once, and used for both viewpoints
-        ("PT48H", "PT48H", "PT24H", None, [0, 24], 1),
+        ("PT48H", "PT48H", "PT24H", None, [0, 24], 1, "PT1H"),
         # A last, shorter cycle covers what is left
-        ("PT60H", "PT24H", "PT24H", None, [0, 24, 48], 3),
+        ("PT60H", "PT24H", "PT24H", None, [0, 24, 48], 3, "PT1H"),
         # Retraining waits for the next viewpoint
-        ("PT4H", "PT90M", "PT1H", None, [0, 1, 2, 3], 2),
+        ("PT4H", "PT90M", "PT1H", None, [0, 1, 2, 3], 2, "PT1H"),
         # A prior dates the first viewpoint, and the others follow from there
-        ("PT48H", "PT24H", "PT24H", -6, [-6, 18], 2),
+        ("PT48H", "PT24H", "PT24H", -6, [-6, 18], 2, "PT1H"),
+        # A period that is not a whole number of hours is covered up to its end
+        ("PT2H30M", "PT1H", "PT30M", None, [0, 0.5, 1, 1.5, 2], 3, "PT15M"),
+        # A period shorter than an hour
+        ("PT30M", "PT1H", "PT30M", None, [0], 1, "PT15M"),
+        # A sensor with a resolution of more than an hour
+        ("PT48H", "PT24H", "PT24H", None, [0, 24], 2, "PT2H"),
     ],
 )
 @pytest.mark.parametrize("as_job", [False, True])
@@ -1861,6 +1867,7 @@ def test_retraining_within_the_predict_period(
     prior: int | None,
     viewpoints: list[int],
     n_cycles: int,
+    resolution: str,
     as_job: bool,
 ):
     """Each viewpoint is forecast once, up to the end of the predict period, whether or not the model is retrained in between.
@@ -1868,6 +1875,8 @@ def test_retraining_within_the_predict_period(
     The viewpoints and the prior are in hours since the start of the predict period.
     """
     sensor = setup_fresh_test_forecast_data["solar-sensor"]
+    sensor.event_resolution = pd.Timedelta(resolution).to_pytimedelta()
+    fresh_db.session.commit()
     start = pd.Timestamp("2025-01-05T00:00+02:00")
     hour = pd.Timedelta(hours=1)
     end = start + pd.Timedelta(duration)

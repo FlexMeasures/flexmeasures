@@ -192,7 +192,7 @@ def run_forecast(
     # method merely queues the cycles, and the workers running them log their own start.
     log_start = logging.debug if as_job else logging.info
     log_start(
-        f"Starting Train-Predict Pipeline to predict for {pipeline._parameters['predict_period_in_hours']} hours."
+        f"Starting Train-Predict Pipeline to predict for {pipeline._parameters['predict_period_in_hours']:g} hours."
     )
     # Resolve before anything reads the target or the regressors, so that the cycles,
     # the queued payloads and the data source all see the same inputs.
@@ -217,8 +217,7 @@ def run_forecast(
     )  # multiplier used to adapt n_steps_to_predict to hours from sensor resolution, e.g. 15 min sensor resolution will have 7*24*4 = 168 predictions to predict a week
 
     # Compute number of training cycles (at least 1), rounded up so that a last, shorter cycle covers what is left of the predict period
-    predict_period = timedelta(hours=pipeline._parameters["predict_period_in_hours"])
-    n_cycles = max(-(-predict_period // cycle_frequency), 1)
+    n_cycles = max(-(-pipeline._predict_period // cycle_frequency), 1)
 
     cumulative_cycles_runtime = 0  # To track the cumulative runtime of TrainPredictPipeline cycles when not running as a job.
     cycles_job_params = []
