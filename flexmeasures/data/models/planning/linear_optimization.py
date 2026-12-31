@@ -330,6 +330,21 @@ def device_scheduler(  # noqa C901
 
     model.cjg = Set(dimen=3, initialize=commitment_time_device_groups_init)
 
+    # The model below is built one value at a time, so look values up in arrays:
+    # reading a single value from a frame takes far longer, let alone filtering a frame to find it.
+    device_values = [
+        {column: df[column].to_numpy() for column in df.columns}
+        for df in device_constraints
+    ]
+    ems_values = [
+        {column: df[column].to_numpy() for column in df.columns}
+        for df in ems_constraints_list
+    ]
+    quantity_by_time_step = [
+        dict(zip(df["j"].tolist(), df["quantity"].tolist())) for df in commitments
+    ]
+    is_stock_commitment = [(df["class"] == StockCommitment).all() for df in commitments]
+
     # Add parameters
     def price_down_select(m, c):
         return deviation_price(commitments[c], "downwards deviation price")
@@ -338,15 +353,15 @@ def device_scheduler(  # noqa C901
         return deviation_price(commitments[c], "upwards deviation price")
 
     def commitment_quantity_select(m, c, j):
-        quantity = commitments[c][commitments[c]["j"] == j]["quantity"].values[0]
+        quantity = quantity_by_time_step[c][j]
         if np.isnan(quantity):
             return -infinity
         return quantity
 
     def device_max_select(m, d, j):
-        min_v = device_constraints[d]["min"].iloc[j]
-        max_v = device_constraints[d]["max"].iloc[j]
-        equal_v = device_constraints[d]["equals"].iloc[j]
+        min_v = device_values[d]["min"][j]
+        max_v = device_values[d]["max"][j]
+        equal_v = device_values[d]["equals"][j]
         if np.isnan(max_v) and np.isnan(equal_v):
             return infinity
         else:
@@ -357,9 +372,9 @@ def device_scheduler(  # noqa C901
             return np.nanmin([max_v, equal_v])
 
     def device_min_select(m, d, j):
-        min_v = device_constraints[d]["min"].iloc[j]
-        max_v = device_constraints[d]["max"].iloc[j]
-        equal_v = device_constraints[d]["equals"].iloc[j]
+        min_v = device_values[d]["min"][j]
+        max_v = device_values[d]["max"][j]
+        equal_v = device_values[d]["equals"][j]
         if np.isnan(min_v) and np.isnan(equal_v):
             return -infinity
         else:
@@ -370,30 +385,30 @@ def device_scheduler(  # noqa C901
             return np.nanmax([min_v, equal_v])
 
     def device_derivative_max_select(m, d, j):
-        max_v = device_constraints[d]["derivative max"].iloc[j]
-        equal_v = device_constraints[d]["derivative equals"].iloc[j]
+        max_v = device_values[d]["derivative max"][j]
+        equal_v = device_values[d]["derivative equals"][j]
         if np.isnan(max_v) and np.isnan(equal_v):
             return infinity
         else:
             return np.nanmin([max_v, equal_v])
 
     def device_derivative_min_select(m, d, j):
-        min_v = device_constraints[d]["derivative min"].iloc[j]
-        equal_v = device_constraints[d]["derivative equals"].iloc[j]
+        min_v = device_values[d]["derivative min"][j]
+        equal_v = device_values[d]["derivative equals"][j]
         if np.isnan(min_v) and np.isnan(equal_v):
             return -infinity
         else:
             return np.nanmax([min_v, equal_v])
 
     def ems_derivative_max_select(m, g, j):
-        v = ems_constraints_list[g]["derivative max"].iloc[j]
+        v = ems_values[g]["derivative max"][j]
         if np.isnan(v):
             return infinity
         else:
             return v
 
     def ems_derivative_min_select(m, g, j):
-        v = ems_constraints_list[g]["derivative min"].iloc[j]
+        v = ems_values[g]["derivative min"][j]
         if np.isnan(v):
             return -infinity
         else:
@@ -402,7 +417,7 @@ def device_scheduler(  # noqa C901
     def device_efficiency(m, d, j):
         """Assume perfect efficiency if no efficiency information is available."""
         try:
-            eff = device_constraints[d]["efficiency"].iloc[j]
+            eff = device_values[d]["efficiency"][j]
         except KeyError:
             return 1
         if np.isnan(eff):
@@ -412,7 +427,7 @@ def device_scheduler(  # noqa C901
     def device_derivative_down_efficiency(m, d, j):
         """Assume perfect efficiency if no efficiency information is available."""
         try:
-            eff = device_constraints[d]["derivative down efficiency"].iloc[j]
+            eff = device_values[d]["derivative down efficiency"][j]
         except KeyError:
             return 1
         if np.isnan(eff):
@@ -422,7 +437,7 @@ def device_scheduler(  # noqa C901
     def device_derivative_up_efficiency(m, d, j):
         """Assume perfect efficiency if no efficiency information is available."""
         try:
-            eff = device_constraints[d]["derivative up efficiency"].iloc[j]
+            eff = device_values[d]["derivative up efficiency"][j]
         except KeyError:
             return 1
         if np.isnan(eff):
@@ -430,7 +445,7 @@ def device_scheduler(  # noqa C901
         return eff
 
     def device_stock_delta(m, d, j):
-        return device_constraints[d]["stock delta"].iloc[j]
+        return device_values[d]["stock delta"][j]
 
     def grouped_commitment_equalities(m, c, j, g):
         """
@@ -455,7 +470,7 @@ def device_scheduler(  # noqa C901
             + m.commitment_upwards_deviation[c]
         )
 
-        if commitments[c]["class"].apply(lambda cl: cl == StockCommitment).all():
+        if is_stock_commitment[c]:
             center -= sum(_get_stock_change(m, d, j) for d in devices_in_group)
         else:
             center -= sum(

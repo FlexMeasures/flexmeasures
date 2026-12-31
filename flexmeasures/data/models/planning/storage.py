@@ -1180,6 +1180,11 @@ class MetaStorageScheduler(Scheduler):
         elif price_frames_by_commodity:
             up_deviation_prices = next(iter(price_frames_by_commodity.values()))
         else:
+            if not inventory.devices and not inventory.inflexible_devices:
+                raise ValueError(
+                    "The flex-model describes no device to schedule: none of its entries names a sensor to record its power on"
+                    " (`sensor`, `consumption` or `production`)."
+                )
             raise ValueError("No commodity prices were available.")
         # Commitments per device
 
@@ -2522,7 +2527,21 @@ class MetaStorageScheduler(Scheduler):
         self.device_inventory = DeviceInventory.from_flex_config(
             self.flex_model, self.flex_context, sensor=self.sensor
         )
+        self._warn_about_ignored_entries()
         self._validate_priorities()
+
+    def _warn_about_ignored_entries(self) -> None:
+        """Tell which flex-model entries take no part in the schedule, as they name nothing to record it on, or are a group without devices."""
+        for entry in self.device_inventory.ignored_entries:
+            name = (
+                f"asset '{entry.asset.name}' (ID {entry.asset.id})"
+                if entry.asset is not None
+                else "an unnamed asset"
+            )
+            current_app.logger.warning(
+                f"The flex-model of {name} takes no part in the schedule: it is a group without devices,"
+                " or it names no sensor to record a schedule on (`sensor`, `consumption`, `production` or `state-of-charge`)."
+            )
 
     def _deserialize_flex_context(self):
         if isinstance(self.flex_context, dict):

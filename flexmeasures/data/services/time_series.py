@@ -13,6 +13,15 @@ import timely_beliefs.beliefs.utils as tb_utils
 from flexmeasures.data.queries.utils import simplify_index
 
 
+def unique_sources(bdf: tb.BeliefsDataFrame) -> list:
+    """The sources in the frame, in order of appearance.
+
+    The same sources as `bdf.lineage.sources`, but found by hash.
+    Asking the index level itself for its unique values first compares each source with the next one, in Python.
+    """
+    return list(pd.unique(bdf.index.get_level_values("source").to_numpy()))
+
+
 def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsDataFrame:
     # todo: test this function rigorously, e.g. with empty bdfs in bdf_dict
     # todo: consider 1 bdf with beliefs from source A, plus 1 bdf with beliefs from source B -> 1 bdf with sources A+B
@@ -26,12 +35,13 @@ def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsData
 
     unique_source_ids: list[int] = []
     for bdf in bdf_dict.values():
-        unique_source_ids.extend(bdf.lineage.sources)
+        sources = unique_sources(bdf)
+        unique_source_ids.extend(sources)
         if not bdf.lineage.unique_beliefs_per_event_per_source:
             current_app.logger.warning(
                 "Not implemented: only aggregation of deterministic uni-source beliefs (1 per event) is properly supported"
             )
-        if bdf.lineage.number_of_sources > 1:
+        if len(sources) > 1:
             current_app.logger.warning(
                 "Not implemented: aggregating multi-source beliefs about the same sensor."
             )
