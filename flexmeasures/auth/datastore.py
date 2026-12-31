@@ -63,9 +63,14 @@ class FlexMeasuresUserDatastore(SQLAlchemySessionUserDatastore):
         return changed
 
     def deactivate_user(self, user) -> bool:
-        """Deactivate a user, and record it in the audit log. Returns True if the user was active."""
+        """Deactivate a user, and record it in the audit log. Returns True if the user was active.
+
+        This also invalidates the user's sessions and tokens for good.
+        Otherwise, they would work again once the user is activated.
+        """
         changed = super().deactivate_user(user)
         if changed:
+            self.set_uniquifier(user)
             self._add_audit_record(
                 user, "Active status changed from 'True' to 'False'."
             )

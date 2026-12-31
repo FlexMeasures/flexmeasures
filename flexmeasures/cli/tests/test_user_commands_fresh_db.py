@@ -1,6 +1,7 @@
 """Tests for the ``users`` and ``roles`` commands, which Flask-Security provides."""
 
 import pytest
+from flask import g
 from sqlalchemy import select
 
 from flexmeasures.data.models.audit_log import AuditLog
@@ -135,3 +136,36 @@ def test_toggling_active_status_is_recorded_in_audit_log(
         "Active status changed from 'True' to 'False'.",
         "Active status changed from 'False' to 'True'.",
     ]
+
+
+def test_deactivating_user_invalidates_sessions_and_tokens(
+    app, fresh_db, setup_roles_users_fresh_db
+):
+    """Sessions and tokens from before the deactivation stay invalid once the user is activated again."""
+    user = find_user_by_email(EMAIL)
+    user_id = user.id
+    headers = {"Authorization": user.get_auth_token()}
+    session_client = app.test_client()
+    with session_client.session_transaction() as session:
+        session["_user_id"] = user.fs_uniquifier
+        session["_fresh"] = True
+    url = f"/api/v3_0/users/{user_id}"
+
+    def status(client, **kwargs) -> int:
+        # The session-scoped app context otherwise caches authentication across requests.
+        for key in ("_login_user", "fs_authn_via", "fs_paa", "csrf_valid"):
+            g.pop(key, None)
+        fresh_db.session.expire_all()
+        return client.get(url, **kwargs).status_code
+
+    def statuses() -> list[int]:
+        """Request the user with the token, and with the session."""
+        return [status(app.test_client(), headers=headers), status(session_client)]
+
+    assert statuses() == [200, 200]
+
+    assert run(app, "users", "deactivate", EMAIL)
+    assert statuses() == [401, 401]
+
+    assert run(app, "users", "activate", EMAIL)
+    assert statuses() == [401, 401]

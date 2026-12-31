@@ -93,6 +93,7 @@ Bugfixes
 * Revoking a connector while it checks in no longer tells the connector that its user was deactivated rather than that it was revoked [see `PR #3138 <https://www.github.com/FlexMeasures/flexmeasures/pull/3138>`_]
 * ``flexmeasures roles add`` and ``flexmeasures roles remove`` also work for inactive users, where adding a role used to report success without adding it [see `PR #3166 <https://www.github.com/FlexMeasures/flexmeasures/pull/3166>`_]
 * The audit log also records changes to a user that a host makes with the CLI: activating or deactivating the user, adding or removing a role, and resetting the user's access; password changes and resets now also show up in the audit log of the user's organisation [see `PR #3167 <https://www.github.com/FlexMeasures/flexmeasures/pull/3167>`_]
+* Sessions and tokens of a user whom a host deactivated with the CLI no longer work again once the user is activated [see `PR #3172 <https://www.github.com/FlexMeasures/flexmeasures/pull/3172>`_]
 
 
 v1.2.2 | December 29, 2026
