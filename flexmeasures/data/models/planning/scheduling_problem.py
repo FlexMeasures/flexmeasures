@@ -116,6 +116,12 @@ def solver_options(solver_name: str) -> dict:
             "primal_feasibility_tolerance": "1e-9",
             "dual_feasibility_tolerance": "1e-9",
             "mip_feasibility_tolerance": "1e-9",
+            # ZI round turns the root LP solution into an integral one cheaply.
+            # In our models the LP relaxation is often already optimal up to its binary sign variables,
+            # but with a zero MIP gap HiGHS can then spend most of its time on finding that integral solution.
+            # With this heuristic on, it finds it right away: the same optimal objective, in a fraction of the time.
+            # Between equally costly schedules it may pick a different one.
+            "mip_heuristic_run_zi_round": "true",
         }
         # HiGHS writes its log straight to the console, bypassing our loggers,
         # so only let it through when debugging.
