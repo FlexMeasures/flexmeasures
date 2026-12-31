@@ -97,6 +97,26 @@ def _enforce_request_size_limit(request: Request, config_key: str):
         )
 
 
+def _describe_expected_json_object(request: Request, schema, json_data) -> str:
+    """Say what shape of request body to send instead of the JSON value that was sent, naming the required fields of the schema."""
+    if json_data is None:
+        sent = "null"
+    else:
+        sent = "an array" if isinstance(json_data, list) else "a single value"
+    required_fields = [
+        field.data_key or name
+        for name, field in schema.fields.items()
+        if field.required
+        and not field.dump_only
+        and name != "sensor"
+        and (field.data_key or name) not in request.view_args
+    ]
+    message = f"Send the request body as a JSON object, rather than {sent}"
+    if required_fields:
+        message += f", with the fields {', '.join(required_fields)}"
+    return message + "."
+
+
 @parser.location_loader("args_and_json")
 def load_data(request, schema):
     """
@@ -117,6 +137,10 @@ def load_data(request, schema):
 
     if request.mimetype == "application/json" and request.method == "POST":
         json_params = request.get_json()
+        if not isinstance(json_params, dict):
+            raise FMValidationError(
+                message=_describe_expected_json_object(request, schema, json_params)
+            )
         # Avoid clashes
         for key in json_params:
             if key in newdata:
@@ -177,20 +201,6 @@ def combined_sensor_data_upload(request: Request, schema):
     return MultiDictProxy(data, schema)
 
 
-def _describe_expected_json_object(schema, json_data) -> str:
-    """Say what shape of request body to send instead of the JSON value that was sent, naming the required fields of the schema."""
-    sent = "an array" if isinstance(json_data, list) else "a single value"
-    required_fields = [
-        field.data_key or name
-        for name, field in schema.fields.items()
-        if field.required and not field.dump_only and name != "sensor"
-    ]
-    message = f"Send the request body as a JSON object, rather than {sent}"
-    if required_fields:
-        message += f", with the fields {', '.join(required_fields)}"
-    return message + "."
-
-
 @parser.location_loader("combined_sensor_data_description")
 def combined_sensor_data_description(request: Request, schema):
     """
@@ -225,15 +235,14 @@ def combined_sensor_data_description(request: Request, schema):
     try:
         json_data = request.json
     except JsonError:
-        json_data = None
-    if json_data is not None:
-        if not isinstance(json_data, dict):
-            # Merging a list or a number into the MultiDict would crash, and an empty list would leave out every field silently.
-            raise FMValidationError(
-                message=_describe_expected_json_object(schema, json_data)
-            )
-        json_data.pop("id", None)  # for simplicity, id should only be in the path
-        data.update(json_data)  # get values from JSON (POST)
+        json_data = {}  # no JSON body
+    if not isinstance(json_data, dict):
+        # Merging a list or a number into the MultiDict would crash, and an empty list would leave out every field silently.
+        raise FMValidationError(
+            message=_describe_expected_json_object(request, schema, json_data)
+        )
+    json_data.pop("id", None)  # for simplicity, id should only be in the path
+    data.update(json_data)  # get values from JSON (POST)
 
     # set sensor ID in the right place
     data["sensor"] = data["id"]
@@ -241,7 +250,7 @@ def combined_sensor_data_description(request: Request, schema):
 
     # Fix: make sure posted values are stored as one list
     # MultiDict interprets multiple values per key as competing and accessing the field only gives the first value
-    if json_data is not None and "values" in json_data:
+    if "values" in json_data:
         data["values"] = json_data["values"]
 
     return MultiDictProxy(data, schema)

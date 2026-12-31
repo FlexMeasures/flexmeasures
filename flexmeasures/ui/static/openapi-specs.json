@@ -9150,6 +9150,9 @@
             "type": "string"
           }
         },
+        "required": [
+          "uploaded-files"
+        ],
         "additionalProperties": false
       },
       "User": {
