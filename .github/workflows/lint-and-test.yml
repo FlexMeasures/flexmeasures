@@ -82,6 +82,11 @@ jobs:
         with:
           python-version: ${{ matrix.py_version }}
 
+      - name: Check that we declare every package we import
+        # Here rather than in the check job, as deptry looks up in the installed packages which one a module comes from. Once is enough.
+        if: ${{ matrix.coverage == 'yes' }}
+        run: uv run deptry .
+
       - name: Restore the UI's third-party libraries from the cache
         # The JavaScript tests under flexmeasures/ui/tests/js that draw charts need the vendored ECharts, which is not checked in.
         # Without it they skip themselves, so the libraries are fetched once and cached, keyed on the module that records their versions and SHA-256 hashes.

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import time
+from zoneinfo import ZoneInfo
 
+from dateutil import tz
 from isodate import duration_isoformat as original_duration_isoformat
 import pandas as pd
 from pandas.tseries.frequencies import to_offset
@@ -14,6 +16,7 @@ from flexmeasures.utils.time_utils import (
     as_utc_isoformat,
     ceil_to_resolution,
     duration_isoformat,
+    ensure_absolute_arithmetic,
     exact_duration_str,
     determine_minimum_resampling_resolution,
     floor_to_event_start,
@@ -652,3 +655,56 @@ def test_floor_and_ceil_to_resolution_match_pandas_away_from_dst_change(
     pd.testing.assert_index_equal(
         ceil_to_resolution(index, resolution), index.ceil(resolution)
     )
+
+
+AMSTERDAM = "Europe/Amsterdam"
+
+
+@pytest.mark.parametrize("tzinfo", [ZoneInfo(AMSTERDAM), tz.gettz(AMSTERDAM)])
+@pytest.mark.parametrize(
+    "wall_time, fold, expected_utc",
+    [
+        # Just after the clocks went forward
+        ("2026-03-29T03:30", 0, "2026-03-29T01:30Z"),
+        # The first and second time it is 02:30 in the night the clocks go back
+        ("2026-10-25T02:30", 0, "2026-10-25T00:30Z"),
+        ("2026-10-25T02:30", 1, "2026-10-25T01:30Z"),
+    ],
+)
+def test_ensure_absolute_arithmetic_converts_regional_datetimes(
+    tzinfo, wall_time, fold, expected_utc
+):
+    """A plain datetime in a region's timezone keeps its instant, fold and timezone, and then moves by actual time."""
+    dt = datetime.fromisoformat(wall_time).replace(tzinfo=tzinfo, fold=fold)
+
+    converted = ensure_absolute_arithmetic(dt)
+
+    expected = pd.Timestamp(expected_utc)
+    assert isinstance(converted, pd.Timestamp)
+    assert converted.tz_convert("UTC") == expected
+    assert converted.fold == fold
+    assert converted.tzinfo is tzinfo
+    for shift in (timedelta(hours=-2), timedelta(minutes=15), timedelta(hours=2)):
+        assert (converted + shift).tz_convert("UTC") == expected + shift
+
+
+@pytest.mark.parametrize(
+    "dt",
+    [
+        None,
+        datetime(2026, 3, 29, 3, 30),
+        datetime(2026, 3, 29, 1, 30, tzinfo=timezone.utc),
+        datetime(2026, 3, 29, 1, 30, tzinfo=pytz.utc),
+        datetime(2026, 3, 29, 1, 30, tzinfo=ZoneInfo("UTC")),
+        datetime(2026, 3, 29, 1, 30, tzinfo=tz.tzutc()),
+        datetime(2026, 3, 29, 3, 30, tzinfo=timezone(timedelta(hours=2))),
+        datetime(2026, 3, 29, 3, 30, tzinfo=pytz.FixedOffset(120)),
+        pytz.timezone(AMSTERDAM).localize(datetime(2026, 3, 29, 3, 30)),
+        pd.Timestamp("2026-03-29T03:30", tz=AMSTERDAM),
+        pd.Timestamp("2026-03-29T03:30+02:00"),
+    ],
+    ids=repr,
+)
+def test_ensure_absolute_arithmetic_leaves_other_datetimes_alone(dt):
+    """The very same object comes back, so its type and value are unchanged."""
+    assert ensure_absolute_arithmetic(dt) is dt
