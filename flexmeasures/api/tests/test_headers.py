@@ -29,3 +29,12 @@ def test_no_api_version_header_on_non_v3_0_response(client):
     response = client.get(url_for("flexmeasures_api_ops.get_ping"))
     assert response.status_code == 200
     assert "API-Version" not in response.headers
+
+
+def test_api_root_version_alias(client):
+    response = client.get("/api/")
+    assert response.status_code == 200
+    assert (
+        response.json["flexmeasures-version"] == response.json["flexmeasures_version"]
+    )
+    assert response.json["flexmeasures-version"] == flexmeasures_version

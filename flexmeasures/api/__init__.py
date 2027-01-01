@@ -240,6 +240,8 @@ def get_versions() -> dict:
                     items:
                       type: string
                     example: ["v3_0"]
+                  flexmeasures-version:
+                    type: string
                   flexmeasures_version:
                     type: string
                     example: "0.18.3"
@@ -254,6 +256,7 @@ def get_versions() -> dict:
             "/api/requestAuthToken"
         ),
         "versions": ["v3_0"],
+        "flexmeasures-version": flexmeasures_version,
         "flexmeasures_version": flexmeasures_version,
     }
     return response
