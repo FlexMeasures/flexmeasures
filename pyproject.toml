@@ -33,7 +33,11 @@ dynamic = ["version"]
 dependencies = [
     "pyyaml>=6.0.3",
     "altair>=6.0.0",
+    # altair validates charts with it, and we catch its ValidationError. The floor is altair's own.
+    "jsonschema>=4.18.0",
     "pandas>=2.2.1",
+    # Our __init__ sets numpy's print options to legacy="1.25", which numpy 1 does not know: there, forecasting fails with a TypeError.
+    "numpy>=2.0",
     "pint>=0.19.1",
     "py-moneyed>=3.0",
     "iso8601>=2.1.0",
@@ -47,10 +51,15 @@ dependencies = [
     "psycopg[binary]>=3.2",
     # Only needed for a SQLALCHEMY_DATABASE_URI that names psycopg2 (postgresql+psycopg2://).
     "psycopg2-binary>=2.9.11",
+    # passlib is imported from libpass, which Flask-Security-Too brings along, too (we generate TOTP secrets with it).
+    # Keep this floor below 1.9.5, from where on libpass is an alias that installs passlib itself: a floor of 1.9.5 or higher (or declaring passlib)
+    # makes pip upgrade libpass 1.9.3 or 1.9.4 in existing environments, and removing that old version also removes the files passlib just installed.
+    "libpass>=1.9.3",
     # hashing backend for passlib
     "argon2-cffi>=25.1.0",
     "bcrypt==4.3.0",  # see https://github.com/SeitaBV/flexmeasures-cloudinfra/issues/283
     "pytz>=2025.2",
+    "python-dateutil>=2.9.0",
     "isodate>=0.7.2",
     "click>=8.2.0",
     "click-default-group>=1.2.4",
@@ -87,7 +96,10 @@ dependencies = [
     "flask-sslify>=0.1.5",
     "flask-json>=0.4.0",
     "flask-migrate>=4.1.0",
+    # used by our migrations, and to check the database's revision
+    "alembic>=1.9.0",
     "flask-wtf>=1.2.2",
+    "wtforms>=3.2.1",
     "flask-mail>=0.10.0",
     # No mfa extra: it installs webauthn, qrcode and phonenumberslite, for passkey, authenticator-app and SMS sign-in, none of which FlexMeasures supports.
     # Email-based 2FA needs cryptography only, which is a direct dependency below.
@@ -120,6 +132,9 @@ dependencies = [
     "Flask-SQLAlchemy>=2.5.2",
     # flask should be after all the flask plugins, because setup might find they ARE flask
     "flask>=3.1.3",  # https://github.com/FlexMeasures/flexmeasures/security/dependabot/588
+    # Flask's template engine and its Markup class, which we also import directly. The floors are Flask's own.
+    "jinja2>=3.1.2",
+    "markupsafe>=2.1.1",
     "vl-convert-python>=1.9.0.post1",
     # Forecaster: TrainPredictPipeline
     "lightgbm>=4.6.0",
@@ -244,6 +259,8 @@ dev = [
     "poethepoet>=0.41.0",
     # pre-commit runs the hooks in CI, so keep it locked rather than resolved at run time.
     "pre-commit>=4.6",
+    # Finds imports of packages we do not declare, see [tool.deptry].
+    "deptry>=0.25.1",
     # Type checking
     "mypy>=0.902",
     "types-pytz>=2025.2.0.20251108",
@@ -307,6 +324,22 @@ addopts = "--strict-markers --ignore=docker-compose-data"
 markers = [
     "skip_github: skip test in GitHub Actions. Useful in case the test passes, but breaks the test suite on GH Actions."
 ]
+
+# `uv run deptry .` fails on an import of a package that is not in our dependencies (also run in CI).
+# It looks up which package a module comes from in the environment, so run it with the dev and test groups installed.
+[tool.deptry]
+# Tests run from the lockfile, with the test group installed, so a package they lack shows right away.
+extend_exclude = [".*/tests/.*", ".*conftest\\.py", "documentation/"]
+# DEP002 (declared, but never imported) does not fit us: we declare database drivers, pandas' Excel readers, hashing backends and security floors.
+ignore = ["DEP002"]
+
+[tool.deptry.package_module_name_map]
+# From 1.9.5 on, libpass is an alias which has no modules itself, but installs passlib.
+libpass = ["passlib"]
+
+[tool.deptry.per_rule_ignores]
+# Optional tools for developers, only imported when used.
+DEP004 = ["pyinstrument", "sqlalchemy_schemadisplay"]
 
 # Restrict uv's dependency resolution to the three real target platforms.
 # Without this, uv generates fork markers for impossible platform combinations
