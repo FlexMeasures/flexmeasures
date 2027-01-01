@@ -464,6 +464,7 @@ def log_password_reset(the_app, user):
         active_user_id=active_user_id,
         active_user_name=active_user_name,
         affected_user_id=user.id,
+        affected_account_id=user.account_id,
     )
     db.session.add(user_audit_log)
     db.session.commit()
@@ -482,6 +483,7 @@ def log_password_changed(the_app, user):
         active_user_id=active_user_id,
         active_user_name=active_user_name,
         affected_user_id=user.id,
+        affected_account_id=user.account_id,
     )
     db.session.add(user_audit_log)
     db.session.commit()
@@ -500,6 +502,7 @@ def log_reset_password_instructions_sent(the_app, user, *args, **kwargs):
         active_user_id=active_user_id,
         active_user_name=active_user_name,
         affected_user_id=user.id,
+        affected_account_id=user.account_id,
     )
     db.session.add(user_audit_log)
     db.session.commit()
