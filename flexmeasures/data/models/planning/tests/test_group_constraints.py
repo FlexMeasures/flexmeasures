@@ -888,3 +888,83 @@ def test_pure_db_tree_group_constraint(db, building):
         pv_production_sensor, pd.Series(0.0, index=aggregate.index)
     )
     assert ((battery_signed + pv_signed - aggregate).abs() < 1e-6).all()
+
+
+@pytest.mark.parametrize("settings_are", ["passed", "stored"])
+@pytest.mark.parametrize("with_battery", [True, False])
+def test_entry_with_only_settings_takes_no_part(
+    db, building, caplog, settings_are, with_battery
+):
+    """An entry with only a power capacity is not planned as a device, but left out with a warning.
+
+    Passed along, it is a group without members, such as a phase of the connection with nothing on it.
+    Stored, it is a setting of an asset that is not a device (see issue #2084, where it crashed the scheduler).
+    The prices tempt any device to consume or produce at full power, so an extra one would show up in the site's aggregate.
+    """
+    # A site of its own, as other tests store settings on the shared building.
+    site = make_sub_asset(db, building)
+    (battery,) = make_sensors(db, site, n=1)
+    (aggregate_sensor,) = make_sensors(db, site, n=1)
+    settings_asset = make_sub_asset(db, site)
+    settings = {"power-capacity": "5 MW"}
+
+    flex_model = []
+    if with_battery:
+        flex_model.append(
+            {
+                "sensor": battery.id,
+                "soc-at-start": "1 MWh",
+                "soc-min": "0 MWh",
+                "soc-max": "4 MWh",
+                "power-capacity": "2 MW",
+            }
+        )
+    if settings_are == "stored":
+        settings_asset.flex_model = settings
+        db.session.commit()
+    else:
+        flex_model.append({"asset": settings_asset.id, **settings})
+
+    start = pd.Timestamp("2023-01-01T00:00:00", tz="Europe/Amsterdam")
+    prices = [
+        {
+            "start": (start + timedelta(hours=h)).isoformat(),
+            "duration": "PT1H",
+            "value": f"{price} EUR/MWh",
+        }
+        for h, price in enumerate([-100, -100, 300, 300])
+    ]
+    scheduler = StorageScheduler(
+        asset_or_sensor=site,
+        start=start,
+        end=start + timedelta(hours=4),
+        resolution=timedelta(hours=1),
+        flex_model=flex_model,
+        flex_context={
+            "consumption-price": prices,
+            "production-price": prices,
+            "site-power-capacity": "20 MW",
+            "aggregate-consumption": {"sensor": aggregate_sensor.id},
+        },
+        return_multiple=True,
+    )
+    with caplog.at_level("WARNING"):
+        if with_battery:
+            results = scheduler.compute()
+        else:
+            with pytest.raises(ValueError, match="no device to schedule"):
+                scheduler.compute()
+
+    warnings = [r.message for r in caplog.records if "takes no part" in r.message]
+    assert len(warnings) == 1
+    assert settings_asset.name in warnings[0]
+    if not with_battery:
+        return
+
+    schedules = {
+        r["sensor"]: r["data"] for r in results if r.get("name") == "storage_schedule"
+    }
+    assert schedules[battery].abs().max() > 0
+    pd.testing.assert_series_equal(
+        schedules[aggregate_sensor], schedules[battery], check_names=False
+    )

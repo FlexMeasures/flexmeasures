@@ -4,12 +4,15 @@ Utils for serving the FlexMeasures app
 
 from __future__ import annotations
 
+import logging
+
 import click
 from flask import Flask, current_app, redirect
 from flask.cli import FlaskGroup, with_appcontext
 from flask_security import current_user
 import sentry_sdk
 from sentry_sdk.integrations.flask import FlaskIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.rq import RqIntegration
 
 from flexmeasures import __version__ as fm_version
@@ -185,18 +188,41 @@ def init_sentry(app: Flask):
                 break
         return event
 
+    # Since sentry-sdk 3, the logging integration is no longer enabled by default and its
+    # event_level defaults to None, so logged errors would never reach before_send (and our
+    # filters) as events. Opt in explicitly to keep the sentry-sdk 2 behavior.
     sentry_sdk.init(
         dsn=sentry_dsn,
-        integrations=[FlaskIntegration(), RqIntegration()],
+        integrations=[
+            FlaskIntegration(),
+            RqIntegration(),
+            LoggingIntegration(event_level=logging.ERROR),
+        ],
         debug=app.debug,
         release=f"flexmeasures@{fm_version}",
-        send_default_pii=send_default_pii,
         environment=app.config.get("FLEXMEASURES_ENV"),
         before_send=before_send if filters else None,
+        **_sentry_personal_data_options(send_default_pii, sentry_config),
         **sentry_config,
     )
     sentry_sdk.set_tag("mode", app.config.get("FLEXMEASURES_MODE"))
     sentry_sdk.set_tag("platform-name", app.config.get("FLEXMEASURES_PLATFORM_NAME"))
+
+
+def _sentry_personal_data_options(send_default_pii: bool, sentry_config: dict) -> dict:
+    """Tell the installed sentry-sdk whether personal data may be sent.
+
+    sentry-sdk 2 takes ``send_default_pii``. sentry-sdk 3 rejects that option (sentry_sdk.init
+    raises a TypeError, so the app would not start) and replaced it with ``data_collection``,
+    whose defaults do collect user info (such as the client's IP address) and cookies.
+    Without the host's opt-in, we switch exactly those off, which is what sentry-sdk 2 left out.
+    A ``data_collection`` set in FLEXMEASURES_SENTRY_CONFIG is passed on as it is.
+    """
+    if "send_default_pii" in sentry_sdk.consts.DEFAULT_OPTIONS:
+        return {"send_default_pii": send_default_pii}
+    if send_default_pii or "data_collection" in sentry_config:
+        return {}
+    return {"data_collection": {"user_info": False, "cookies": {"mode": "off"}}}
 
 
 def root_dispatcher():

@@ -116,6 +116,17 @@ class DataGenerator:
         """
         self._source_account = account
 
+    def get_provider_account(self) -> Account | None:
+        """Name the organisation that provides the data, for a data source that would otherwise belong to no organisation.
+
+        Overwrite in your data generator if it imports data of an outside party, such as a market or weather service,
+        so that a source filter on that party's organisation finds what was imported on public assets.
+        The organisation that the data generator computes for goes first (see `source_account`),
+        so this is only called where there is none.
+        It is called while a data source is looked up or created, so it may create the account, too, but should leave committing to the caller.
+        """
+        return None
+
     def set_job_trigger(
         self,
         origin: str,
@@ -226,6 +237,13 @@ class DataGenerator:
             if legacy_key in parameters or canonical_key in parameters:
                 self._parameters.pop(legacy_key, None)
                 self._parameters.pop(canonical_key, None)
+        # The previous run left its parameters deserialized, so under their field names,
+        # while the schema loads them by their data keys, and refuses a field name it does not know as a (legacy) spelling.
+        for field_name, field in self._parameters_schema.fields.items():
+            if field.data_key not in (None, field_name) and (
+                field_name in self._parameters
+            ):
+                self._parameters[field.data_key] = self._parameters.pop(field_name)
         self._parameters.update(parameters)
 
         self._parameters = self._parameters_schema.load(self._parameters)
@@ -283,7 +301,7 @@ class DataGenerator:
     def source_type(self) -> str | None:
         """The type of data source this data generator saves its data under.
 
-        It is the kind of data generator it is, unless the data it computes says otherwise (see `AggregatorReporter.source_type`).
+        It is the kind of data generator it is, unless the data it computes says otherwise (see `Reporter.source_type`).
         `get_data_source_info` answers for the class, so the source of a data generator at work takes its type from here.
         """
         return self.__data_generator_base__
@@ -314,15 +332,20 @@ class DataGenerator:
         """The organisation this data generator's source belongs to.
 
         It is whatever `set_source_account` was told, and otherwise the organisation of the sensors this generator writes to.
-        Sensors of several organisations, or none to go by, leave the source belonging to no organisation in particular.
+        Without either, such as on public assets, it is the organisation providing the data, if the generator names one (see `get_provider_account`).
+        Sensors of several organisations leave the source belonging to no organisation in particular.
         """
         if self._source_account is not None:
             return self._source_account
+        return self.derive_source_account(self.output_sensors)
+
+    def derive_source_account(self, output_sensors: list[Sensor]) -> Account | None:
+        """Work out which organisation this generator's source belongs to from the sensors it writes to. See `source_account`."""
         # A public asset has no organisation, and writing to one does not make a generator the host's,
         # so public outputs are passed over rather than counted as a second answer.
         accounts = {
             sensor.generic_asset.owner
-            for sensor in self.output_sensors
+            for sensor in output_sensors
             if sensor.generic_asset is not None
             and sensor.generic_asset.owner is not None
         }
@@ -339,7 +362,8 @@ class DataGenerator:
                 len(accounts),
                 sorted(account.id for account in accounts),
             )
-        return None
+            return None
+        return self.get_provider_account()
 
     def get_data_source_attributes(self) -> dict:
         """Describe this generator's source without creating a database record."""
@@ -482,7 +506,9 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
 
     # The id of the user source (can link e.g. to fm_user table).
     # No DB-level FK so that deleting a user preserves the lineage reference in this column.
-    user_id = db.Column(db.Integer, nullable=True, unique=True)
+    # Not unique, as a user may record data under sources of several types, such as a user source and a forecaster source.
+    user_id = db.Column(db.Integer, nullable=True, index=True)
+    # So `User.data_source` lists all of a user's sources, oldest first; look up the one of a given type, rather than taking the first.
     user = db.relationship(
         "User",
         primaryjoin="DataSource.user_id == User.id",
@@ -552,7 +578,8 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
     ):
         if user is not None:
             name = user.username
-            type = "user"
+            # A user's source is of type user, unless it says what kind of data the user records under it, such as forecasts.
+            type = type or "user"
             self.user = user
             # Prefer the FK column directly (avoids triggering a lazy load/autoflush).
             # Fall back to the account relationship for users not yet flushed to the DB
@@ -600,7 +627,7 @@ class DataSource(db.Model, tb.BeliefSourceDBMixin):
             )
         generator_class = current_app.data_generators[self.type].get(self.model)
         if generator_class is None:
-            # A data generator can save under a source of another type than its own kind (see `AggregatorReporter.source_type`),
+            # A data generator can save under a source of another type than its own kind (see `Reporter.source_type`),
             # so it is looked for among the other kinds of data generator, too.
             generator_types = [
                 generator_type
@@ -811,13 +838,16 @@ def keep_latest_version(
                 If `True`, keep the latest version per event.
                 If `False`, keep the latest version per belief.
 
-    :returns:   A new `BeliefsDataFrame` containing only the latest version of each source per event or belief.
+    :returns:   A `BeliefsDataFrame` containing only the latest version of each source per event or belief;
+                this is the input frame itself if there is nothing to drop.
     """
     if bdf.empty:
         return bdf
 
     # Sanitize BeliefsDataFrame by removing duplicate indices
-    bdf = bdf.loc[~bdf.index.duplicated(keep="first"), :]
+    # (checking first, because most frames have none, and selecting rows copies the frame)
+    if not bdf.index.is_unique:
+        bdf = bdf.loc[~bdf.index.duplicated(keep="first"), :]
 
     # Group unique sources by family
     source_codes, unique_sources = pd.factorize(bdf.index.get_level_values("source"))

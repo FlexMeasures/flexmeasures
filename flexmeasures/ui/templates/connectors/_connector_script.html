@@ -1,0 +1,71 @@
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    // Ask before unpairing. The device's label comes from a data attribute, so no device text is written into this script.
+    document.querySelectorAll("form.unpair-form").forEach(function (form) {
+      form.addEventListener("submit", function (event) {
+        const label = form.dataset.deviceLabel;
+        if (!confirm("Unpair " + label + " from this connector? The device has to be paired again to be controlled, while its asset in FlexMeasures is kept.")) {
+          event.preventDefault();
+        }
+      });
+    });
+
+    // Likewise before removing a connector.
+    document.querySelectorAll("form.revoke-form").forEach(function (form) {
+      form.addEventListener("submit", function (event) {
+        const label = form.dataset.connectorLabel;
+        if (!confirm("Remove " + label + "? It can no longer connect to FlexMeasures, and its devices are no longer controlled. Their assets are kept.")) {
+          event.preventDefault();
+        }
+      });
+    });
+
+    // A connector which connects by itself only hears of an action when it next checks in, so say what the page is waiting for.
+    document.addEventListener("submit", function (event) {
+      const button = event.submitter;
+      if (event.defaultPrevented || !button || !event.target.action.includes("/connectors/")) {
+        return;
+      }
+      const label = button.textContent;
+      const interval = event.target.dataset.checkInInterval;
+      const note = document.createElement("div");
+      if (interval) {
+        note.className = "small text-muted connector-wait";
+        note.setAttribute("role", "status");
+        note.textContent = "Waiting for the connector, which may take " + interval + " or a bit longer.";
+        event.target.insertAdjacentElement("afterend", note);
+      }
+      // After the form is sent, as a disabled button keeps it from being sent.
+      setTimeout(function () {
+        button.disabled = true;
+        button.textContent = label.trim() + " …";
+      });
+      // The browser may show this page again as it was left.
+      window.addEventListener("pageshow", function () {
+        button.disabled = false;
+        button.textContent = label;
+        note.remove();
+      }, { once: true });
+    });
+
+    // Count down to the pairing code's expiry, so nobody types a code which the connector no longer accepts.
+    const countdown = document.getElementById("pairingCountdown");
+    if (countdown && countdown.dataset.expiresAt) {
+      const expiresAt = Date.parse(countdown.dataset.expiresAt);
+      const tick = function () {
+        const seconds = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+        if (seconds <= 0) {
+          countdown.textContent = "expired";
+          countdown.classList.add("text-danger");
+          document.getElementById("pairingCodeValue").classList.add("text-muted", "text-decoration-line-through");
+          clearInterval(timer);
+          return;
+        }
+        const minutes = Math.floor(seconds / 60);
+        countdown.textContent = minutes + ":" + String(seconds % 60).padStart(2, "0");
+      };
+      tick();
+      const timer = setInterval(tick, 1000);
+    }
+  });
+</script>

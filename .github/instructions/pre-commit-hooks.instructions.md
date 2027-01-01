@@ -29,6 +29,7 @@ All hooks must pass with zero failures before committing.
 | **mypy** | Type annotations (via `ci/run_mypy.sh`) |
 | **generate-openapi-specs** | OpenAPI spec generation (local only, skipped in CI) |
 | **check-migration-graph** | Database migrations have one Alembic head (merge two with `flexmeasures db merge`), unique revisions, existing `down_revision`s and filenames starting with their revision |
+| **check-time-code** | Time code does not depend on the timezone of the server's operating system, nor fail when the clocks change (see [`timezone-awareness.instructions.md`](timezone-awareness.instructions.md)) |
 
 ## Use the pinned tool versions
 

@@ -5,6 +5,7 @@
 {% block title %} Assets {% endblock %}
 
 {% block divs %}
+{% block breadcrumbs %} {{ super() }} {% endblock %}
 {% from "includes/listing.html" import listing_header, listing_search, listing_switch %}
 
 <div class="fm-listing">

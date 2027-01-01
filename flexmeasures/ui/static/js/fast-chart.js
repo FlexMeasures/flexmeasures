@@ -22,6 +22,8 @@
  */
 
 import { convertToCSV } from "./data-utils.js";
+import { drawingColor, themedOption } from "./chart-theme.js";
+import { eventStartAfter } from "./daterange-utils.js";
 
 // Global text style matching Vega-Lite: Poppins font, 16 px labels (Vega's FONT_SIZE = 16)
 const CHART_FONT = "Poppins, sans-serif";
@@ -257,7 +259,7 @@ function numericRows(data) {
  * by the spec — and all rows when there is no spec — are grouped by unit.
  *
  * @param {Object[]} data - Decompressed chart data rows.
- * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, sensorIds, sensorType }].
+ * @param {Object[]} [groupSpec] - Optional subplot structure: [{ title, "sensor-ids", "sensor-type", "y-axis" }].
  * @returns {Object[]} - List of groups: { title, units, sensorType, multiSensor, series }.
  */
 export function groupData(data, groupSpec) {
@@ -282,8 +284,8 @@ export function groupData(data, groupSpec) {
 
   if (Array.isArray(groupSpec)) {
     for (const entry of groupSpec) {
-      const group = newGroup(entry.title || "", entry.sensorType || "", entry.yAxis);
-      for (const sensorId of entry.sensorIds || []) {
+      const group = newGroup(entry.title || "", entry["sensor-type"] || "", entry["y-axis"]);
+      for (const sensorId of entry["sensor-ids"] || []) {
         if (!groupsBySensorId.has(sensorId)) {
           groupsBySensorId.set(sensorId, []);
         }
@@ -317,6 +319,8 @@ export function groupData(data, groupSpec) {
           // fall back to inferring it from the event spacing.
           eventResolutionSec:
             typeof sensor.event_resolution === "number" ? sensor.event_resolution : null,
+          // Only for a sensor that records per calendar day, month or year, for which the above is an average.
+          calendar: sensor.calendar || null,
           points: [],
           eventStarts: [], // kept for resolution inference (not sent to ECharts)
         });
@@ -443,6 +447,12 @@ export function barIntervalMs(series) {
   return inferResolutionMs(series.eventStarts || []);
 }
 
+// When the event that starts at `start` ends: on the calendar for a sensor that records per calendar day, month or year,
+// as these do not all last equally long, and one bar interval later otherwise.
+export function eventEnd(series, start) {
+  return eventStartAfter(start, 1, barIntervalMs(series), series.calendar);
+}
+
 // Match Vega-Lite (`create_line_layer` in belief_charts.py): use linear interpolation if any of a row's real sensors is instantaneous (event_resolution 0),
 // otherwise use step-after.
 // Only real sensors determine interpolation; fixed-value sensors (negative sensorId) always have event_resolution=0 by construction,
@@ -509,19 +519,21 @@ export function withSegmentEnds(data) {
   ]);
 }
 
-// A bar series drawn as a custom series, each bar spanning exactly the event it stands for, [start, start + interval).
-// Used when an event reaches past the window (see barsReachPastWindow).
+// A bar series drawn as a custom series, each bar spanning exactly the event it stands for, [start, end).
+// Used when an event reaches past the window (see barsReachPastWindow), and when not all events last equally long (see eventEnd).
 // Each item keeps its x value in the middle of its event, where an ECharts bar would be centred,
 // so the ruler snaps to it and the tooltip reads its event back the same way (see nearestRealPoint),
 // and it carries its event's start and end as further x-dimensions, which keep it through the zoom (see SEGMENT_END_DIM).
-function intervalBarSeries(entry, points, intervalMs) {
-  const half = intervalMs / 2;
+function intervalBarSeries(entry, points, endOf) {
   return Object.assign(entry, {
     type: "custom",
     itemStyle: { opacity: 0.7 },
     clip: true,
     encode: { x: [0, SEGMENT_END_DIM, SEGMENT_END_DIM + 1], y: 1 },
-    data: points.map((p) => [p[0] + half, p[1], p[2], p[0], p[0] + intervalMs]),
+    data: points.map((p) => {
+      const end = endOf(p[0]);
+      return [(p[0] + end) / 2, p[1], p[2], p[0], end];
+    }),
     renderItem: (params, api) => {
       const value = api.value(1);
       if (typeof value !== "number" || !isFinite(value)) return null;
@@ -677,7 +689,7 @@ function refreshRoundedSteps(instance) {
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(dataByIndex.has(i) ? { data: dataByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // The data per pixel along a subplot's axes, as the chart currently lays them out, or null if they can't be told.
@@ -766,7 +778,7 @@ function refreshBarWidths(instance) {
   if (maxIdx < 0) return;
   const patch = [];
   for (let i = 0; i <= maxIdx; i++) patch.push(widthByIndex.has(i) ? { barWidth: widthByIndex.get(i) } : {});
-  chart.setOption({ series: patch });
+  chart.setOption(themedOption({ series: patch }));
 }
 
 // Nearest human-friendly time step (ms) giving about `target` gridlines for `span`.
@@ -989,7 +1001,7 @@ function applyChartMode(instance, { recolour = true } = {}) {
     update.dataZoom = dataZoom.map((dz) => (dz.type === "inside" ? { moveOnMouseMove: !instance._drawMode } : {}));
   }
   // Recolour the buttons first, then set the marquee (so the merge can't clear it).
-  if (Object.keys(update).length > 0) chart.setOption(update);
+  if (Object.keys(update).length > 0) chart.setOption(themedOption(update));
   // The global cursor goes to one tool at a time: taking it for the brush turns the marquee off, and vice versa.
   if (selectActive && instance.lastOption && instance.lastOption.brush) {
     chart.dispatchAction({ type: "takeGlobalCursor", key: "brush", brushOption: { brushType: "lineX", brushMode: "single" } });
@@ -1428,6 +1440,8 @@ function seriesTooltipFormatter(seriesMeta, instance) {
       }
       if (!best) return "";
       const meta = seriesMeta[best.seriesIndex];
+      // Charging sessions have no tooltip here (see buildSessionHitSeries), and the nearest one in time is often another charger's.
+      if (!meta) return "";
       if (instance) syncEmphasis(instance, best.seriesIndex, best.dataIndex);
       return singlePointTooltip(meta, nearestRealPoint(meta, best.value), tooltipOptions());
     }
@@ -1980,7 +1994,8 @@ function buildLineBarOption(elementId, groups, opts) {
     }
     const isBar = opts.chartType === "bar-chart";
     // One event reaching past the window draws the whole subplot's bars over their events, so they all sit on the same, unwidened axis.
-    const barsOverEvents = isBar && group.series.some((s) => barsReachPastWindow(s.points, barIntervalMs(s), opts.timeWindow));
+    // So does a sensor whose events do not all last equally long, such as months, as ECharts gives all bars of a series the same width.
+    const barsOverEvents = isBar && group.series.some((s) => s.calendar || barsReachPastWindow(s.points, barIntervalMs(s), opts.timeWindow));
     group.series.forEach((s) => {
       const entry = {
         name: s.name,
@@ -2007,9 +2022,8 @@ function buildLineBarOption(elementId, groups, opts) {
       let rounded = false;
       let barInterval = 0;
       if (isBar && barsOverEvents) {
-        barInterval = barIntervalMs(s);
-        s.xOffsetMs = barInterval / 2;
-        intervalBarSeries(entry, s.points, barInterval);
+        s.xOffsetMs = barIntervalMs(s) / 2;
+        intervalBarSeries(entry, s.points, (start) => eventEnd(s, start));
       } else if (isBar) {
         Object.assign(entry, {
           barGap: "-100%", // overlay sources, as in the Vega-Lite bar chart
@@ -2226,12 +2240,14 @@ function buildHistogramOption(elementId, data, opts) {
   const start = Math.floor(lo / width) * width;
   const numBins = Math.max(Math.ceil((hi - start) / width), 1);
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
 
   // Count values per bin, per source
+  const sourceLabels = computeSourceLabels(rows.map((row) => row.source));
   const sources = new Map(); // label -> counts array
   for (const row of rows) {
-    const label = sourceLabel(row.source || {});
+    const source = row.source || {};
+    const label = sourceLabels.get(source.id) || sourceLabel(source);
     if (!sources.has(label)) {
       sources.set(label, new Array(numBins).fill(0));
     }
@@ -2318,7 +2334,7 @@ function buildHeatmapOption(elementId, data, opts) {
   const slotsPerDay = Math.max(Math.round((24 * 60 * 60 * 1000) / resMs), 1);
   const numSlots = split === "daily" ? slotsPerDay : 7 * slotsPerDay;
   const unit = rows[0].sensor ? rows[0].sensor.unit || "" : "";
-  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0].sensorType) || "";
+  const sensorType = (opts.groupSpec && opts.groupSpec[0] && opts.groupSpec[0]["sensor-type"]) || "";
   const source = rows[0].source || {};
 
   // y categories: one row per day (daily) or per week starting Sunday (weekly)
@@ -2379,7 +2395,7 @@ function buildHeatmapOption(elementId, data, opts) {
       data: yKeys.map(formatDate),
       inverse: true, // earliest at the top, as in the Vega-Lite heatmaps
       name: yAxisTitle(sensorType, [unit]),
-      nameLocation: "end",
+      nameLocation: "start", // the top of an inverse axis; at its end, the title would overlap the x-axis labels
       nameTextStyle: { fontSize: FONT_SIZE, fontWeight: "bold", color: "#222", align: "left", padding: [0, 0, 4, -94] },
     },
     visualMap: {
@@ -2480,35 +2496,53 @@ function computeAssetLabels(sessions) {
   return labels;
 }
 
-// Build one real "line" series per session segment (2 points: from -> to on the
-// asset's category row), named by asset so ECharts' native legend groups every
-// layer of the same asset under one clickable, color-coded entry — matching
-// Vega-Lite's per-asset color legend and its "click legend to filter" behavior.
-// Every point carries both ends of its segment as x-dimensions (encode: x [0, 2]),
+// Group sessions by charge point asset, in order of first appearance.
+function groupSessionsByAsset(sessions) {
+  const byAsset = new Map();
+  for (const s of sessions) {
+    if (!byAsset.has(s.assetId)) byAsset.set(s.assetId, []);
+    byAsset.get(s.assetId).push(s);
+  }
+  return byAsset;
+}
+
+// Build one "line" series per asset, holding all of its session segments (from -> to, on the asset's category row).
+// ECharts' cost per series far exceeds its cost per point, so a series per session made the chart slow with many sessions.
+// The series is named by asset, so ECharts' native legend groups every layer of the same asset under one clickable, color-coded entry,
+// matching Vega-Lite's per-asset color legend and its "click legend to filter" behavior.
+// Every point is drawn at its first x-dimension, and also carries both ends of its segment as x-dimensions (encode: x [0, 2, 3]),
 // and the zoom's weakFilter drops a point only when all of its x-dimensions are out of the window on the same side,
 // so zooming into the middle of a long segment keeps it, where plain points would both be dropped and the segment vanish.
-// The segments are silent: hover is handled by the session's own hit area (see buildSessionHitSeries).
-function buildSessionSegmentSeries(sessions, fromKey, toKey, categoryIndex, lineWidth, lineDash) {
+// A third point, without a position in time, ends each segment, so that the line does not run on to the next one.
+// It carries both ends, too, so the zoom keeps or drops it together with its segment.
+// (Leaving out its y-value instead would not do: with a single asset, a category axis places any value on its one row.)
+// The segments are silent: hover is handled by the asset's own hit areas (see buildSessionHitSeries).
+function buildSessionSegmentSeries(sessionsByAsset, fromKey, toKey, categoryIndex, lineWidth, lineDash) {
   const series = [];
-  for (const s of sessions) {
-    const from = s[fromKey];
-    const to = s[toKey];
-    if (typeof from !== "number" || typeof to !== "number") continue;
-    const catIdx = categoryIndex.get(s.assetId);
-    const color = SENSOR_COLORS[catIdx % SENSOR_COLORS.length];
+  for (const [assetId, sessions] of sessionsByAsset) {
+    const catIdx = categoryIndex.get(assetId);
+    const data = [];
+    for (const s of sessions) {
+      const from = s[fromKey];
+      const to = s[toKey];
+      if (typeof from !== "number" || typeof to !== "number") continue;
+      data.push([from, catIdx, to, from], [to, catIdx, from, to], [NaN, catIdx, from, to]);
+    }
+    if (data.length === 0) continue;
     series.push({
-      name: s.assetLabel,
+      name: sessions[0].assetLabel,
       type: "line",
       xAxisIndex: 0,
       yAxisIndex: 0,
       symbol: "none",
       showSymbol: false,
+      connectNulls: false,
       animation: false,
-      color: color,
+      color: SENSOR_COLORS[catIdx % SENSOR_COLORS.length],
       lineStyle: { width: lineWidth, type: lineDash || "solid" },
       emphasis: { focus: "series", lineStyle: { width: lineWidth + 2 } },
-      encode: { x: [0, 2], y: 1 },
-      data: [[from, catIdx, to], [to, catIdx, from]],
+      encode: { x: [0, 2, 3], y: 1 },
+      data: data,
       silent: true,
       z: 2,
     });
@@ -2525,44 +2559,55 @@ const SESSION_TOOLTIP_ROWS = [
   ["stop charging", "Stop charging"], ["plug out", "Plug-out"], ["departure", "Departure"],
 ];
 
+// The tooltip of one session: all of its timestamps, and its asset.
+function sessionTooltip(session) {
+  const rows = SESSION_TOOLTIP_ROWS
+    .filter(([key]) => typeof session[key] === "number")
+    .map(([key, label]) => [label, formatFullDate(session[key])]);
+  rows.push(["Asset", session.assetLabel]);
+  return tooltipTable(rows);
+}
+
+// Draw a session's hit area: a rectangle in pixel space, clipped to the subplot.
+function renderSessionHitArea(params, api) {
+  const start = api.coord([api.value(0), api.value(2)]);
+  const end = api.coord([api.value(1), api.value(2)]);
+  const shape = echarts.graphic.clipRectByRect(
+    { x: start[0], y: start[1] - SESSION_HIT_HEIGHT / 2, width: Math.max(end[0] - start[0], 1), height: SESSION_HIT_HEIGHT },
+    { x: params.coordSys.x, y: params.coordSys.y, width: params.coordSys.width, height: params.coordSys.height }
+  );
+  return shape ? { type: "rect", shape: shape, style: { fill: "rgba(0,0,0,0.001)" } } : null;
+}
+
 // One invisible hit area per session, spanning the whole session (its earliest to its latest timestamp),
 // so hovering anywhere along it, including between its layers, shows one tooltip with all of its timestamps.
 // A custom series draws a rectangle in pixel space, so the area stays hoverable at every zoom level
 // (a line's symbols are spaced in time, and leave gaps once zoomed in), and its items carry the data index the item tooltip needs.
+// Each asset's sessions share one series, for speed (see buildSessionSegmentSeries).
 // It is named after the asset, like the visible lines, so it adds no legend entry and follows the legend's toggling.
-function buildSessionHitSeries(sessions, categoryIndex) {
+function buildSessionHitSeries(sessionsByAsset, categoryIndex) {
   const series = [];
-  for (const s of sessions) {
-    const times = SESSION_TOOLTIP_ROWS.map(([key]) => s[key]).filter((t) => typeof t === "number");
-    if (times.length === 0) continue;
-    const from = Math.min(...times);
-    const to = Math.max(...times);
-    const catIdx = categoryIndex.get(s.assetId);
-    const rows = SESSION_TOOLTIP_ROWS.filter(([key]) => typeof s[key] === "number").map(([key, label]) => [label, formatFullDate(s[key])]);
-    rows.push(["Asset", s.assetLabel]);
+  for (const [assetId, sessions] of sessionsByAsset) {
+    const catIdx = categoryIndex.get(assetId);
     series.push({
-      name: s.assetLabel,
+      name: sessions[0].assetLabel,
       type: "custom",
       xAxisIndex: 0,
       yAxisIndex: 0,
       color: SENSOR_COLORS[catIdx % SENSOR_COLORS.length],
       animation: false,
+      progressive: 0, // draw all hit areas at once, however many, so that none is missing under the pointer
       legendHoverLink: false,
       clip: true,
       emphasis: { disabled: true },
       encode: { x: [0, 1], y: 2 },
-      data: [[from, to, catIdx]],
-      tooltip: { formatter: () => tooltipTable(rows) },
-      renderItem: (params, api) => {
-        const start = api.coord([api.value(0), api.value(2)]);
-        const end = api.coord([api.value(1), api.value(2)]);
-        const half = SESSION_HIT_HEIGHT / 2;
-        const shape = echarts.graphic.clipRectByRect(
-          { x: start[0], y: start[1] - half, width: Math.max(end[0] - start[0], 1), height: SESSION_HIT_HEIGHT },
-          { x: params.coordSys.x, y: params.coordSys.y, width: params.coordSys.width, height: params.coordSys.height }
-        );
-        return shape ? { type: "rect", shape: shape, style: { fill: "rgba(0,0,0,0.001)" } } : null;
-      },
+      // Every session has at least one timestamp (see pivotChargePointSessions), so data and sessions share their indices.
+      data: sessions.map((s) => {
+        const times = SESSION_SENSOR_NAMES.map((key) => s[key]).filter((t) => typeof t === "number");
+        return [Math.min(...times), Math.max(...times), catIdx];
+      }),
+      tooltip: { formatter: (params) => sessionTooltip(sessions[params.dataIndex]) },
+      renderItem: renderSessionHitArea,
       z: 3,
     });
   }
@@ -2632,11 +2677,12 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
     }
   }
 
+  const sessionsByAsset = groupSessionsByAsset(sessions);
   const sessionSeries = [
-    ...buildSessionSegmentSeries(sessions, "arrival", "departure", categoryIndex, 1.5, "dashed"),
-    ...buildSessionSegmentSeries(sessions, "plug in", "plug out", categoryIndex, 2.5, "solid"),
-    ...buildSessionSegmentSeries(sessions, "start charging", "stop charging", categoryIndex, 6, "solid"),
-    ...buildSessionHitSeries(sessions, categoryIndex),
+    ...buildSessionSegmentSeries(sessionsByAsset, "arrival", "departure", categoryIndex, 1.5, "dashed"),
+    ...buildSessionSegmentSeries(sessionsByAsset, "plug in", "plug out", categoryIndex, 2.5, "solid"),
+    ...buildSessionSegmentSeries(sessionsByAsset, "start charging", "stop charging", categoryIndex, 6, "solid"),
+    ...buildSessionHitSeries(sessionsByAsset, categoryIndex),
   ];
 
   // Same two companion subplots Vega-Lite stacks below the sessions chart, built
@@ -2644,7 +2690,7 @@ export function buildChargePointSessionsOption(elementId, data, opts) {
   const companionSpec = (opts.groupSpec || []).filter((g) => isChargePointCompanionTitle(g.title, chargePointChart));
   let companionGroups = companionSpec.length > 0 ? groupData(data, companionSpec) : [];
   // groupData() falls back to grouping any row not covered by companionSpec's
-  // sensorIds by unit, producing extra ad-hoc groups for the asset's other
+  // sensor-ids by unit, producing extra ad-hoc groups for the asset's other
   // sensors (soc, power, ...) — drop everything except the two intended titles.
   companionGroups = companionGroups
     .filter((g) => isChargePointCompanionTitle(g.title, chargePointChart))
@@ -2932,7 +2978,8 @@ export function renderFastChart(elementId, data, options) {
   preRoundSteps(instance, option);
   instance.lastOption = option;
   instance.chart.resize(); // pick up container size changes before drawing
-  instance.chart.setOption(option, { notMerge: true });
+  // Only what is drawn on the page follows the theme: lastOption stays light, and with it the exported images.
+  instance.chart.setOption(themedOption(option, { complete: true }), { notMerge: true });
 
   wireAnnotationHover(instance);
   wirePointerTracking(instance);
@@ -2991,7 +3038,7 @@ function drawReplayRuler(instance) {
     const lane = document.createElement("div");
     lane.style.cssText = `position: absolute; left: ${rect.x}px; top: ${rect.y}px; width: ${rect.width}px; height: ${rect.height}px; overflow: hidden;`;
     const rule = document.createElement("div");
-    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${REPLAY_RULER_COLOR}; will-change: transform;`;
+    rule.style.cssText = `position: absolute; left: 0; top: 0; width: ${REPLAY_RULER_WIDTH}px; height: 100%; background: ${drawingColor(REPLAY_RULER_COLOR)}; will-change: transform;`;
     rule.style.transform = `translateX(${x(time)}px)`;
     if (motion.rate !== 0 && time !== motion.end && typeof rule.animate === "function") {
       const animation = rule.animate(
@@ -3380,6 +3427,11 @@ export function refreshFastChartPreview(elementId, previewValues) {
   rerenderKeepingZoom(elementId, { previewValues });
 }
 
+// Redraw the charts in the colours of the theme the user switched to, without discarding the zoom.
+document.addEventListener("flexmeasures:theme-changed", () => {
+  Object.keys(instances).forEach((elementId) => rerenderKeepingZoom(elementId, {}));
+});
+
 function rerenderKeepingZoom(elementId, changedOptions) {
   const instance = instances[elementId];
   if (!instance || instance.chart.isDisposed() || !instance.lastArgs) return;
@@ -3738,7 +3790,7 @@ export function wireAnnotationHover(instance) {
       "Start: " + formatFullDate(annotation.start),
       "End: " + formatFullDate(annotation.end),
     ].join("\n");
-    label.style.color = ANNOTATION_TEXT_COLOR;
+    label.style.color = drawingColor(ANNOTATION_TEXT_COLOR);
     label.style.maxWidth = plotWidth + "px";
     label.style.display = "inline-block";
     // Measure after showing it, then shift a right-edge label left instead of
@@ -3826,7 +3878,7 @@ export function wireAnnotationHover(instance) {
       for (let i = 0; i <= maxSeriesIdx; i++) {
         seriesPatch.push(patches.get(i) || {});
       }
-      chart.setOption({ series: seriesPatch });
+      chart.setOption(themedOption({ series: seriesPatch }));
     }
     if (pinChanged) renderPinLabels(newPins);
     renderHoverLabel(newHover, newPins);

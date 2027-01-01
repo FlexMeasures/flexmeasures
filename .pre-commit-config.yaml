@@ -61,3 +61,13 @@ repos:
         entry: uv run --no-sync python ci/check_migration_graph.py
         pass_filenames: false
         files: '^(flexmeasures/data/migrations/versions/|ci/check_migration_graph\.py$)'
+  - repo: local
+    hooks:
+      - id: check-time-code
+        name: >-
+          Time code does not depend on the timezone of the server's operating system, nor fail when the clocks change
+          (see ci/check_time_code.py)
+        language: system
+        entry: uv run --no-sync python ci/check_time_code.py
+        files: '^flexmeasures/.*\.py$'
+        exclude: '/tests/|conftest\.py$'

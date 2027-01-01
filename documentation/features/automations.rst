@@ -203,7 +203,7 @@ Refer to a sensor instead, which says where to look rather than what was true on
 
 Without offsets (see :ref:`automation_timing`), the start is calculated afresh from the server time on each run.
 It is floored to the fixed, positive ``resolution`` when given, or otherwise to the minute.
-The ``duration`` must be positive; ``resolution`` does not accept nominal durations such as a month.
+The ``duration`` must be positive; ``resolution`` does not accept durations in calendar units, such as ``P1D`` or a month, as not every one of these takes equally long (use ``PT24H`` for steps of 24 hours).
 As usual, the flex-context and flex-model can also (partly) live on the asset itself, in which case a minimal trigger message suffices.
 
 For example, this automation queues a scheduling job every hour, each time scheduling the next 12 hours:
@@ -481,12 +481,16 @@ A dispatch that keeps failing usually fails for a reason no retry fixes, such as
 and the run's record says what went wrong on each attempt.
 An automation can set both itself (see :ref:`automation_retry_settings`).
 
-A forecast run and a schedule run are both retried this way.
-Each names its jobs after the run it belongs to, rather than letting them take a fresh identity on every dispatch,
+The runs of the built-in automation types are retried this way, and those of a plugin's type if its plugin declares that safe with ``safe_to_requeue=True`` (see :ref:`plugin_automation_types`).
+A plugin that queues its jobs in a way of its own, rather than leaving that to FlexMeasures, should only declare that if a second attempt cannot queue the same work twice.
+The runs of a type whose plugin is no longer installed are not retried.
+FlexMeasures names each job after the run it belongs to, rather than letting them take a fresh identity on every dispatch,
 which is what lets a second attempt tell the jobs the first one queued from the ones it still owes:
 a schedule run that queued two of its three devices queues the third, and schedules no device twice.
 A schedule start the automation left to the run time is resolved on the first attempt and stored with the run's parameters,
 so the devices a resumed run still owes are scheduled for the same window as the devices it already queued.
+A report run and the run of a plugin's type have one job each, so a second attempt queues it only if the first one did not,
+and a report covers the window that was resolved when its job was first planned.
 
 A run also records each job it created, and how that job ended, which is what its *execution* state describes.
 This holds for every type of automation: a schedule run records its scheduling job (or, for a sequential schedule, each device job and the job wrapping them up),
@@ -508,7 +512,17 @@ Retrying failed jobs
 ^^^^^^^^^^^^^^^^^^^^
 
 A job can fail for a passing reason after it was queued, such as an API call that timed out, or a worker that restarted during a deploy.
-A forecast or schedule automation can retry such jobs, so that the work is not missing until its next run.
+An automation can retry such jobs, so that the work is not missing until its next run.
+
+If the platform failed the job, it is always retried, also with ``max-job-retries`` set to 0:
+
+- once if the worker running it disappeared (``AbandonedJobError``), such as when its server restarted,
+- up to twice if it lost its connection to the database or Redis, or was the victim of a deadlock in the database.
+
+For any other failure, such as missing data, a time-out, an infeasible schedule or a job that was killed for using too much memory, ``max-job-retries`` says how often to retry it.
+All retries of a job share one count, and a higher ``max-job-retries`` also applies to the failures above.
+A job that is queued again only because it waited for a job that failed, such as a later device of a sequential schedule, keeps all of its own retries.
+
 For example, an automation that computes a schedule every hour, with ``max-job-retries`` set to 2 and ``job-retry-delay`` set to ``PT10M``,
 queues a failed scheduling job again at least 10 minutes after it failed, and once more at least 10 minutes after that, should it fail again.
 
@@ -524,8 +538,9 @@ queues a failed scheduling job again at least 10 minutes after it failed, and on
   and the runs that wait for it keep waiting, until its retries succeed, or run out.
   Only a runner queues a retry, though, so a run whose retry has been due for longer than the monitor's ``--stuck-after-minutes`` is reported as stuck, as no runner came to queue it.
   A run whose retries made up for every failure has succeeded, and each of its jobs records how often it was retried.
-- Runs on demand, and report and plugin runs, are not retried: their jobs take a fresh ID on each dispatch,
-  and running them twice may not be safe.
+- Forecast, schedule and report automations can retry their failed jobs.
+  An automation of a plugin's type can, too, if the plugin declares that running its jobs again does no harm (see :ref:`plugin_automation_types`).
+- Runs on demand are not retried.
 
 The runner (``flexmeasures jobs run-automations``) queues the retries on its tick, and a job that succeeds queues the jobs that waited for it right away.
 Several runners may tick at once: each retry is claimed in the database first, so only one of them queues it.
@@ -541,7 +556,7 @@ Each automation has four settings for this, in the API, in ``flexmeasures add au
      - Meaning
    * - ``max-job-retries``
      - 0
-     - How often a failed job is queued again (up to 10). The default does not retry failed jobs.
+     - How often a failed job is queued again (up to 10). The default only retries jobs that the platform failed, see above.
    * - ``job-retry-delay``
      - ``PT1M``
      - How long a failed job waits before it is queued again, as an ISO 8601 duration of at most a day.
@@ -551,6 +566,9 @@ Each automation has four settings for this, in the API, in ``flexmeasures add au
    * - ``dispatch-retry-delay``
      - growing
      - How long to wait between two tries to queue a run's jobs. By default, the wait grows after each try: none after the first, then 1, 2, 4 minutes, and so on, up to an hour.
+
+An automation of a plugin's type can only set these if the plugin declares that safe, separately for each pair (see :ref:`plugin_automation_types`):
+``max-job-retries`` and ``job-retry-delay`` with ``safe_to_retry=True``, and ``max-dispatch-attempts`` and ``dispatch-retry-delay`` with ``safe_to_requeue=True``.
 
 A delay that is set is waited before every retry, so that ``PT10M`` retries at least 10 minutes apart.
 In ``flexmeasures edit automation``, pass ``default`` to put a setting back to its default.
@@ -566,13 +584,24 @@ As a host, you can have FlexMeasures email you a digest of the automation runs t
 
     0 * * * * flexmeasures monitor automations
 
-A run is reported when its execution failed, when it has been executing for longer than six hours, or when its dispatch failed and will not be attempted again.
-A forecast run therefore counts once its five dispatch attempts are used up, and a run of any other type after its first failed attempt.
+A run is reported when its execution failed, when it has been executing for longer than six hours, when its jobs were queued more than 30 minutes ago and no worker started any of them,
+or when its dispatch failed and will not be attempted again.
+A scheduled run therefore counts once its dispatch attempts are used up (five, unless its automation sets another number, and one for a plugin's type that does not declare its runs safe to queue again), and a run on demand after its first failed attempt.
 The six hours are set by :ref:`monitor_automations_stuck_after`, and ``--stuck-after-minutes`` overrides that setting.
+The 30 minutes are set by :ref:`monitor_automations_not_started_after`, and ``--not-started-after-minutes`` overrides that setting.
+For such a run, the digest names the queues its jobs wait in, such as ``forecasting``, so that you know which workers to look at:
+most likely none is running, or none listens to that queue.
+
+The digest also lists, under "Runs not dispatched", each active automation with a run that has been due for more than 15 minutes, which no runner dispatched.
+That most likely means that ``flexmeasures jobs run-automations`` is not running, while it should run every minute, for instance from cron.
+The 15 minutes are set by :ref:`monitor_automations_not_dispatched_after`, and ``--not-dispatched-after-minutes`` overrides that setting.
+An automation is reported once per outage, rather than once per missed run: it is reported again only after a runner dispatched one of its runs (or skipped it, see ``--max-catchup``), and then missed another.
+Once the runner is back, it catches up as usual (see :ref:`automation_cursor`).
+These checks run where the monitor runs, so a host that is down altogether goes unnoticed by them.
 
 Each run is reported once, so if one monitoring run is missed, the next one still reports what failed in the meantime.
 Repeated failures of an automation are collapsed into one entry, saying how often it failed, when it first and last did, and with which error.
-No email is sent when nothing failed.
+No email is sent when nothing failed and every run was dispatched.
 
 Every automation is monitored, unless it opts out, for instance an experiment whose failures nobody needs to hear about.
 Untick *Monitored* on the Automations page, create it with ``flexmeasures add automation --unmonitored``, switch it with ``flexmeasures edit automation --monitored/--unmonitored``, or send ``"monitored": false`` to the API.
@@ -586,7 +615,7 @@ The digest goes to :ref:`default_monitoring_mail_recipients`, or to whoever you 
 The command stays out of ``flexmeasures jobs run-automations``, so that a problem with monitoring, such as an unreachable mail server, never holds up the automations themselves.
 
 Users choose the organisations whose automations they hear about, in the *Notifications* dialogue on their own user page (``/logged-in-user``), or, for account admins, on the page of a user in their account (``/users/<id>``).
-Each user then receives one email per monitoring run, listing only the automations of the organisations they are subscribed to that they can see:
+Each user then receives at most one email per monitoring run, listing only the automations of the organisations they are subscribed to that they can see:
 a user hears about the organisations they ticked, not about every failure they may read, which is stricter than the former ``--notify-users`` flag that went by the ACL alone.
 The dialogue offers a checkbox per organisation: the user's own organisation, and — for users with the ``consultant`` role — each client organisation.
 Without a tick or an untick, the role decides: account admins are subscribed to their own organisation, and consultants to each client organisation of theirs, so new admins, consultants and client organisations are covered from day one.
@@ -594,6 +623,18 @@ Inactive users and users without an email address are skipped.
 Only a tick or untick that differs from the role is stored, so a box left as the role sets it keeps following the role: an account admin who loses that role stops hearing about their own organisation, and a user who gets it starts hearing about it, even if they saved the dialogue before.
 A subscription counts only while the user may still monitor that organisation: a consultant who loses the ``consultant`` role is not mailed about client organisations until the role is back, and a user who moves to another organisation is not mailed about the one they left; a tick they made there is kept, shown ticked and disabled in the dialogue, with a warning that it has no effect for now.
 Automations on public assets belong to no organisation, so they only appear in your digest, which keeps listing every failed run.
+
+Users only hear about failures they can do something about, and read in plain words what is wrong and what they can do:
+
+- a sensor misses more data than the forecaster's ``missing-threshold`` allows (by default, any gap is filled in, so the forecast does not fail), or there is too little historical data,
+- there are no prices for the period to schedule,
+- no schedule can meet the limits that are set for the devices and the site,
+- the user whom the automation runs as is inactive, or has no access to the asset or a sensor.
+
+All other failures are left to you as the host, and only appear in your digest:
+those of the platform (such as a lost database connection or a worker that disappeared), data missing on a public sensor (such as day-ahead prices, which only you can add), runs that are stuck, whose jobs no worker started or that were not dispatched, and errors FlexMeasures has no explanation for.
+A user with no failures they can do something about gets no email.
+
 A run counts as reported once your digest is sent, so a user digest that cannot be delivered is logged, and not sent again.
 To keep the per-user digests out of one run, add ``--no-notify-users``: nobody's subscription changes, and the runs still count as reported, as your own digest was sent.
 
