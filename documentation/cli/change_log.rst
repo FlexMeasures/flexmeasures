@@ -8,6 +8,7 @@ since v1.3.0 | January xx, 2027
 =================================
 
 * Add ``flexmeasures db-ops enable-timescaledb`` to convert the ``timed_belief`` table into a compressed TimescaleDB hypertable (with ``--chunk-time-interval`` and ``--compress-after``), and ``flexmeasures db-ops disable-timescaledb`` to go back to a plain table. See :ref:`host-data-timescaledb`.
+* Add ``flexmeasures show users`` to list users with their email address, account and roles. Use ``--role`` to list only users with a certain role (such as ``account-admin``), ``--include-inactive`` to include deactivated users and ``--to-file`` to save the list as a CSV file [see `PR #3135 <https://www.github.com/FlexMeasures/flexmeasures/pull/3135>`_].
 * ``flexmeasures delete beliefs`` names the given ``--source``, ``--start`` and ``--end`` in its prompt and its final message, and no longer deletes events that end after ``--end`` when another sensor has a finer resolution [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
 * ``flexmeasures delete beliefs --asset`` no longer deletes the beliefs of child assets, unless ``--offspring`` is given. That option had no effect before, as child assets were always included [see `PR #3124 <https://www.github.com/FlexMeasures/flexmeasures/pull/3124>`_].
 * ``flexmeasures edit transfer-parenthood`` refuses to give an asset itself or one of its descendants as its parent, instead of running forever.

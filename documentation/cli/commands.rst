@@ -53,6 +53,7 @@ of which some are referred to in this documentation.
 ================================================= =======================================
 ``flexmeasures show accounts``                    List accounts.
 ``flexmeasures show account``                     Show an account, its users and assets.
+``flexmeasures show users``                       List users with their email address, optionally by role, and save them to a file.
 ``flexmeasures show asset-types``                 List available asset types.
 ``flexmeasures show asset``                       Show an asset and its sensors.
 ``flexmeasures show assets``                      Show all assets for a given account or public assets.
