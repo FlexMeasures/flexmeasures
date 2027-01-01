@@ -11,6 +11,7 @@
  */
 
 import { snapRangeToEvents } from "./chart-data-utils.js";
+import { addCalendarUnits, calendarEventEdges } from "./daterange-utils.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -26,15 +27,21 @@ export const DRAFT_VALUES_RECORDED_EVENT = "draftvaluesrecorded";
  *
  * The selection is widened to whole events on the grid through the anchor (see snapRangeToEvents),
  * so a click (a selection whose start equals its end) becomes the event it lies in.
- * Daily events step along the local calendar, so a day with a DST transition is one 23- or 25-hour slot.
+ * Events of calendar days, months or years step along the calendar of the sensor, so a day with a DST transition is one 23- or 25-hour slot.
+ * Without that calendar, daily events step along the local calendar.
  *
  * @param {{start: Date, end: Date}|null} range - The selection.
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date}[]} The slots, in order; none for an instantaneous sensor or no selection.
  */
-export function selectionToSlots(range, resolutionMs, anchorMs) {
+export function selectionToSlots(range, resolutionMs, anchorMs, calendar = null) {
   if (!range || !(resolutionMs > 0)) return [];
+  if (calendar) {
+    const edges = calendarEventEdges(range.start.getTime(), range.end.getTime(), calendar, anchorMs);
+    return edges.slice(1).map((end, i) => ({ start: new Date(edges[i]), end: new Date(end) }));
+  }
   const snapped = snapRangeToEvents(range, resolutionMs, anchorMs);
   const slots = [];
   let start = snapped.start;
@@ -106,15 +113,16 @@ export function removeDraft(drafts, startMs) {
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
  * @param {number} [step] - The step to round values to; values are kept as drawn without one.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date, value: number}[]} The draft values, sorted by start.
  */
-export function strokeToDrafts(points, resolutionMs, anchorMs, step) {
+export function strokeToDrafts(points, resolutionMs, anchorMs, step, calendar = null) {
   if (!points || points.length === 0) return [];
   const times = points.map((point) => point.time.getTime());
   const range = { start: new Date(Math.min(...times)), end: new Date(Math.max(...times)) };
   const decimals = step > 0 ? Math.max(0, -Math.floor(Math.log10(step))) : null;
   const round = (value) => (decimals === null ? value : Number((Math.round(value / step) * step).toFixed(decimals)));
-  return selectionToSlots(range, resolutionMs, anchorMs).map((slot) => ({
+  return selectionToSlots(range, resolutionMs, anchorMs, calendar).map((slot) => ({
     start: slot.start,
     end: slot.end,
     value: round(strokeValueAt(points, (slot.start.getTime() + slot.end.getTime()) / 2)),
@@ -227,11 +235,12 @@ const ISO_DURATION = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\
  * Read an ISO 8601 duration as the sensor data API does, or null when it is not one the API accepts.
  *
  * Weeks, days, hours, minutes and seconds make a fixed span of time, so P1D is 24 hours, even on a day with a DST transition.
- * Only years and months have no fixed length; they are kept apart, to be counted on the calendar (see rangeFromStartAndDuration).
+ * Years and months have no fixed length; they are kept apart, to be counted on the calendar (see rangeFromStartAndDuration).
+ * How many of the hours were written as whole days is told, too, as a sensor that records per calendar day counts these on the calendar.
  * Like the API, only whole minutes are accepted.
  *
  * @param {string} text - The duration, e.g. "PT2H" or "P1D".
- * @returns {{months: number, ms: number}|null} The calendar months and the fixed span, in milliseconds.
+ * @returns {{months: number, days: number, ms: number}|null} The calendar months, the whole days, and the fixed span including those days, in milliseconds.
  */
 export function parseIsoDuration(text) {
   const trimmed = String(text == null ? "" : text).trim().toUpperCase();
@@ -240,7 +249,7 @@ export function parseIsoDuration(text) {
   const n = (i) => (match[i] ? Number(match[i]) : 0);
   const ms = (((n(3) * 7 + n(4)) * 24 + n(5)) * 60 + n(6)) * 60000 + n(7) * 1000;
   if (Math.abs(ms % 60000) > 1e-6) return null;
-  return { months: n(1) * 12 + n(2), ms: Math.round(ms) };
+  return { months: n(1) * 12 + n(2), days: Math.floor(n(3) * 7 + n(4)), ms: Math.round(ms) };
 }
 
 /**
@@ -262,16 +271,39 @@ export function formatIsoDuration(ms) {
 }
 
 /**
+ * Write how long a number of events lasts as an ISO 8601 duration.
+ *
+ * Events of calendar days, months or years are counted in those, so two monthly events last P2M, and two daily events P2D, also if the clock changes.
+ *
+ * @param {number} n - The number of events.
+ * @param {number} resolutionMs - How long each event lasts, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
+ * @returns {string} The duration.
+ */
+export function eventsDuration(n, resolutionMs, calendar = null) {
+  if (!calendar) return formatIsoDuration(n * resolutionMs);
+  const { months, days } = calendar;
+  return "P" + (months ? n * months + "M" : "") + (days ? n * days + "D" : "");
+}
+
+/**
  * The time range a start and a duration describe, as the sensor data API reads them.
  *
  * The fixed span is added as is; calendar months are added at the start's UTC offset,
  * as the API does with a timezone-aware start.
+ * For a sensor that records per calendar day, month or year, days and months are both counted on its calendar.
  *
  * @param {Date} start - The start.
- * @param {{months: number, ms: number}} duration - A duration from parseIsoDuration.
+ * @param {{months: number, days: number, ms: number}} duration - A duration from parseIsoDuration.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date}} The range.
  */
-export function rangeFromStartAndDuration(start, duration) {
+export function rangeFromStartAndDuration(start, duration, calendar = null) {
+  if (calendar) {
+    const { months, days, ms } = duration;
+    const wholeUnits = addCalendarUnits(start.getTime(), { months: months, days: days, timezone: calendar.timezone });
+    return { start: new Date(start), end: new Date(wholeUnits + ms - days * DAY_MS) };
+  }
   let end = new Date(start);
   if (duration.months) {
     const offsetMs = -start.getTimezoneOffset() * 60000;
@@ -334,6 +366,7 @@ function defaultFormatTime(date) {
  * @param {Object} options
  * @param {number} options.sensorId - The sensor, passed on with the draft values.
  * @param {number} options.resolutionMs - The sensor's event resolution, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [options.calendar] - The calendar units each event lasts, if any.
  * @param {string} [options.unit] - The sensor's unit, shown with each value.
  * @param {string} [options.timeZone] - The sensor's timezone, to show a group of draft values that ends on the day it starts without repeating that day.
  * @param {function(): number} options.getAnchorMs - Any event start of the sensor, in milliseconds since the epoch.
@@ -394,7 +427,9 @@ export function wireDraftValuesPanel(root, options) {
   let appliedScale = null;
   // Whether the selection is the next range proposed after Add, rather than one the user chose.
   let proposed = false;
-  const defaultDuration = formatIsoDuration(defaultDraftDuration(opts.resolutionMs));
+  const defaultDuration = opts.calendar
+    ? eventsDuration(1, opts.resolutionMs, opts.calendar)
+    : formatIsoDuration(defaultDraftDuration(opts.resolutionMs));
   if (!durationInput.value) durationInput.value = defaultDuration;
 
   const unavailable = draftValuesUnavailableReason(opts.resolutionMs, opts.isTouch);
@@ -547,7 +582,7 @@ export function wireDraftValuesPanel(root, options) {
     // Turn a stroke drawn on the chart into draft values, replacing what it overlaps.
     addStroke(stroke) {
       if (!drawing || !stroke) return;
-      const drawn = strokeToDrafts(stroke.points, opts.resolutionMs, opts.getAnchorMs(), stroke.step);
+      const drawn = strokeToDrafts(stroke.points, opts.resolutionMs, opts.getAnchorMs(), stroke.step, opts.calendar);
       if (drawn.length > MAX_DRAFT_SLOTS) {
         showToastIfAvailable("That line crosses " + drawn.length + " slots; please draw at most " + MAX_DRAFT_SLOTS + " at once.", "error");
         return;
@@ -611,7 +646,7 @@ export function wireDraftValuesPanel(root, options) {
         render();
         return;
       }
-      const selected = selectionToSlots(range, opts.resolutionMs, opts.getAnchorMs());
+      const selected = selectionToSlots(range, opts.resolutionMs, opts.getAnchorMs(), opts.calendar);
       if (selected.length > MAX_DRAFT_SLOTS) {
         showToastIfAvailable(
           "That selection holds " + selected.length + " slots; please select at most " + MAX_DRAFT_SLOTS + " at once.",
@@ -624,7 +659,9 @@ export function wireDraftValuesPanel(root, options) {
         opts.chart.showSelection(covered);
         if (covered) {
           startInput.value = toDatetimeLocalValue(covered.start);
-          durationInput.value = formatIsoDuration(covered.end - covered.start);
+          durationInput.value = opts.calendar
+            ? eventsDuration(slots.length, opts.resolutionMs, opts.calendar)
+            : formatIsoDuration(covered.end - covered.start);
           durationInput.classList.remove("is-invalid");
         }
       }
@@ -637,7 +674,7 @@ export function wireDraftValuesPanel(root, options) {
       durationInput.classList.toggle("is-invalid", durationInput.value.trim() !== "" && duration === null);
       if (!isFinite(start.getTime()) || duration === null) return;
       // Starting to record must not lose what was typed, so it is read before.
-      const range = rangeFromStartAndDuration(start, duration);
+      const range = rangeFromStartAndDuration(start, duration, opts.calendar);
       await controller.record();
       controller.select(range);
     },
@@ -653,7 +690,7 @@ export function wireDraftValuesPanel(root, options) {
       clearSelection();
       if (duration !== null) {
         startInput.value = toDatetimeLocalValue(end);
-        controller.select(rangeFromStartAndDuration(end, duration));
+        controller.select(rangeFromStartAndDuration(end, duration, opts.calendar));
         proposed = slots.length > 0;
       }
       render();

@@ -7,7 +7,7 @@
     },
     "termsOfService": null,
     "title": "FlexMeasures",
-    "version": "1.2.1"
+    "version": "1.3.0"
   },
   "externalDocs": {
     "description": "FlexMeasures runs on the open source FlexMeasures technology. Read the docs here.",
@@ -413,7 +413,7 @@
       },
       "patch": {
         "summary": "Update a sensor",
-        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
+        "description": "This endpoint updates the descriptive data of an existing sensor.\n\nAny subset of sensor fields can be sent.\nHowever, the following fields are not allowed to be updated:\n- id\n- generic_asset_id\n- entity_address\n\nOnly admin users have rights to update the sensor fields. Be aware that changing unit, event resolution and knowledge horizon should currently only be done on sensors without existing belief data (to avoid a serious mismatch), or if you really know what you are doing.\nChanging the timezone of a sensor that records per day, month or year (such as `P1D`) is refused (422) once it has data.\n\nSend the ETag from GET in an If-Match header to have the update refused (412) if the sensor changed since you read it.\nAttributes are replaced as a whole, so this keeps you from overwriting what another client changed meanwhile.\n\nWith the namespace parameter (e.g. ?namespace=s2), the body holds only that top-level key's new contents, which replace that namespace alone.\nClients that each keep to their own namespace then do not get in each other's way.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -526,7 +526,7 @@
     "/api/v3_0/sensors/{id}/annotations": {
       "delete": {
         "summary": "Delete sensor annotations",
-        "description": "This endpoint deletes the annotations of a sensor. Optionally, filter by source, start time and/or end time. Only annotations that lie entirely between the start and end times are deleted. An annotation that is also registered on another sensor, an asset or an account is only removed from this sensor.\n",
+        "description": "This endpoint deletes the annotations of a sensor. Optionally, filter by source, start time and/or end time. Only annotations that lie entirely between the start and end times are deleted. Without a request body, all annotations of the sensor are deleted. An annotation that is also registered on another sensor, an asset or an account is only removed from this sensor.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -660,7 +660,7 @@
     "/api/v3_0/sensors/{id}/data": {
       "delete": {
         "summary": "Delete sensor data",
-        "description": "This endpoint deletes data for a sensor. Optionally, filter by source, start time and/or end time. A missing source means all sources are deleted.\n",
+        "description": "This endpoint deletes data for a sensor. Optionally, filter by source, start time and/or end time. A missing source means all sources are deleted. Without a request body, all data of the sensor is deleted.\n",
         "security": [
           {
             "ApiKeyAuth": []
@@ -1252,7 +1252,7 @@
                           },
                           "curve": {
                             "type": "array",
-                            "description": "The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.\nLinear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies. At a jump at exactly zero deviation, the device keeps its scheduled value.\nEach setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.\nThe capacities of groups the device belongs to are left to the client, by way of `groups`.\nWhether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.\nA slot where the device does not react gets a single point at the scheduled value.\n",
+                            "description": "The device's setpoint for each deviation from the reference, as [deviation, setpoint] pairs with ascending deviations.\nLinear between two points and flat beyond the first and last; a repeated deviation is a jump between two operation modes, and right at a jump the setpoint on the side of zero deviation applies. At a jump at exactly zero deviation, the device keeps its scheduled value.\nEach setpoint minimises the cost of every commitment the device moves at the connection: the price kink, site capacities, and custom commitments.\nThe capacities of groups the device belongs to are left to the client, by way of `groups`.\nWhether and when the device changes mode near a jump is the client's policy. Clients must evaluate curves of any number of points.\nA slot where the device does not react gets a single point at the scheduled value.\nSo does every slot of a device in a group with a `share` among its members, if the `FlexMeasures-Client-Version` header names a version of the FlexMeasures Client that ignores shares (before v0.12.0); its `groups` are then left out.\n",
                             "items": {
                               "type": "array",
                               "items": {
@@ -1264,7 +1264,7 @@
                           },
                           "groups": {
                             "type": "array",
-                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that the group's flow stays within `reference + range`,\ngiven what the group's other members (`members`, by power sensor) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
+                            "description": "Only present where the device belongs to a group of devices with its own capacities, such as a feeder or a hybrid inverter,\nor to several groups, such as the phases of a connection.\nPer group, its own reference (its planned flow) and the range within which its flow may deviate from it.\nThe client caps the device's setpoint so that each group's flow stays within its `reference + range`,\ngiven what the group's other members (`members`, by power sensor) run at that moment, and their plans for those it does not know;\nwhat the cap leaves of the deviation passes to the devices after it in the order of the flex-model, as any deviation a device does not absorb.\n",
                             "items": {
                               "type": "object",
                               "properties": {
@@ -1275,9 +1275,19 @@
                                 "members": {
                                   "type": "array",
                                   "items": {
-                                    "type": "object"
+                                    "type": "object",
+                                    "properties": {
+                                      "sensor": {
+                                        "type": "integer",
+                                        "description": "The member's power sensor."
+                                      },
+                                      "share": {
+                                        "type": "number",
+                                        "description": "The share of the member's power that counts towards the group, above 0 and below 1.\nOnly present for a member that does not count in full.\n"
+                                      }
+                                    }
                                   },
-                                  "description": "The power sensors of the group's devices, as sensor references, such as `{\"sensor\": 15}`."
+                                  "description": "The power sensors of the group's devices, as sensor references, such as `{\"sensor\": 15}`.\nA member of which only a share of its power counts towards the group (such as a three-phase device on one phase) comes with that `share`, such as `{\"sensor\": 15, \"share\": 0.5}`:\na deviation of the member from its plan then moves the group's flow by that share of it, so in the member's own power, the group's room is divided by the share.\n"
                                 },
                                 "reference": {
                                   "type": "number",
@@ -7235,7 +7245,7 @@
             "example": true
           },
           "commitments": {
-            "description": "Prior commitments. Each commitment needs a `name` and a `baseline`, plus at least one deviation price (`up-price` and/or `down-price`); its `commodity` defaults to electricity.\nYou can find more information in [the docs](/ui/static/documentation/html/search.html?q=commitments).\n",
+            "description": "Prior commitments. Each commitment needs a `name` and a `baseline`, plus at least one deviation price (`up-price` and/or `down-price`); its `commodity` defaults to electricity.\nTo penalise falling short of the baseline, give a negative `down-price`: a positive one rewards it.\nYou can find more information in [the docs](/ui/static/documentation/html/search.html?q=commitments).\n",
             "example": [
               {
                 "name": "capacity contract",
@@ -7353,7 +7363,9 @@
         "properties": {
           "model": {
             "type": "string",
-            "default": "CustomLGBM"
+            "default": "CustomLGBM",
+            "description": "Which model to train and forecast with. Defaults to 'CustomLGBM' (LightGBM).",
+            "example": "CustomLGBM"
           },
           "future-regressors": {
             "type": "array",
@@ -7537,7 +7549,7 @@
           "prior": {
             "type": "string",
             "format": "date-time",
-            "description": "The forecaster is only allowed to take into account sensor data that has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time). By default, the most recent sensor data is used. This field is especially useful for running simulations.",
+            "description": "The forecaster is only allowed to take into account sensor data that has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time). By default, the most recent sensor data is used. This field is especially useful for running simulations. With forecasts from multiple viewpoints (see forecast-frequency), it applies to the first one, and moves along with each later one.",
             "example": "2026-01-15T10:00+01:00"
           },
           "forecast-frequency": {
@@ -7842,6 +7854,30 @@
         ],
         "additionalProperties": false
       },
+      "GroupMembership": {
+        "type": "object",
+        "properties": {
+          "sensor": {
+            "type": "integer"
+          },
+          "asset": {
+            "type": "integer"
+          },
+          "share": {
+            "description": "The share of the device's power that counts towards the group, as a fraction, a percentage or a number. Defaults to 100%.",
+            "example": "1/3",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ]
+          }
+        },
+        "description": "Membership of a group of devices whose aggregate power is constrained, with the share of the device's power that counts towards the group."
+      },
       "AnnotationSchema": {
         "type": "object",
         "properties": {
@@ -7977,7 +8013,7 @@
             "default": null,
             "minimum": 1,
             "maximum": 20,
-            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only forecast and schedule automations retry; for other types, leave it null.",
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": 5
           },
           "dispatch-retry-delay": {
@@ -7986,7 +8022,7 @@
               "null"
             ],
             "default": null,
-            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
+            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": "PT5M",
             "format": "duration"
           },
@@ -7998,7 +8034,7 @@
             "default": 0,
             "minimum": 0,
             "maximum": 10,
-            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. Only forecast and schedule automations retry; for other types, leave it 0.",
+            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry jobs that failed by themselves. A job that lost its worker is retried once in any case, and one that lost its connection to the database or Redis twice. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
             "example": 2
           },
           "job-retry-delay": {
@@ -8105,7 +8141,7 @@
             ],
             "minimum": 1,
             "maximum": 20,
-            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. Only forecast and schedule automations retry; for other types, leave it null.",
+            "description": "How often a runner may try to queue the jobs of one scheduled run, the first try included, before giving up on it (1 to 20). Null keeps the default of 5. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": 5
           },
           "dispatch-retry-delay": {
@@ -8113,7 +8149,7 @@
               "string",
               "null"
             ],
-            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour.",
+            "description": "How long to wait before trying again to queue the jobs of a run, after a try that failed, as an ISO 8601 duration of at most a day, such as PT10M. Null waits longer after each try: not at all after the first, then 1, 2, 4 minutes, and so on, up to an hour. An automation of a plugin's type can only set this if the plugin declares its runs safe to queue again.",
             "example": "PT5M",
             "format": "duration"
           },
@@ -8124,7 +8160,7 @@
             ],
             "minimum": 0,
             "maximum": 10,
-            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry failed jobs. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. Only forecast and schedule automations retry; for other types, leave it 0.",
+            "description": "How often a failed job of a scheduled run is queued again, before the run counts as failed (0 to 10). Defaults to 0, which does not retry jobs that failed by themselves. A job that lost its worker is retried once in any case, and one that lost its connection to the database or Redis twice. Only failed jobs and the jobs waiting for them are queued again, and only until the automation's next run is due. An automation of a plugin's type can only set this if the plugin declares its jobs safe to retry.",
             "example": 2
           },
           "job-retry-delay": {
@@ -8475,7 +8511,7 @@
           },
           "timezone": {
             "type": "string",
-            "description": "The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions.",
+            "description": "The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions. Days, months and years start at midnight in this timezone, also when data is resampled to them. The timezone of a sensor with a resolution of `P1D` (or in months or years) can no longer be changed once it has data.",
             "example": "Europe/Amsterdam",
             "enum": [
               "Africa/Abidjan",
@@ -8915,7 +8951,7 @@
           },
           "event_resolution": {
             "type": "string",
-            "description": "The duration of events recorded by the sensor.",
+            "description": "The duration of events recorded by the sensor, in ISO 8601 duration format. Calendar units differ from time: `P1D` is a day on the calendar of the sensor's timezone, which lasts 23 or 25 hours when the clock changes, whereas `PT24H` always lasts 24 hours. Likewise, `P1M` is a calendar month and `P1Y` a calendar year. Use `PT0M` for a sensor that records instantaneous values.",
             "example": "PT15M",
             "format": "duration"
           },
@@ -8925,7 +8961,7 @@
             "description": "Obsolete identifier from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/)."
           },
           "attributes": {
-            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, `minimum` or `point`, after the cell methods of the CF conventions) says how each value relates to its interval, which decides how data posted at another resolution is resampled: changes over the interval (`sum`) are split and summed, levels, flows and prices (`mean`, the default) are repeated and averaged, bounds (`maximum`, `minimum`) are repeated and aggregated by maximum or minimum, and instants (`point`) are repeated and the last value per interval is kept.",
+            "description": "JSON serializable attributes to store arbitrary information on the sensor. A few attributes lead to special behaviour, such as `consumption_is_positive`, which informs the platform whether consumption values should be saved (and shown in charts) as positive or negative values, `floor_datetimes_to_resolution`, which controls whether off-clock datetimes are floored to a non-instantaneous sensor's resolution, and `frequency`, which rounds incoming instantaneous measurements to a configured Pandas frequency. `cell-method` (`sum`, `mean`, `maximum`, `minimum` or `point`, after the cell methods of the CF conventions) says how each value relates to its interval, which decides how data posted at another resolution is resampled: changes over the interval (`sum`) are split and summed, levels, flows and prices (`mean`, the default) are repeated and averaged, bounds (`maximum`, `minimum`) are repeated and aggregated by maximum or minimum. Instants (`point`) need a sensor with a resolution of zero (`PT0M`). `interpolate: monotone` lets forecasts of a sensor with a finer resolution use a smooth curve that preserves this sensor's averages, rather than hold each value. On charts of instantaneous sensors, `interpolate` sets how the line is drawn.",
             "example": "{\"consumption_is_positive\": true, \"floor_datetimes_to_resolution\": true}"
           },
           "generic_asset_id": {
@@ -9114,6 +9150,9 @@
             "type": "string"
           }
         },
+        "required": [
+          "uploaded-files"
+        ],
         "additionalProperties": false
       },
       "User": {
@@ -9299,11 +9338,22 @@
             }
           },
           "group": {
-            "description": "Reference to a group of devices whose aggregate power is constrained. The recommended form identifies the group by the `asset` that represents the shared equipment (`{\"asset\": <id>}`, e.g. a sub-EMS asset in the tree); a power `sensor` (`{\"sensor\": <id>}`) is also accepted - give exactly one of the two.\nThe referenced asset or sensor should itself get its own flex-model entry defining the group's `power-capacity` (hard constraint) and/or `consumption-capacity`/`production-capacity` (soft constraints with default breach prices).\nWhen the group is referenced by `asset`, the group entry defines no power sensor of its own; the group's aggregate power is saved via that entry's own `consumption` and/or `production` output sensors, following the usual output-sensor conventions.\nWhen the group is referenced by `sensor`, the group's scheduled aggregate power is saved directly to that group sensor.\n",
+            "description": "Reference to a group of devices whose aggregate power is constrained. The recommended form identifies the group by the `asset` that represents the shared equipment (`{\"asset\": <id>}`, e.g. a sub-EMS asset in the tree); a power `sensor` (`{\"sensor\": <id>}`) is also accepted - give exactly one of the two.\nThe referenced asset or sensor should itself get its own flex-model entry defining the group's `power-capacity` (hard constraint) and/or `consumption-capacity`/`production-capacity` (soft constraints with default breach prices).\nWhen the group is referenced by `asset`, the group entry defines no power sensor of its own; the group's aggregate power is saved via that entry's own `consumption` and/or `production` output sensors, following the usual output-sensor conventions.\nWhen the group is referenced by `sensor`, the group's scheduled aggregate power is saved directly to that group sensor.\nA `share` says how much of the device's own power counts towards the group, as a fraction (`\"1/3\"`), a percentage (`\"50%\"`) or a number (`0.5`); by default, the device counts in full.\nA device behind several pieces of equipment that each have a limit of their own, such as the phases of a connection, lists them: `[{\"asset\": 7, \"share\": \"1/3\"}, {\"asset\": 8, \"share\": \"1/3\"}, {\"asset\": 9, \"share\": \"1/3\"}]` for a balanced three-phase device.\nA device can only belong to several groups if none of these belongs to a group itself, and, if the device sets `react`, if none of them has a soft constraint.\n",
             "example": {
               "asset": 7
             },
-            "$ref": "#/components/schemas/GroupReference"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GroupMembership"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/GroupMembership"
+                },
+                "minItems": 1
+              }
+            ]
           },
           "inflexible-consumption": {
             "description": "Power (or energy) sensors representing loads that are relevant, but not flexible in the timing of their demand.\nFor example, a sensor recording the power of a base load that is connected behind the main meter, and whose consumption falls under the same contract as the flexible device(s) being scheduled.\nTheir power demand cannot be adjusted but still matters for finding the best schedule for other devices.\n\nThe sign convention is determined by the key name: positive values denote consumption.\nSensors that explicitly record consumption as negative values (`consumption_is_positive` attribute set to false) are rejected here; list them under `inflexible-production` instead.\n\nEach entry is a sensor reference, optionally with source filters. In the flex-context this is a list of such references (site-level base load); in a flex-model entry it is a single reference, so that an inflexible device modelled as its own asset can join a `group` like any other member.\n",

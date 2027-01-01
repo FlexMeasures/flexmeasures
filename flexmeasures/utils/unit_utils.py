@@ -11,9 +11,12 @@ Percentages can be converted to units of some physical capacity if a capacity is
 
 from __future__ import annotations
 
+import math
 import numbers
+import re
 import tokenize
 from datetime import timedelta
+from fractions import Fraction
 from typing import Any
 
 from moneyed import list_all_currencies, Currency
@@ -21,6 +24,7 @@ import numpy as np
 import pandas as pd
 import pint
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 
 # Create custom template
 custom_template = [f"{c} = [currency_{c}]" for c in list_all_currencies()]
@@ -548,11 +552,49 @@ def _convert_time_units(
         return pd.to_timedelta(data) / pd.Timedelta(to_unit)
 
 
+def _anchor_resolution(
+    resolution: NominalDuration, data: pd.Series | list | int | float
+) -> pd.TimedeltaIndex:
+    """Look up how long each event lasts, given a resolution with calendar units and data indexed by event start."""
+    index = getattr(data, "index", None)
+    if isinstance(index, pd.MultiIndex):
+        index = index.get_level_values("event_start")
+    if not isinstance(index, pd.DatetimeIndex):
+        raise ValueError(
+            f"Converting units over events of {resolution} requires knowing when each of the events starts."
+        )
+    return resolution.anchor(index)
+
+
+def _multiplier_by_duration(
+    data: pd.Series | list | int | float,
+    from_unit: str,
+    to_unit: str,
+    event_resolution: timedelta | NominalDuration | pd.TimedeltaIndex | None,
+) -> float | np.ndarray:
+    """Determine the multiplier for a conversion that uses the duration of the events: one number, or one per data point if the durations may differ."""
+    if isinstance(event_resolution, NominalDuration):
+        event_resolution = _anchor_resolution(event_resolution, data)
+    if not isinstance(event_resolution, pd.TimedeltaIndex):
+        return determine_unit_conversion_multiplier(
+            from_unit, to_unit, event_resolution
+        )
+    # Most events last equally long, so look up each duration only once
+    codes, durations = pd.factorize(event_resolution)
+    multipliers = [
+        determine_unit_conversion_multiplier(
+            from_unit, to_unit, duration.to_pytimedelta()
+        )
+        for duration in durations
+    ]
+    return np.array(multipliers, dtype=float)[codes]
+
+
 def convert_units(
     data: tb.BeliefsSeries | pd.Series | list[int | float | None] | int | float,
     from_unit: str,
     to_unit: str,
-    event_resolution: timedelta | None = None,
+    event_resolution: timedelta | NominalDuration | pd.TimedeltaIndex | None = None,
     capacity: str | None = None,
 ) -> pd.Series | list[int | float | None] | int | float:
     """Updates data values to reflect the given unit conversion.
@@ -561,6 +603,11 @@ def convert_units(
     - from_unit="datetime"          (with data point such as "2023-05-02", "2023-05-02 05:14:49" or "2023-05-02 05:14:49 +02:00")
     - from_unit="dayfirst datetime" (with data point such as "02-05-2023")
     - from_unit="timedelta"         (with data point such as "0 days 01:18:25")
+
+    Conversions between a flow and a stock change (such as from kW to kWh) use the duration of the events:
+    pass their resolution, or a duration for each data point.
+    If the resolution has calendar units (such as P1D), then not all events last equally long,
+    so the data should be a series indexed by the start of each event.
 
     During numeric list conversions, ``None`` values become ``NaN`` so gaps are preserved.
     """
@@ -606,8 +653,8 @@ def convert_units(
                 if event_resolution is None and isinstance(data, tb.BeliefsSeries):
                     event_resolution = data.event_resolution
 
-                multiplier = determine_unit_conversion_multiplier(
-                    from_unit, to_unit, event_resolution
+                multiplier = _multiplier_by_duration(
+                    data, from_unit, to_unit, event_resolution
                 )
                 to_magnitudes = from_magnitudes * multiplier
 
@@ -626,3 +673,41 @@ def convert_units(
             # int or float
             data = to_magnitudes[0]
     return data
+
+
+def parse_share(value: Any) -> Fraction:
+    """Read a share of a whole, written as a fraction ("1/3"), a percentage ("33.3%") or a number (0.333).
+
+    The result is exact, so that three shares of "1/3" add up to one.
+
+    >>> parse_share("1/3")
+    Fraction(1, 3)
+    >>> parse_share("50%")
+    Fraction(1, 2)
+    >>> parse_share(0.25)
+    Fraction(1, 4)
+
+    :raises ValueError: When the value is not written as a share, or lies outside the range above 0% up to 100%.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{value!r} is not a share.")
+    if isinstance(value, (int, float, Fraction)):
+        text = str(value)
+        share = Fraction(text) if math.isfinite(value) else None
+    else:
+        text = value.strip() if isinstance(value, str) else ""
+        share = None
+        # The length is limited, as an exact fraction gets as long as its text.
+        if len(text) <= 32 and re.fullmatch(
+            r"\d+(\.\d+)?\s*(%|/\s*\d+(\.\d+)?)?", text, flags=re.ASCII
+        ):
+            numerator, _, denominator = text.partition("/")
+            if numerator.endswith("%"):
+                numerator, denominator = numerator[:-1], "100"
+            divisor = Fraction((denominator or "1").strip())
+            share = Fraction(numerator.strip()) / divisor if divisor else None
+    if share is None:
+        raise ValueError(f"{value!r} is not a share.")
+    if not 0 < share <= 1:
+        raise ValueError(f"{value!r} is not above 0% and at most 100%.")
+    return share

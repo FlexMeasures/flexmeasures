@@ -17,9 +17,11 @@ from sqlalchemy.schema import UniqueConstraint
 from sqlalchemy import inspect
 from sqlalchemy.dialects.postgresql import JSONB
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 from timely_beliefs.beliefs.materialized_views import get_most_recent_beliefs_mview
 from timely_beliefs.beliefs.probabilistic_utils import get_median_belief
 import timely_beliefs.utils as tb_utils
+from timely_beliefs.utils import subtract_resolution
 
 from flexmeasures.auth.policy import AuthModelMixin, ACCOUNT_ADMIN_ROLE, CONSULTANT_ROLE
 from flexmeasures.data import db
@@ -32,13 +34,17 @@ from flexmeasures.data.models.parsing_utils import (
 from flexmeasures.data.services.annotations import prepare_annotations_for_chart
 from flexmeasures.data.services.timerange import get_timerange
 from flexmeasures.data.queries.utils import get_source_criteria
-from flexmeasures.data.services.time_series import aggregate_values
+from flexmeasures.data.services.time_series import (
+    aggregate_values,
+    unique_sources,
+)
 from flexmeasures.utils.entity_address_utils import (
     EntityAddressException,
     build_entity_address,
 )
 from flexmeasures.utils.time_utils import (
     truncated_integer_epochs,
+    typical_length,
     with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import (
@@ -543,13 +549,15 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
                 "name": sensor_dict.get("name", ""),
                 "unit": sensor_dict.get("sensor_unit", self.unit),
                 "event_resolution": sensor_dict.get(
-                    "event_resolution", self.event_resolution.total_seconds()
+                    "event_resolution",
+                    typical_length(self.event_resolution).total_seconds(),
                 ),
                 "description": sensor_dict.get("description", ""),
                 "asset_id": sensor_dict.get(
                     "asset_id", getattr(self, "generic_asset_id", None)
                 ),
                 "asset_description": sensor_dict.get("asset_description", ""),
+                **self.calendar,
             }
 
             all_records, sources_metadata = compress_belief_records(df, self.id)
@@ -717,10 +725,27 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             id=self.id,
             name=self.name,
             sensor_unit=self.unit,
-            event_resolution=self.event_resolution.total_seconds(),
+            event_resolution=typical_length(self.event_resolution).total_seconds(),
             description=f"{self.name} ({self.generic_asset.name})",
             asset_description=f"{self.generic_asset.name}"
             + (f" ({parent_asset.name})" if parent_asset is not None else ""),
+            **self.calendar,
+        )
+
+    @property
+    def calendar(self) -> dict[str, dict]:
+        """What a chart needs to know to find the end of each event, in case the resolution has calendar units; empty otherwise.
+
+        The event_resolution in seconds is just an average then, as not all days, months or years last equally long.
+        """
+        if not isinstance(self.event_resolution, NominalDuration):
+            return {}
+        return dict(
+            calendar=dict(
+                months=self.event_resolution.months,
+                days=self.event_resolution.days,
+                timezone=self.timezone,
+            )
         )
 
     def to_dict(self) -> dict:
@@ -821,7 +846,9 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
                     # exclusive
                     belief_q = belief_q.where(
                         TimedBelief.event_start
-                        > event_ends_after - self.event_resolution
+                        > subtract_resolution(
+                            event_ends_after, self.event_resolution, self.timezone
+                        )
                     )
 
             if event_starts_before is not None and not pd.isnull(event_starts_before):
@@ -839,7 +866,11 @@ class Sensor(db.Model, tb.SensorDBMixin, AuthModelMixin, OrderByIdMixin):
             if event_ends_before:
                 belief_q = belief_q.where(
                     TimedBelief.event_start
-                    <= pd.Timestamp(event_ends_before) - self.event_resolution
+                    <= subtract_resolution(
+                        pd.Timestamp(event_ends_before),
+                        self.event_resolution,
+                        self.timezone,
+                    )
                 )
 
             q = select(DataSource).where(DataSource.id.in_(belief_q.distinct()))
@@ -973,6 +1004,22 @@ def _first_of_each_group(order: np.ndarray, keys: tuple[np.ndarray, ...]) -> np.
             changed |= sorted_key[1:] != sorted_key[:-1]
         is_first[1:] = changed
     return order[is_first]
+
+
+def _is_deterministic(bdf: tb.BeliefsDataFrame) -> bool:
+    """Whether each belief is described by a single value, i.e. whether the frame's probabilistic depth is 1.
+
+    Beliefs that all have the same cumulative probability are told apart by the rest of their index,
+    which is much faster to check than counting the values of each belief, as the lineage does.
+    """
+    probabilities = bdf.index.get_level_values("cumulative_probability").to_numpy()
+    if (
+        len(probabilities) > 0
+        and (probabilities == probabilities[0]).all()
+        and bdf.index.is_unique
+    ):
+        return True
+    return bdf.lineage.probabilistic_depth == 1
 
 
 def _belief_recency(bdf: tb.BeliefsDataFrame) -> np.ndarray:
@@ -1329,21 +1376,18 @@ class TimedBelief(db.Model, tb.TimedBeliefDBMixin):
                 # so it does not need this pass first.
                 bdf = keep_latest_version(bdf=bdf)
             if one_deterministic_belief_per_event:
-                if (
-                    bdf.lineage.number_of_sources <= 1
-                    and bdf.lineage.probabilistic_depth == 1
-                ):
+                if len(unique_sources(bdf)) <= 1 and _is_deterministic(bdf):
                     # Fast track, no need to loop over beliefs
                     pass
                 else:
-                    if bdf.lineage.probabilistic_depth != 1:
+                    if not _is_deterministic(bdf):
                         # Make the beliefs deterministic, so that one of them can be chosen.
                         bdf = bdf.for_each_belief(get_median_belief)
                     bdf = _select_latest_version_and_belief_per_event(
                         bdf, preferred_sources=parsed_source_entries
                     )
             elif one_deterministic_belief_per_event_per_source:
-                if len(bdf) == 0 or bdf.lineage.probabilistic_depth == 1:
+                if len(bdf) == 0 or _is_deterministic(bdf):
                     # Fast track, no need to loop over beliefs
                     pass
                 else:

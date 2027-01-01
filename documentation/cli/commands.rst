@@ -111,7 +111,7 @@ of which some are referred to in this documentation.
 ================================================= =======================================
 ``flexmeasures monitor latest-run``               Check if the given task's last successful execution happened less than the allowed time ago.
 ``flexmeasures monitor last-seen``                Check if given users last contact (via a request) happened less than the allowed time ago.
-``flexmeasures monitor automations``              Email a digest of the automation runs that failed since the last check.
+``flexmeasures monitor automations``              Email a digest of the automation runs that failed, or were not dispatched, since the last check.
 ================================================= =======================================
 
 
@@ -136,7 +136,9 @@ of which some are referred to in this documentation.
 ---------------------------------------------
 
 ================================================= =======================================
+``flexmeasures db-ops disable-timescaledb``       Store time series data in a plain table again, after ``enable-timescaledb``.
 ``flexmeasures db-ops dump``                      Create a dump of all current data (using ``pg_dump``).
+``flexmeasures db-ops enable-timescaledb``        Store time series data in a compressed TimescaleDB hypertable (optional, needs TimescaleDB on the server).
 ``flexmeasures db-ops load``                      Load backed-up contents (see ``db-ops save``), run ``reset`` first.
 ``flexmeasures db-ops reset``                     Reset database data and re-create tables from data model.
 ``flexmeasures db-ops restore``                   Restore the dump file, see ``db-ops dump`` (run ``reset`` first).

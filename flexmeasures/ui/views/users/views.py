@@ -142,4 +142,5 @@ class UserCrudUI(FlaskView):
         return render_flexmeasures_template(
             "users/user_audit_log.html",
             user=user,
+            breadcrumb_info=get_breadcrumb_info(user),
         )

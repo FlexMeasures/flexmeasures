@@ -2,6 +2,7 @@
 
 import json
 
+import pandas as pd
 import pytest
 
 from flexmeasures.data.models.charts.chart_types import CHARGE_POINT_CHART_NAMES
@@ -212,7 +213,7 @@ def test_charge_point_sessions_keep_their_own_tooltip(assert_js):
 
         check("the session chart renders", option.series.length >= 2);
         const session = option.series.find((series) => series.tooltip && series.tooltip.formatter);
-        const tooltip = session.tooltip.formatter();
+        const tooltip = session.tooltip.formatter({dataIndex: 0});
         check("session start stays visible", tooltip.includes("Arrival"));
         check("session end stays visible", tooltip.includes("Departure"));
         check("session asset stays visible", tooltip.includes("Charger 4"));
@@ -326,6 +327,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
             chart.dispatchAction({type: "dataZoom", dataZoomIndex: 0, startValue: start + fromHour * hour, endValue: start + toHour * hour});
             await new Promise((resolve) => setTimeout(resolve, 300));
         };
+        // Two ends, and the point that separates the session from the next one.
         const sessionPoints = () => {
             const counts = [];
             chart.getModel().eachSeries((series) => {
@@ -336,7 +338,7 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
         const powerAxisMax = () => chart.getModel().getComponent("yAxis", 1).axis.scale.getExtent()[1];
 
         await zoomTo(4, 5);
-        check("zoomed into the middle of the session, it is still drawn", sessionPoints().length > 0 && sessionPoints().every((n) => n === 2), JSON.stringify(sessionPoints()));
+        check("zoomed into the middle of the session, it is still drawn", sessionPoints().length > 0 && sessionPoints().every((n) => n === 3), JSON.stringify(sessionPoints()));
         await zoomTo(14, 22);
         check("zoomed into the low second half, the power axis rescales to it", powerAxisMax() < 100, "axis max " + powerAxisMax());
 
@@ -346,8 +348,79 @@ def test_zooming_keeps_sessions_and_rescales_the_companion_subplots(
     """)
 
 
+def test_many_sessions_share_a_few_series_and_stay_apart(assert_js, echarts_available):
+    """However many sessions a charger has, the chart draws them with a few series, as ECharts slows down with each series.
+
+    The sessions sharing a series are still separate: no line joins one to the next, also when zoomed in,
+    and hovering each of them shows its own tooltip.
+    """
+    assert_js(
+        LOAD_ECHARTS + """
+        const { renderFastChart } = await import("/js/fast-chart.js?sessions-many");
+
+        const container = document.createElement("div");
+        container.id = "sessions-many";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const start = Date.parse("2026-09-21T10:00:00Z");
+        const hour = 3600000;
+        const count = 50;
+        const rows = [];
+        // A 6-hour session every 10 hours.
+        for (let i = 0; i < count; i++) {
+            for (const [id, name, offset] of [[1, "arrival", 0], [2, "departure", 6]]) {
+                const sensor = {id, name, unit: "s", asset_id: 4, asset_description: "Charger 4"};
+                rows.push({sensor, event_start: start + i * 10 * hour, event_value: start + (i * 10 + offset) * hour});
+            }
+        }
+        renderFastChart("sessions-many", rows, {
+            groupSpec: [], datasetName: "sessions", isSensorPage: false,
+            chartType: "charge-point-sessions", chargePointChart: {sessionsTitle: "Sessions"},
+        });
+        const chart = echarts.getInstanceByDom(container);
+        eq("one series for the lines and one for the hover areas", chart.getOption().series.length, 2);
+
+        // The stretches of line drawn, as the runs of points that are laid out on the canvas.
+        const stretches = () => {
+            const points = chart.getModel().getSeriesByIndex(0).getData().getLayout("points");
+            const lengths = [];
+            let length = 0;
+            for (let i = 0; i < points.length; i += 2) {
+                if (isNaN(points[i]) || isNaN(points[i + 1])) { lengths.push(length); length = 0; }
+                else { length += 1; }
+            }
+            if (length > 0) lengths.push(length);
+            return lengths;
+        };
+        eq("each session is a line of its own", stretches(), new Array(count).fill(2));
+
+        chart.dispatchAction({type: "dataZoom", dataZoomIndex: 0, startValue: start + 102 * hour, endValue: start + 124 * hour});
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        eq("zoomed in, the three sessions in view are still apart", stretches(), [2, 2, 2]);
+
+        const tooltipAt = async (time) => {
+            const [x, y] = chart.convertToPixel({xAxisIndex: 0, yAxisIndex: 0}, [time, 0]);
+            const rect = container.getBoundingClientRect();
+            const canvas = container.querySelector("canvas");
+            for (const dx of [0, 1]) {
+                canvas.dispatchEvent(new MouseEvent("mousemove", {clientX: rect.left + x + dx, clientY: rect.top + y, bubbles: true}));
+            }
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            const tooltip = [...container.children].find((el) => el.tagName === "DIV" && el.innerText.includes("Arrival"));
+            return tooltip && getComputedStyle(tooltip).visibility !== "hidden" && getComputedStyle(tooltip).opacity !== "0" ? tooltip.innerText : "";
+        };
+        const first = await tooltipAt(start + 105 * hour);
+        const second = await tooltipAt(start + 113 * hour);
+        // Of the 11th session (from hour 100) and the 12th (from hour 110).
+        check("a session's tooltip shows its own arrival", first.includes("14:00"), first);
+        check("the next session shows another tooltip", second !== "" && second !== first, second);
+    """,
+        timezone="UTC",
+    )
+
+
 def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_available):
-    """Hovering a session leaves the sessions of other chargers alone, while the ruler still highlights the power point below it.
+    """Hovering a session, or between two sessions, highlights no other charger, while the ruler still highlights the power point below it.
 
     The ruler highlights the point nearest in time on every linked subplot,
     and in the sessions subplot that is often a point of another charger's session.
@@ -399,6 +472,15 @@ def test_hovering_a_session_highlights_no_other_charger(assert_js, echarts_avail
         const highlightedNames = [...highlighted].join(", ");
         check("hovering Charger 4's session leaves Charger 5's alone", !highlighted.has("Charger 5"), highlightedNames);
         check("the ruler still highlights the power point below", highlighted.has("charge points power"), highlightedNames);
+
+        // Halfway between the rows of the two chargers, where there is no session.
+        highlighted.clear();
+        const nextY = chart.convertToPixel({xAxisIndex: 0, yAxisIndex: 0}, [start + 2.5 * hour, 1])[1];
+        for (const dx of [2, 3]) {
+            canvas.dispatchEvent(new MouseEvent("mousemove", {clientX: rect.left + x + dx, clientY: rect.top + (y + nextY) / 2, bubbles: true}));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        check("between two sessions, neither is highlighted", ![...highlighted].some((name) => name.startsWith("Charger")), [...highlighted].join(", "));
     """)
 
 
@@ -731,6 +813,62 @@ def test_yearly_bars_crossing_the_window_are_both_drawn(assert_js, echarts_avail
 
         await zoomTo(chart, Date.parse("2026-12-29T00:00:00Z"), Date.parse("2026-12-30T00:00:00Z"));
         eq("zoomed into the middle of the first event, it is still drawn", shownStarts(chart, half), ["2026-01-01"]);
+        """
+    )
+
+
+@pytest.mark.parametrize(
+    "calendar, starts",
+    [
+        ({"months": 1, "days": 0}, ["2026-01-01", "2026-02-01", "2026-03-01"]),
+        ({"months": 0, "days": 1}, ["2026-03-28", "2026-03-29", "2026-03-30"]),
+    ],
+)
+def test_bars_of_calendar_months_and_days_touch(
+    assert_js, echarts_available, calendar, starts
+):
+    """Each bar runs until the next one starts, without a gap or an overlap, although not all months and days last equally long."""
+    midnights = pd.DatetimeIndex(starts).tz_localize("Europe/Amsterdam")
+    end = midnights[-1] + pd.DateOffset(**calendar)
+    rows = [
+        {
+            "event_start": int(start.timestamp() * 1000),
+            "event_value": 10 + i,
+            "belief_horizon": 0,
+            "sensor": {
+                "id": 1,
+                "name": "Energy",
+                "unit": "kWh",
+                "event_resolution": 2629746 if calendar["months"] else 86400,
+                "calendar": {**calendar, "timezone": "Europe/Amsterdam"},
+            },
+            "source": {"id": 1, "name": "Meter", "type": "other"},
+        }
+        for i, start in enumerate(midnights)
+    ]
+    assert_js(
+        LOAD_ECHARTS
+        + f"""
+        const rows = {json.dumps(rows)};
+        const end = {int(end.timestamp() * 1000)};
+    """
+        + """
+        const { renderFastChart } = await import("/js/fast-chart.js?calendar-bars");
+        const container = document.createElement("div");
+        container.id = "calendar-bars";
+        container.style.cssText = "width: 1000px; height: 500px;";
+        document.body.appendChild(container);
+        const timeWindow = {start: rows[0].event_start, end: end};
+        renderFastChart("calendar-bars", rows, {chartType: "bar-chart", groupSpec: [], isSensorPage: true, datasetName: "energy", timeWindow});
+        const chart = echarts.getInstanceByDom(container);
+        const data = chart.getModel().getSeriesByIndex(0).getData();
+        const at = (t) => chart.convertToPixel({xAxisIndex: 0}, t).toFixed(1);
+        const edges = [...rows.map((row) => row.event_start), end];
+        rows.forEach((row, i) => {
+            const shape = data.getItemGraphicEl(i).shape;
+            eq(`bar ${i} runs from the start of its event until the next one starts`,
+               [shape.x.toFixed(1), (shape.x + shape.width).toFixed(1)], [at(edges[i]), at(edges[i + 1])]);
+        });
         """
     )
 

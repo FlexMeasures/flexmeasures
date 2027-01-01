@@ -225,6 +225,7 @@ def device_scheduler_highspy(  # noqa C901
     ) = None,
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
+    ems_constraint_shares: list[dict[int, float] | None] | None = None,
 ) -> tuple[list[pd.Series], float, HighspySolverResults, HighspyModel]:
     """Direct HiGHS implementation of ``device_scheduler``.
 
@@ -257,6 +258,7 @@ def device_scheduler_highspy(  # noqa C901
         device_power_bands=device_power_bands,
         coupling_groups=coupling_groups,
         balance_groups=balance_groups,
+        ems_constraint_shares=ems_constraint_shares,
     )
 
     # Local aliases, so that the model below reads as it did before the (solver-agnostic)
@@ -512,7 +514,7 @@ def device_scheduler_highspy(  # noqa C901
         np.tile([1.0, 1.0, -1.0], (nd, 1)),
     )
 
-    # ems_derivative_bounds: ems min <= sum of device flows <= ems max
+    # ems_derivative_bounds: ems min <= sum of device flows (times their shares) <= ems max
     for g in range(len(ems_constraints_list)):
         devices = ems_constraint_device_groups[g]
         if not devices:
@@ -520,7 +522,9 @@ def device_scheduler_highspy(  # noqa C901
         ems_min, ems_max = problem.ems_bounds[g]
         js = np.arange(T)
         idx = np.column_stack([col_ems + int(d) * T + js for d in devices])
-        rows.add_uniform_rows(ems_min, ems_max, idx, np.ones_like(idx, dtype=float))
+        rows.add_uniform_rows(
+            ems_min, ems_max, idx, np.tile(problem.ems_shares(g), (T, 1))
+        )
 
     # commitment_up/down_derivative_sign (only for non-convex cost curves):
     # up deviation active only if sign points up, down deviation only if down
@@ -583,7 +587,7 @@ def device_scheduler_highspy(  # noqa C901
         else:
             for dev in devices:
                 idx_cols.append(col_ems + int(dev) * T + jj)
-                val_cols.append(np.full(n_rows, -1.0))
+                val_cols.append(np.full(n_rows, -problem.commitment_share(c, dev)))
             offset = 0.0
         rows.add_uniform_rows(
             lb - quantity - offset,

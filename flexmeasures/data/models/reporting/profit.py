@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 import timely_beliefs as tb
+from timely_beliefs.utils import resolution_to_bins
 
 from flexmeasures.data.models.reporting import (
     INPUT_BOUND_KEYS,
@@ -16,7 +17,7 @@ from flexmeasures.data.schemas.reporting.profit import (
 )
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.schemas.sensors import SensorReference
-from flexmeasures.utils.time_utils import server_now, to_calendar_offset
+from flexmeasures.utils.time_utils import hours_per_event, server_now
 from flexmeasures.data.queries.utils import simplify_index
 from flexmeasures.utils.unit_utils import ur, determine_stock_unit, is_currency_unit
 
@@ -161,7 +162,9 @@ class ProfitOrLossReporter(Reporter):
 
         # compute energy flow from power flow
         if input_sensor.measures_power:
-            power_energy_data *= input_sensor.event_resolution / timedelta(hours=1)
+            power_energy_data *= hours_per_event(
+                power_energy_data.index, input_sensor.event_resolution
+            )
             power_energy_unit = ur.Unit(
                 determine_stock_unit(input_sensor.unit, time_unit="h")
             )
@@ -200,10 +203,12 @@ class ProfitOrLossReporter(Reporter):
             output_sensor = output_description["sensor"]
             _result = result.copy()
 
-            # resample result to the event_resolution of the output sensor
-            _result = _result.resample(
-                to_calendar_offset(output_sensor.event_resolution)
-            ).sum()
+            # resample result to the event_resolution of the output sensor, by the calendar of that sensor
+            _result = (
+                _result.tz_convert(output_sensor.timezone)
+                .resample(resolution_to_bins(output_sensor.event_resolution))
+                .sum()
+            )
 
             # convert BeliefsSeries into a BeliefsDataFrame
             _result["belief_time"] = belief_time

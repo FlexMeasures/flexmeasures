@@ -347,8 +347,7 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
           try {
             message = JSON.parse(xhr.responseText).message || message;
           } catch (e) {}
-          // showToast renders HTML, and the message may name things a user typed.
-          showToast(escapeHtml(message), "error");
+          showToast(message, "error");
           button.prop("disabled", false);
           // The job may have changed since the page loaded, for example when it was re-run elsewhere, so show its current state.
           if (jobsTable) jobsTable.ajax.reload(null, false);
