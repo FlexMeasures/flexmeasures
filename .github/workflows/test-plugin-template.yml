@@ -1,0 +1,24 @@
+name: Test plugin template
+
+# After each release, check that a newly generated plugin still works with it, using the CI of flexmeasures-plugin-template.
+# A release can break new plugins without any change to the template (as #2419 did, in v1.0.1).
+# This is a workflow of its own, rather than a job in pypi-publish.yml, so that nothing in the template can hold up publishing.
+# It also runs from main, so it covers patch releases of older versions, whose tags have an older pypi-publish.yml.
+# The template installs the latest release from PyPI, so a pre-release is skipped,
+# and after a patch release of an older version it is still the latest version that gets tested.
+on:
+  workflow_run:
+    workflows: ["Upload Python Package"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin-template:
+    # The publishing workflow only succeeds once the release can be installed from PyPI.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && !contains(github.event.workflow_run.head_branch, 'rc'))
+    uses: FlexMeasures/flexmeasures-plugin-template/.github/workflows/test-template.yml@main
