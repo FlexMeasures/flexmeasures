@@ -1173,3 +1173,10 @@ def test_a_user_has_one_source_per_type(db, app, setup_roles_users):
     assert (
         get_or_create_source(user, source_type="forecaster").id == forecaster_source.id
     )
+
+
+def test_reporter_data_source_records_version(db, app):
+    """A reporter's data source records the reporter version."""
+    reporter = AggregatorReporter(config={})
+    assert AggregatorReporter.__version__
+    assert reporter.data_source.version == str(AggregatorReporter.__version__)
