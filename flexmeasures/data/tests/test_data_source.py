@@ -22,7 +22,7 @@ from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetTy
 from flexmeasures.data.models.forecasting import Forecaster
 from flexmeasures.data.models.reporting import Reporter
 from flexmeasures.data.models.reporting.aggregator import AggregatorReporter
-from flexmeasures.data.models.time_series import Sensor
+from flexmeasures.data.models.time_series import Sensor, _is_deterministic
 from flexmeasures.data.services.data_sources import get_data_generator
 
 
@@ -766,6 +766,52 @@ def test_sensor_data_sources_and_data_source_sensors_load_fast(db, app):
     )
 
 
+@pytest.mark.parametrize(
+    "probabilities, expected",
+    [
+        # One value per belief, for two events
+        ([[0.5], [0.5]], True),
+        # One value per belief, but not at the same probability
+        ([[0.2], [0.5]], True),
+        # Several values for one of the beliefs
+        ([[0.2, 0.5, 0.8], [0.5]], False),
+        # The same value twice for one of the beliefs
+        ([[0.5, 0.5], [0.5]], False),
+        # No beliefs at all
+        ([], True),
+    ],
+)
+def test_is_deterministic_agrees_with_the_lineage(probabilities, expected):
+    """The fast check for deterministic beliefs answers the same as counting the values of each belief."""
+    sensor = tb.Sensor("A", event_resolution=timedelta(hours=1))
+    source = tb.BeliefSource("S")
+    start = pd.Timestamp("2026-01-01T00:00+00:00")
+    rows = [
+        (start + i * sensor.event_resolution, start, source, probability, 1.0)
+        for i, belief in enumerate(probabilities)
+        for probability in belief
+    ]
+    bdf = (
+        tb.BeliefsDataFrame(
+            pd.DataFrame(
+                rows,
+                columns=[
+                    "event_start",
+                    "belief_time",
+                    "source",
+                    "cumulative_probability",
+                    "event_value",
+                ],
+            ),
+            sensor=sensor,
+        )
+        if rows
+        else tb.BeliefsDataFrame(sensor=sensor)
+    )
+    assert _is_deterministic(bdf) == expected
+    assert (bdf.lineage.probabilistic_depth == 1) == expected
+
+
 def test_keep_latest_version_equivalence():
     """Compare keep_latest_version against a naive per-row reference implementation."""
     from packaging.version import Version
@@ -1100,3 +1146,30 @@ def test_a_forecaster_typed_reporter_source_serves_reporters_only(db, app):
     assert isinstance(as_reporter, AggregatorReporter)
     assert as_reporter.data_source is source
     assert as_forecaster is None
+
+
+def test_a_user_has_one_source_per_type(db, app, setup_roles_users):
+    """A user's data may be recorded under a source of another type than user, such as forecaster, which is a second source of that user.
+
+    Both keep the user's id and organisation, so either one's data stays traceable to who recorded it.
+    """
+    from flexmeasures.data.models.user import User
+    from flexmeasures.data.services.data_sources import get_or_create_source
+
+    user = db.session.get(User, setup_roles_users["Test Prosumer User"])
+
+    user_source = get_or_create_source(user)
+    forecaster_source = get_or_create_source(user, source_type="forecaster")
+
+    assert user_source.type == "user"
+    assert forecaster_source.type == "forecaster"
+    assert forecaster_source.id != user_source.id
+    for source in (user_source, forecaster_source):
+        assert source.user_id == user.id
+        assert source.account_id == user.account_id
+        assert source.name == user.username
+    # Asking again finds the same ones back.
+    assert get_or_create_source(user).id == user_source.id
+    assert (
+        get_or_create_source(user, source_type="forecaster").id == forecaster_source.id
+    )

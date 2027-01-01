@@ -1,0 +1,90 @@
+name: Released lines
+
+# Install the latest release of each supported release line from PyPI, without uv.lock, and create the app.
+# A new release of one of our dependencies can break what is already on PyPI: by December 2026, this had happened to the 1.0.x, 1.1.x and 1.2.x lines at once.
+# fresh-install.yml only checks main's own code. This workflow checks the releases from main too, as GitHub runs scheduled workflows on the default branch only.
+# A line that fails gets an issue, and needs a patch release (see documentation/dev/release_process.rst).
+on:
+  schedule:
+    - cron: "30 5 * * 1"  # Mondays, 05:30 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "ci/check_installed_app.py"
+      - "ci/check_released_lines.py"
+      - ".github/workflows/released-lines.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      checks: ${{ steps.list.outputs.checks }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: ".python-version"
+      - run: pip install packaging
+      - name: List the latest release of each line, with the oldest and newest Python it supports
+        id: list
+        run: |
+          checks=$(python ci/check_released_lines.py list)
+          echo "checks=$checks" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    needs: list
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list.outputs.checks) }}
+    name: ${{ matrix.version }} (Python ${{ matrix.python }})
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the release in a fresh environment, without uv.lock, and create the app
+        id: check
+        run: python ci/check_released_lines.py check "${{ matrix.version }}" "$RUNNER_TEMP/results"
+      - name: Keep the logs and the list of packages, to compare with when a later run fails
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.line }}-py${{ matrix.python }}-${{ steps.check.outcome == 'success' && 'passed' || 'failed' }}
+          path: ${{ runner.temp }}/results
+          retention-days: 90
+
+  report:
+    needs: [list, check]
+    # Only runs on main say something about the releases: a pull request may break the check itself.
+    if: ${{ !cancelled() && needs.list.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read  # to find the packages of the last run that passed
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: ".python-version"
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+          pattern: "*-py*"
+      - name: Open, update or close an issue for each release line
+        run: python ci/check_released_lines.py report results
+        env:
+          CHECKS: ${{ needs.list.outputs.checks }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

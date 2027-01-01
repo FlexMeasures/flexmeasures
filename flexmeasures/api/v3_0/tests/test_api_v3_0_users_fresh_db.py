@@ -46,13 +46,19 @@ def test_user_reset_password(
         if status_code != 200:
             return
 
-        assert fresh_db.session.execute(
-            select(AuditLog).filter_by(
-                affected_user_id=user2.id,
-                event=f"Password reset for user {user2.username}",
-                active_user_id=requesting_user.id,
-            )
-        ).scalar_one_or_none()
+        # both are recorded for the user and their organisation
+        for event in (
+            f"Password reset for user {user2.username}",
+            f"Reset password instructions sent for user {user2.username}",
+        ):
+            assert fresh_db.session.execute(
+                select(AuditLog).filter_by(
+                    affected_user_id=user2.id,
+                    affected_account_id=user2.account_id,
+                    event=event,
+                    active_user_id=requesting_user.id,
+                )
+            ).scalar_one_or_none()
 
         user2 = find_user_by_email("test_prosumer_user_2@seita.nl")
         assert len(outbox) == 2

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from timely_beliefs import NominalDuration
 from datetime import datetime, timedelta
 from http import HTTPStatus
 
@@ -3698,7 +3699,7 @@ class AssetAPI(FlaskView):
             beliefs = beliefs[(event_starts >= start) & (event_starts < end)]
             values = beliefs["event_value"]
             if (
-                sensor.event_resolution == timedelta(days=1)
+                sensor.event_resolution == NominalDuration(days=1)
                 and len(values) < expected_kpi_days
             ):
                 has_missing_kpi_days = True

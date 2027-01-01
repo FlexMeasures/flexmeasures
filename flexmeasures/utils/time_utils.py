@@ -15,6 +15,8 @@ import pandas as pd
 from pandas.tseries.frequencies import to_offset
 import pytz
 from dateutil import tz
+from timely_beliefs import NominalDuration, format_iso_duration
+from timely_beliefs.utils import parse_resolution, resolution_to_offset
 
 
 def server_now() -> datetime:
@@ -36,6 +38,38 @@ def ensure_local_timezone(
         return dt.tz_convert(tz_name)
     else:
         return dt.tz_localize(tz_name)
+
+
+def ensure_absolute_arithmetic(dt: datetime | None) -> datetime | None:
+    """Make sure that adding a timedelta to the datetime moves it by that much actual time.
+
+    A plain datetime in a region's timezone from zoneinfo or dateutil is moved on the wall clock instead:
+    the result is an hour off across a daylight saving time (DST) transition,
+    and it loses its `fold`, so a time in the repeated hour moves to the first occurrence of that hour.
+    Subtracting or comparing two such datetimes goes by the wall clock, too.
+    With pandas 3, `pd.Timestamp.to_pydatetime` returns such a datetime for any timestamp in a region's timezone.
+
+    Only such a datetime is converted, to a pd.Timestamp of the same instant in the same timezone.
+    Anything else is returned as is: a pd.Timestamp, and a datetime that is naive, in UTC, at a fixed offset or in a pytz timezone.
+
+    >>> from zoneinfo import ZoneInfo
+    >>> dt = datetime(2026, 3, 29, 3, 30, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    >>> (dt - timedelta(hours=1)).astimezone(timezone.utc).isoformat()
+    '2026-03-29T01:30:00+00:00'
+    >>> (ensure_absolute_arithmetic(dt) - timedelta(hours=1)).astimezone(timezone.utc).isoformat()
+    '2026-03-29T00:30:00+00:00'
+    """
+    if (
+        dt is None
+        or isinstance(dt, pd.Timestamp)
+        or dt.tzinfo is None
+        # A pytz timezone holds one fixed offset per datetime, so its arithmetic is absolute already.
+        or isinstance(dt.tzinfo, pytz.tzinfo.BaseTzInfo)
+        # Without a datetime to go by, only a timezone with a fixed offset knows its offset.
+        or dt.tzinfo.utcoffset(None) is not None
+    ):
+        return dt
+    return pd.Timestamp(dt)
 
 
 def as_server_time(dt: datetime) -> datetime:
@@ -118,9 +152,7 @@ def localized_datetime_str(dt: datetime, dt_format: str = "%Y-%m-%d %I:%M %p") -
     """
     if dt is None:
         dt = server_now()
-    local_tz = get_timezone()
-    local_dt = naive_utc_from(dt).astimezone(local_tz)
-    return local_dt.strftime(dt_format)
+    return as_server_time(dt).strftime(dt_format)
 
 
 def naturalized_datetime_str(
@@ -168,6 +200,75 @@ def naturalized_datetime_str(
         return naturaldate(local_dt)
 
 
+def typical_length(resolution: timedelta | NominalDuration) -> timedelta:
+    """How long an event with the given resolution lasts, on average.
+
+    An absolute duration has just one length, but a calendar day with a clock change is an hour shorter or longer than 24 hours, and months differ, too.
+    So use this only where an average will do, such as to order resolutions or to space out a chart, and not to find out when an event ends:
+    for that, add the resolution to the start of the event, in the timezone of the sensor (see ``add_resolution`` in timely-beliefs).
+    """
+    if not isinstance(resolution, NominalDuration):
+        return resolution
+    average_month = timedelta(days=365.2425) / 12
+    return (
+        resolution.months * average_month
+        + timedelta(days=resolution.days)
+        + resolution.time
+    )
+
+
+def hours_per_event(
+    event_starts: pd.Index, resolution: timedelta | NominalDuration
+) -> float | np.ndarray:
+    """How many hours each event lasts: one number, or one per event if these do not all last equally long.
+
+    :param event_starts: the start of each event, in the timezone whose calendar applies, or an index with a level "event_start"
+    """
+    if not isinstance(resolution, NominalDuration):
+        return resolution / timedelta(hours=1)
+    if isinstance(event_starts, pd.MultiIndex):
+        event_starts = event_starts.get_level_values("event_start")
+    return (resolution.anchor(event_starts) / pd.Timedelta(hours=1)).to_numpy()
+
+
+def to_scheduling_resolution(
+    resolution: timedelta | NominalDuration | None,
+) -> timedelta | None:
+    """The resolution to schedule at, for a sensor with the given resolution.
+
+    A schedule consists of time steps of equal length, which calendar days (or months) are not.
+    So for these, we schedule by the hour, and let the schedule be resampled to the resolution of the sensor when it is saved.
+    """
+    if isinstance(resolution, NominalDuration):
+        return timedelta(hours=1)
+    return resolution
+
+
+def floor_to_event_start(
+    dt: datetime, resolution: timedelta | NominalDuration, timezone: str
+) -> pd.Timestamp:
+    """Floor a datetime to the start of an event.
+
+    Calendar days start at midnight in the given timezone, and calendar months, quarters and years at midnight on their first day.
+    Absolute durations are floored on the clock of the datetime itself (see ``floor_to_resolution``).
+    """
+    dt = pd.Timestamp(dt)
+    if not isinstance(resolution, NominalDuration):
+        return floor_to_resolution(dt, resolution)
+    day = dt.tz_convert(timezone).tz_localize(None).normalize()
+    if resolution.months:
+        months_since_new_year = day.month - 1
+        # Counting from the start of the year only makes sense if a whole number of these periods fits in it
+        if resolution.months % 12 == 0:
+            months_since_period = months_since_new_year
+        elif 12 % resolution.months == 0:
+            months_since_period = months_since_new_year % resolution.months
+        else:
+            months_since_period = 0
+        day = day.replace(day=1) - pd.DateOffset(months=months_since_period)
+    return day.tz_localize(timezone, ambiguous=True, nonexistent="shift_forward")
+
+
 def resolution_to_hour_factor(resolution: str | timedelta) -> float:
     """Return the factor with which a value needs to be multiplied in order to get the value per hour,
     e.g. 10 MW at a resolution of 15min are 2.5 MWh per time step.
@@ -188,9 +289,9 @@ def decide_resolution(start: datetime | None, end: datetime | None) -> str:
         return "15min"  # default if we cannot tell period
     period_length = end - start
     if period_length > timedelta(weeks=16):
-        resolution = "168h"  # So upon switching from days to weeks, you get at least 16 data points
+        resolution = "7D"  # So upon switching from days to weeks, you get at least 16 data points
     elif period_length > timedelta(days=14):
-        resolution = "24h"  # So upon switching from hours to days, you get at least 14 data points
+        resolution = "1D"  # So upon switching from hours to days, you get at least 14 data points
     elif period_length > timedelta(hours=48):
         resolution = "1h"  # So upon switching from 15min to hours, you get at least 48 data points
     elif period_length > timedelta(hours=8):
@@ -286,19 +387,24 @@ def get_most_recent_clocktime_window(
 
 
 def get_first_day_of_next_month() -> datetime:
-    return (datetime.now().replace(day=1) + timedelta(days=32)).replace(day=1)
+    """The first day of the next month in UTC, at the current time of day."""
+    return (datetime.now(timezone.utc).replace(day=1) + timedelta(days=32)).replace(
+        day=1
+    )
 
 
 def timedelta_to_pandas_freq_str(resolution: timedelta) -> str:
     return to_offset(resolution).freqstr
 
 
-def duration_isoformat(duration: timedelta):
+def duration_isoformat(duration: timedelta | NominalDuration) -> str:
     """Adapted version of isodate.duration_isoformat for formatting a datetime.timedelta.
 
-    The difference is that absolute days are not formatted as nominal days.
+    The difference is that absolute days are not formatted as nominal days: a timedelta of one day becomes PT24H, and only a NominalDuration becomes P1D.
     Workaround for https://github.com/gweis/isodate/issues/74.
     """
+    if isinstance(duration, NominalDuration):
+        return format_iso_duration(duration)
     ret = []
     usecs = abs(
         (duration.days * 24 * 60 * 60 + duration.seconds) * 1000000
@@ -338,10 +444,12 @@ def exact_duration_str(duration: timedelta) -> str:
 
 
 def determine_minimum_resampling_resolution(
-    event_resolutions: list[timedelta],
+    event_resolutions: list[timedelta | NominalDuration],
     fallback_resolution: timedelta = timedelta(0),
-) -> timedelta:
+) -> timedelta | NominalDuration:
     """Return minimum non-zero event resolution, or return the fallback_resolution if none of the event resolutions is non-zero.
+
+    Resolutions are ordered by their typical length, and out of 24 hours and a calendar day, the first one listed is returned.
 
     :param fallback_resolution: Resolution to fall back on in case of no non-zero event resolutions, defaults to 0 hours.
     """
@@ -350,7 +458,7 @@ def determine_minimum_resampling_resolution(
         for event_resolution in event_resolutions
         if event_resolution > timedelta(0)
     )
-    return min(condition) if any(condition) else fallback_resolution
+    return min(condition, key=typical_length) if condition else fallback_resolution
 
 
 def to_http_time(dt: pd.Timestamp | datetime) -> str:
@@ -371,7 +479,7 @@ def get_max_planning_horizon(resolution: timedelta) -> timedelta | None:
     max_planning_horizon = current_app.config.get("FLEXMEASURES_MAX_PLANNING_HORIZON")
     if isinstance(max_planning_horizon, int):
         # Config setting specifies maximum number of planning steps
-        max_planning_horizon *= resolution
+        max_planning_horizon *= typical_length(resolution)
     return max_planning_horizon
 
 
@@ -397,7 +505,7 @@ def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
     and a day that begins in a DST gap begins when the gap ends.
     """
     if dt.tz is None:
-        return dt.floor(freq)
+        return dt.floor(freq)  # time-code-ok: this timestamp has no timezone
     return (
         dt.tz_localize(None)
         .floor(freq)
@@ -405,30 +513,67 @@ def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
     )
 
 
-def to_calendar_offset(resolution: timedelta | str | pd.DateOffset) -> pd.DateOffset:
-    """Turn a resolution into the offset that date ranges and resampling step by, counting whole days as calendar days.
+def floor_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor to a multiple of the resolution, also next to a DST transition.
 
-    This is a stepping stone, not a correct conversion.
-    It keeps the behaviour FlexMeasures had on pandas 2, which read a timedelta of whole days as calendar days,
-    whereas pandas 3 reads it as a fixed number of 24 hours.
-    A timedelta cannot say which of the two was meant: by the time a resolution gets here,
-    reading an ISO 8601 duration has already turned both P1D (nominal) and PT24H (absolute) into the same timedelta,
-    so this function guesses calendar days for both.
-
-    Offsets pass through unchanged (such as a Day or a MonthBegin),
-    and so do resolutions that are not a whole number of days (such as PT15M or PT25H).
-    Once FlexMeasures keeps nominal and absolute durations apart in what it reads and hands out (see issues #2503 and #772),
-    callers can pass offsets, and the guess for timedeltas can go.
+    See `_snap_to_resolution` for how this differs from pandas' own ``floor``.
     """
-    offset = to_offset(resolution)
-    day_in_ns = 24 * 60 * 60 * 10**9
-    if (
-        isinstance(offset, pd.offsets.Tick)
-        and offset.nanos > 0
-        and offset.nanos % day_in_ns == 0
-    ):
-        return pd.offsets.Day(offset.nanos // day_in_ns)
-    return offset
+    return _snap_to_resolution(dt, resolution, "floor")
+
+
+def ceil_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Ceil to a multiple of the resolution, also next to a DST transition.
+
+    See `_snap_to_resolution` for how this differs from pandas' own ``ceil``.
+    """
+    return _snap_to_resolution(dt, resolution, "ceil")
+
+
+def _snap_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta, method: str
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor or ceil to a multiple of the resolution, keeping the timezone.
+
+    Pandas does so on the local wall clock, and then looks up which time that was.
+    That raises if the wall-clock time occurs twice or not at all, and it makes ``ceil`` skip the second pass through an hour that occurs twice.
+
+    Here, we keep to the UTC offset at the given time, as if it were given with that fixed offset,
+    so the result is always less than one resolution away.
+    A resolution of whole days still snaps to local midnights.
+    """
+    if dt.tz is None:
+        return getattr(dt, method)(resolution)
+    wall_clock = dt.tz_localize(None)
+    snapped = getattr(wall_clock, method)(resolution)
+    if resolution and resolution % timedelta(days=1) == timedelta(0):
+        # A day starts at the first of two midnights, or when the DST gap ends if it has no midnight.
+        first = True if isinstance(dt, pd.Timestamp) else np.ones(len(dt), dtype=bool)
+        return snapped.tz_localize(dt.tz, ambiguous=first, nonexistent="shift_forward")
+    utc_offset = wall_clock - dt.tz_convert("UTC").tz_localize(None)
+    return (snapped - utc_offset).tz_localize("UTC").tz_convert(dt.tz)
+
+
+def to_calendar_offset(
+    resolution: timedelta | NominalDuration | str | pd.DateOffset,
+) -> pd.DateOffset:
+    """Turn a resolution into the offset that date ranges and resampling step by.
+
+    Only a resolution with calendar units (a NominalDuration such as P1D, or text such as "1D") steps through the calendar.
+    A timedelta is a fixed amount of time, so timedelta(days=1) steps by 24 hours, like PT24H.
+    Offsets pass through unchanged (such as a Day or a MonthBegin).
+    """
+    if isinstance(resolution, pd.DateOffset):
+        return resolution
+    if isinstance(resolution, str):
+        try:
+            resolution = parse_resolution(resolution)
+        except (TypeError, ValueError):
+            return to_offset(resolution)
+    return to_offset(resolution_to_offset(resolution))
 
 
 # Offset aliases that pandas 3 no longer accepts, with the aliases that pandas 2.2 introduced to replace them.

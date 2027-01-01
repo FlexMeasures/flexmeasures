@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from flask import current_app
@@ -10,6 +11,15 @@ import timely_beliefs as tb
 import timely_beliefs.beliefs.utils as tb_utils
 
 from flexmeasures.data.queries.utils import simplify_index
+
+
+def unique_sources(bdf: tb.BeliefsDataFrame) -> list:
+    """The sources in the frame, in order of appearance.
+
+    The same sources as `bdf.lineage.sources`, but found by hash.
+    Asking the index level itself for its unique values first compares each source with the next one, in Python.
+    """
+    return list(pd.unique(bdf.index.get_level_values("source").to_numpy()))
 
 
 def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsDataFrame:
@@ -25,12 +35,13 @@ def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsData
 
     unique_source_ids: list[int] = []
     for bdf in bdf_dict.values():
-        unique_source_ids.extend(bdf.lineage.sources)
+        sources = unique_sources(bdf)
+        unique_source_ids.extend(sources)
         if not bdf.lineage.unique_beliefs_per_event_per_source:
             current_app.logger.warning(
                 "Not implemented: only aggregation of deterministic uni-source beliefs (1 per event) is properly supported"
             )
-        if bdf.lineage.number_of_sources > 1:
+        if len(sources) > 1:
             current_app.logger.warning(
                 "Not implemented: aggregating multi-source beliefs about the same sensor."
             )
@@ -50,6 +61,20 @@ def aggregate_values(bdf_dict: dict[Any, tb.BeliefsDataFrame]) -> tb.BeliefsData
                 level="event_start",
             )  # we only look at the event_start index level and sum up duplicates that level
     return data_as_bdf
+
+
+def sum_events(
+    bdf: tb.BeliefsDataFrame, event_resolution: timedelta | tb.NominalDuration
+) -> tb.BeliefsDataFrame:
+    """Resample changes over the interval (such as kWh) to another resolution, keeping only the most recent belief per event.
+
+    Missing values are not zero: they are skipped, and new events without any value are left out.
+    """
+    bdf = bdf.dropna(subset=["event_value"]).resample_events(
+        event_resolution, method="sum", keep_only_most_recent_belief=True
+    )
+    # For a new event without any data, timely-beliefs gives a sum of 0 without a source
+    return bdf[bdf.index.get_level_values("source").notna()]
 
 
 def drop_unchanged_beliefs(bdf: tb.BeliefsDataFrame) -> tb.BeliefsDataFrame:

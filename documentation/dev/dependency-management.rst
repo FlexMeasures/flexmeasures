@@ -30,6 +30,13 @@ Now install the dependencies:
 
     $ uv sync --group dev --group test
 
+Declare every package that FlexMeasures imports in ``pyproject.toml``, also if another package already brings it along, as that other package may stop doing so.
+CI checks this with `deptry <https://deptry.com>`_, and so can you:
+
+.. code-block:: bash
+
+    $ uv run deptry .
+
 To upgrade the dependencies to the latest compatible versions, we can run:
 
 .. code-block:: bash

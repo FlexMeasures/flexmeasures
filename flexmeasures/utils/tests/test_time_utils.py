@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import time
+from zoneinfo import ZoneInfo
 
+from dateutil import tz
 from isodate import duration_isoformat as original_duration_isoformat
 import pandas as pd
 from pandas.tseries.frequencies import to_offset
 import pytz
 import pytest
+from timely_beliefs import NominalDuration
 
 from flexmeasures.utils.time_utils import (
     as_utc_isoformat,
+    ceil_to_resolution,
     duration_isoformat,
+    ensure_absolute_arithmetic,
     exact_duration_str,
+    determine_minimum_resampling_resolution,
+    floor_to_event_start,
+    localized_datetime_str,
+    floor_to_resolution,
+    get_first_day_of_next_month,
     server_now,
     naturalized_datetime_str,
     get_most_recent_clocktime_window,
@@ -426,12 +437,14 @@ def test_with_epoch_milliseconds_writes_the_json_that_pandas_2_wrote():
 @pytest.mark.parametrize(
     "resolution, offset",
     [
-        # Whole days count as calendar days, as on pandas 2, also when the duration was meant as absolute (PT24H)
-        (timedelta(days=1), pd.offsets.Day(1)),
-        (timedelta(hours=24), pd.offsets.Day(1)),
-        (timedelta(days=2), pd.offsets.Day(2)),
-        (timedelta(days=7), pd.offsets.Day(7)),
+        # Only calendar units step through the calendar
+        (NominalDuration(days=1), pd.offsets.Day(1)),
+        (NominalDuration(days=7), pd.offsets.Day(7)),
         ("1D", pd.offsets.Day(1)),
+        # A timedelta is a fixed amount of time, also if it is as long as most days
+        (timedelta(days=1), pd.offsets.Hour(24)),
+        (timedelta(days=7), pd.offsets.Hour(168)),
+        ("24h", pd.offsets.Hour(24)),
         # Other resolutions keep a fixed duration
         (timedelta(minutes=15), pd.offsets.Minute(15)),
         (timedelta(hours=25), pd.offsets.Hour(25)),
@@ -450,7 +463,248 @@ def test_to_calendar_offset_steps_by_local_midnights_across_dst():
     index = pd.date_range(
         "2025-10-25",
         periods=4,
-        freq=to_calendar_offset(timedelta(days=1)),
+        freq=to_calendar_offset(NominalDuration(days=1)),
         tz="Europe/Amsterdam",
     )
     assert all(t.hour == 0 for t in index)
+
+    fixed_steps = pd.date_range(
+        "2025-10-25",
+        periods=4,
+        freq=to_calendar_offset(timedelta(days=1)),
+        tz="Europe/Amsterdam",
+    )
+    assert [t.hour for t in fixed_steps] == [0, 0, 23, 23]
+
+
+@pytest.mark.parametrize(
+    "resolution, expected",
+    [
+        ("P1D", "2026-08-05"),
+        ("P7D", "2026-08-05"),
+        ("P1M", "2026-08-01"),
+        ("P3M", "2026-07-01"),
+        ("P1Y", "2026-01-01"),
+        # counting five-month periods from new year would start over each year
+        ("P5M", "2026-08-01"),
+    ],
+)
+def test_floor_to_event_start_on_the_calendar_of_the_sensor(resolution, expected):
+    """The start of the day is that of the sensor's timezone, rather than of the UTC offset that came with the datetime."""
+    floored = floor_to_event_start(
+        pd.Timestamp("2026-08-04T22:30+00:00"),
+        NominalDuration.from_isoformat(resolution),
+        "Europe/Amsterdam",
+    )
+    assert floored == pd.Timestamp(expected, tz="Europe/Amsterdam")
+
+
+def test_to_calendar_offset_steps_by_months():
+    index = pd.date_range(
+        "2026-01-01", periods=3, freq=to_calendar_offset(NominalDuration(months=1))
+    )
+    assert [str(t.date()) for t in index] == ["2026-01-01", "2026-02-01", "2026-03-01"]
+
+
+def test_minimum_resolution_out_of_a_day_and_24_hours():
+    """Which of these is shorter depends on the day, so asking for the shortest should not fail."""
+    day, hours = NominalDuration(days=1), timedelta(hours=24)
+    assert determine_minimum_resampling_resolution([day, hours]) == day
+    assert (
+        determine_minimum_resampling_resolution(
+            [NominalDuration(months=1), day, timedelta(0)]
+        )
+        == day
+    )
+
+
+def test_duration_isoformat_tells_a_day_from_24_hours():
+    assert duration_isoformat(NominalDuration(days=1)) == "P1D"
+    assert duration_isoformat(timedelta(days=1)) == "PT24H"
+
+
+@pytest.mark.parametrize("system_timezone", ["UTC", "Europe/Amsterdam", "Asia/Seoul"])
+@pytest.mark.parametrize("tzinfo", [None, timezone.utc])
+def test_localized_datetime_str_ignores_the_system_timezone(
+    app, monkeypatch, system_timezone, tzinfo
+):
+    """Pages show times in FLEXMEASURES_TIMEZONE, whatever the timezone of the operating system."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_TIMEZONE", "Europe/Amsterdam")
+    monkeypatch.setenv("TZ", system_timezone)
+    time.tzset()
+    try:
+        shown = localized_datetime_str(datetime(2026, 12, 26, 14, 0, tzinfo=tzinfo))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert shown == "2026-12-26 03:00 PM"
+
+
+def test_first_day_of_next_month_ignores_the_system_timezone(monkeypatch):
+    """Two servers agree on the next month, also when it is a month later already in the timezone of one of their operating systems."""
+    months = []
+    try:
+        # These two are 26 hours apart, so a server in one of them is always a day ahead, and now and then a month
+        for system_timezone in ("Etc/GMT+12", "Etc/GMT-14"):
+            monkeypatch.setenv("TZ", system_timezone)
+            time.tzset()
+            months.append(get_first_day_of_next_month())
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert months[0].tzinfo == months[1].tzinfo == timezone.utc
+    assert timedelta(0) <= months[1] - months[0] < timedelta(minutes=1)
+
+
+@pytest.mark.parametrize(
+    "tz, dt, resolution, floored, ceiled",
+    [
+        # Both passes through the hour that occurs twice, when the clocks go back
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T02:50+02:00",
+            timedelta(minutes=15),
+            "2026-10-25T02:45+02:00",
+            "2026-10-25T02:00+01:00",
+        ),
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T02:50+01:00",
+            timedelta(minutes=15),
+            "2026-10-25T02:45+01:00",
+            "2026-10-25T03:00+01:00",
+        ),
+        # On a tick already
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T02:45+02:00",
+            timedelta(minutes=15),
+            "2026-10-25T02:45+02:00",
+            "2026-10-25T02:45+02:00",
+        ),
+        # Just before the hour that is skipped, when the clocks go forward
+        (
+            "Europe/Amsterdam",
+            "2026-03-29T01:50+01:00",
+            timedelta(minutes=15),
+            "2026-03-29T01:45+01:00",
+            "2026-03-29T03:00+02:00",
+        ),
+        # Hours start on the local hour, also where the UTC offset is not in whole hours
+        (
+            "Asia/Kolkata",
+            "2026-10-25T02:50+05:30",
+            timedelta(hours=1),
+            "2026-10-25T02:00+05:30",
+            "2026-10-25T03:00+05:30",
+        ),
+        # Days start at local midnight, also if they last 25 hours
+        (
+            "Europe/Amsterdam",
+            "2026-10-25T12:00+01:00",
+            timedelta(days=1),
+            "2026-10-25T00:00+02:00",
+            "2026-10-26T00:00+01:00",
+        ),
+        # ... at the first midnight, if there are two
+        (
+            "America/Havana",
+            "2025-11-02T12:00-05:00",
+            timedelta(days=1),
+            "2025-11-02T00:00-04:00",
+            "2025-11-03T00:00-05:00",
+        ),
+        # ... or when the clocks have gone forward, if there is no midnight
+        (
+            "America/Havana",
+            "2025-03-09T12:00-04:00",
+            timedelta(days=1),
+            "2025-03-09T01:00-04:00",
+            "2025-03-10T00:00-04:00",
+        ),
+    ],
+)
+def test_floor_and_ceil_to_resolution_around_dst_change(
+    tz: str, dt: str, resolution: timedelta, floored: str, ceiled: str
+):
+    timestamp = pd.Timestamp(dt).tz_convert(tz)
+    for snap, expected in (
+        (floor_to_resolution, floored),
+        (ceil_to_resolution, ceiled),
+    ):
+        result = snap(timestamp, resolution)
+        assert result == pd.Timestamp(expected)
+        assert str(result.tz) == tz
+
+        # The same for an index
+        index = snap(pd.DatetimeIndex([timestamp]), resolution)
+        assert list(index) == [pd.Timestamp(expected)]
+        assert str(index.tz) == tz
+
+
+@pytest.mark.parametrize("tz", ["Europe/Amsterdam", "Asia/Kolkata", "UTC", None])
+@pytest.mark.parametrize("resolution", ["5min", "15min", "1h", "6h", "1D"])
+def test_floor_and_ceil_to_resolution_match_pandas_away_from_dst_change(
+    tz: str | None, resolution: str
+):
+    index = pd.date_range("2026-07-01", periods=200, freq="37min", tz=tz)
+    resolution = pd.Timedelta(resolution).to_pytimedelta()
+    pd.testing.assert_index_equal(
+        floor_to_resolution(index, resolution), index.floor(resolution)
+    )
+    pd.testing.assert_index_equal(
+        ceil_to_resolution(index, resolution), index.ceil(resolution)
+    )
+
+
+AMSTERDAM = "Europe/Amsterdam"
+
+
+@pytest.mark.parametrize("tzinfo", [ZoneInfo(AMSTERDAM), tz.gettz(AMSTERDAM)])
+@pytest.mark.parametrize(
+    "wall_time, fold, expected_utc",
+    [
+        # Just after the clocks went forward
+        ("2026-03-29T03:30", 0, "2026-03-29T01:30Z"),
+        # The first and second time it is 02:30 in the night the clocks go back
+        ("2026-10-25T02:30", 0, "2026-10-25T00:30Z"),
+        ("2026-10-25T02:30", 1, "2026-10-25T01:30Z"),
+    ],
+)
+def test_ensure_absolute_arithmetic_converts_regional_datetimes(
+    tzinfo, wall_time, fold, expected_utc
+):
+    """A plain datetime in a region's timezone keeps its instant, fold and timezone, and then moves by actual time."""
+    dt = datetime.fromisoformat(wall_time).replace(tzinfo=tzinfo, fold=fold)
+
+    converted = ensure_absolute_arithmetic(dt)
+
+    expected = pd.Timestamp(expected_utc)
+    assert isinstance(converted, pd.Timestamp)
+    assert converted.tz_convert("UTC") == expected
+    assert converted.fold == fold
+    assert converted.tzinfo is tzinfo
+    for shift in (timedelta(hours=-2), timedelta(minutes=15), timedelta(hours=2)):
+        assert (converted + shift).tz_convert("UTC") == expected + shift
+
+
+@pytest.mark.parametrize(
+    "dt",
+    [
+        None,
+        datetime(2026, 3, 29, 3, 30),
+        datetime(2026, 3, 29, 1, 30, tzinfo=timezone.utc),
+        datetime(2026, 3, 29, 1, 30, tzinfo=pytz.utc),
+        datetime(2026, 3, 29, 1, 30, tzinfo=ZoneInfo("UTC")),
+        datetime(2026, 3, 29, 1, 30, tzinfo=tz.tzutc()),
+        datetime(2026, 3, 29, 3, 30, tzinfo=timezone(timedelta(hours=2))),
+        datetime(2026, 3, 29, 3, 30, tzinfo=pytz.FixedOffset(120)),
+        pytz.timezone(AMSTERDAM).localize(datetime(2026, 3, 29, 3, 30)),
+        pd.Timestamp("2026-03-29T03:30", tz=AMSTERDAM),
+        pd.Timestamp("2026-03-29T03:30+02:00"),
+    ],
+    ids=repr,
+)
+def test_ensure_absolute_arithmetic_leaves_other_datetimes_alone(dt):
+    """The very same object comes back, so its type and value are unchanged."""
+    assert ensure_absolute_arithmetic(dt) is dt
