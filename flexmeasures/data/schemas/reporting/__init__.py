@@ -3,7 +3,11 @@ from marshmallow import Schema, fields, validate
 from flexmeasures.data.schemas.sources import DataSourceIdField
 from flexmeasures.data.schemas.account import AccountIdOrListField
 
-from flexmeasures.data.schemas import AwareDateTimeField, DurationField
+from flexmeasures.data.schemas import (
+    AwareDateTimeField,
+    DurationField,
+    ResolutionField,
+)
 from flexmeasures.data.schemas.io import Input, Output
 from flexmeasures.data.schemas.utils import SupportsLegacyFieldAliases
 
@@ -52,7 +56,7 @@ class ReporterParametersSchema(SupportsLegacyFieldAliases, Schema):
     start = AwareDateTimeField(required=True)
     end = AwareDateTimeField(required=True)
 
-    resolution = DurationField(required=False)
+    resolution = ResolutionField(required=False)
     belief_time = AwareDateTimeField(required=False, data_key="prior")
     check_output_resolution = fields.Bool(
         required=False, data_key="check-output-resolution"
@@ -97,7 +101,7 @@ class BeliefsSearchConfigSchema(Schema):
 
     one_deterministic_belief_per_event = fields.Boolean()
     one_deterministic_belief_per_event_per_source = fields.Boolean()
-    resolution = DurationField()
+    resolution = ResolutionField()
     sum_multiple = fields.Boolean()
 
 

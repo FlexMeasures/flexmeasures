@@ -308,7 +308,11 @@ def register_at(app: Flask):
     from flexmeasures.api.v3_0 import register_at as v3_0_register_at
     from flexmeasures.api.ui import register_at as ui_register_at
     from flexmeasures.api.sunset import register_at as sunset_register_at
+    from flexmeasures.api.connector_link import (
+        register_at as connector_link_register_at,
+    )
 
     v3_0_register_at(app)
     ui_register_at(app)
     sunset_register_at(app)
+    connector_link_register_at(app)

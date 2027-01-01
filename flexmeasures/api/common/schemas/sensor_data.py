@@ -15,7 +15,8 @@ from marshmallow import (
 )
 from marshmallow.validate import OneOf, Length
 from marshmallow_polyfield import PolyField
-from timely_beliefs import BeliefsDataFrame
+from timely_beliefs import BeliefsDataFrame, NominalDuration
+from timely_beliefs.utils import add_resolution, fits_in
 import pandas as pd
 import pytz
 
@@ -27,7 +28,6 @@ from flexmeasures.api.common.schemas.sensors import (
     SensorIdField,
 )
 from flexmeasures.api.common.schemas.users import AccountIdField
-from flexmeasures.api.common.utils.api_utils import upsample_values
 from flexmeasures.data.models.planning.utils import initialize_index
 from flexmeasures.data.schemas import (
     AwareDateTimeField,
@@ -35,9 +35,12 @@ from flexmeasures.data.schemas import (
     ResolutionField,
     SourceIdField,
 )
-from flexmeasures.data.schemas.times import validate_storable_belief_time
+from flexmeasures.data.schemas.times import (
+    DataDurationField,
+    validate_storable_belief_time,
+)
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.data.services.time_series import simplify_index
+from flexmeasures.data.services.time_series import simplify_index, sum_events
 from flexmeasures.utils.recurrence import (
     RecurrenceError,
     RecurrenceReport,
@@ -46,7 +49,11 @@ from flexmeasures.utils.recurrence import (
 from flexmeasures.utils.time_utils import (
     decide_resolution,
     duration_isoformat,
+    floor_to_event_start,
+    floor_to_resolution,
     server_now,
+    to_calendar_offset,
+    typical_length,
 )
 from flexmeasures.data.schemas.attributes import get_cell_method
 from flexmeasures.utils.unit_utils import (
@@ -219,6 +226,15 @@ class GetSensorDataFilterSchemaMixin:
 
 class GetSensorDataSchema(GetSensorDataFilterSchemaMixin, SensorDataDescriptionSchema):
 
+    # Tells P7D from PT168H, as values can be recorded per calendar day
+    duration = DataDurationField(
+        required=True,
+        metadata=dict(
+            description="Duration of the full set of events described in the time series data, in ISO 8601 duration format.",
+            example="PT1H",
+        ),
+    )
+
     # Optional field that can be used for extra validation
     type = fields.Str(
         required=False,
@@ -278,7 +294,18 @@ class GetSensorDataSchema(GetSensorDataFilterSchemaMixin, SensorDataDescriptionS
         sensor: Sensor = sensor_data_description["sensor"]
         start = sensor_data_description["start"]
         duration = sensor_data_description["duration"]
-        end = sensor_data_description["start"] + duration
+        end = start + duration
+        if isinstance(duration, NominalDuration):
+            if not isinstance(sensor.event_resolution, NominalDuration):
+                # Count a day as 24 hours, as when posting
+                if not duration.months:
+                    duration = typical_length(duration)
+            elif start == floor_to_event_start(
+                start, sensor.event_resolution, sensor.timezone
+            ):
+                # Count days, months and years on the calendar of the sensor, as when posting.
+                # A start off that calendar (e.g. midnight UTC, 02:00 in Amsterdam) keeps the request's offset.
+                end = add_resolution(start, duration, sensor.timezone)
         unit = sensor_data_description["unit"]
         resolution = sensor_data_description.get("resolution")
         source = sensor_data_description.get("source")
@@ -406,19 +433,74 @@ def downsampling_method(sensor, posted_unit: str) -> str:
     return DOWNSAMPLING_METHODS.get(get_cell_method(sensor), "mean")
 
 
+def _events_per_event(
+    part: timedelta | NominalDuration, whole: timedelta | NominalDuration
+) -> int | None:
+    """How many events of one resolution fit in an event of another, or None if that is not a whole number, or not the same number each time."""
+    if isinstance(part, NominalDuration) != isinstance(whole, NominalDuration):
+        return None
+    if not isinstance(part, NominalDuration):
+        return whole // part if whole % part == timedelta(0) else None
+    # Both are a number of days, or both are a number of months
+    if bool(part.months) != bool(whole.months) or not fits_in(part, whole):
+        return None
+    return whole.months // part.months if part.months else whole.days // part.days
+
+
+def infer_event_resolution(data: dict) -> timedelta | NominalDuration | None:
+    """Infer the resolution of posted values, by assuming that they are sequential and together span the posted duration.
+
+    For a sensor that records values per calendar day (or month or year), a duration in calendar units is divided on the calendar,
+    so seven values over P7D are daily values, also if the clock changes that week.
+    A duration in time (such as PT24H) stands for such days only if it is exactly how long they take, counting from the start of the data.
+    Otherwise, a day is counted as 24 hours.
+
+    :returns: the resolution, or None if it depends on the calendar in a way that does not fit the sensor, as when posting hourly values over P1M
+    """
+    sensor, duration, n = data["sensor"], data["duration"], len(data["values"])
+    if isinstance(sensor.event_resolution, NominalDuration):
+        if isinstance(duration, NominalDuration):
+            if not duration.time and not (duration.months % n or duration.days % n):
+                return NominalDuration(duration.months // n, duration.days // n)
+        else:
+            start = PostSensorDataSchema.align_start_to_sensor(data["start"], sensor)
+            end = add_resolution(start, n * sensor.event_resolution, sensor.timezone)
+            if end - start == duration:
+                return sensor.event_resolution
+    if isinstance(duration, NominalDuration):
+        if duration.months:
+            return None
+        duration = typical_length(duration)
+    return duration / n
+
+
+def _try_to_infer_event_resolution(data: dict) -> timedelta | NominalDuration | None:
+    """Infer the resolution of posted values, or None if check_duration_can_be_divided refuses their duration."""
+    if not isinstance(data["duration"], (timedelta, NominalDuration)):
+        return None
+    return infer_event_resolution(data)
+
+
 def _aggregate_events(
     bdf: BeliefsDataFrame, resolution: timedelta, method: str
 ) -> BeliefsDataFrame:
     """Downsample by taking the maximum, minimum or last value of each new event, which timely-beliefs cannot do yet.
 
     Expects one belief time per value (see `possibly_downsample_bdf`), and keeps the most recent one of the values aggregated,
-    per source and cumulative probability. New events start at multiples of the resolution (in UTC).
+    per source and cumulative probability. New events start at multiples of the resolution (in UTC), or on the sensor's calendar if it has calendar units.
     """
     # A plain DataFrame: a BeliefsDataFrame passes its own constructor arguments on to pandas when given another one.
     df = pd.DataFrame(bdf.reset_index().to_dict(orient="list")).sort_values(
         "event_start"
     )
-    df["event_start"] = df["event_start"].dt.floor(resolution)
+    if isinstance(resolution, NominalDuration):
+        df["event_start"] = df["event_start"].map(
+            lambda start: floor_to_event_start(start, resolution, bdf.sensor.timezone)
+        )
+    else:
+        df["event_start"] = floor_to_resolution(
+            pd.DatetimeIndex(df["event_start"]), resolution
+        )
     df = (
         df.groupby(["event_start", "source", "cumulative_probability"], sort=True)
         .agg(belief_time=("belief_time", "max"), event_value=("event_value", method))
@@ -427,10 +509,25 @@ def _aggregate_events(
     return BeliefsDataFrame(df, sensor=bdf.sensor, event_resolution=resolution)
 
 
+#: The types of source that posted sensor data may be recorded under.
+#: Types that FlexMeasures records its own computations under, such as scheduler and reporter, are left out,
+#: so that posted data cannot pass for a schedule or report made by FlexMeasures itself.
+POSTABLE_SOURCE_TYPES = ("user", "forecaster")
+
+
 class PostSensorDataSchema(SensorDataDescriptionSchema):
     """
     This schema includes data (values) and still describes it.
     """
+
+    # Tells P7D from PT168H, as values can be recorded per calendar day
+    duration = DataDurationField(
+        required=True,
+        metadata=dict(
+            description="Duration of the full set of events described in the time series data, in ISO 8601 duration format.",
+            example="PT1H",
+        ),
+    )
 
     def __init__(self, *args, source_user: User | None = None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -468,6 +565,24 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
             description="Obsolete message type from [<abbr title='Universal Smart Energy Framework'>USEF</abbr>](https://www.usef.energy/).",
         ),
     )
+    source_type = fields.Str(
+        data_key="source-type",
+        required=False,
+        load_default="user",
+        validate=OneOf(
+            POSTABLE_SOURCE_TYPES,
+            error="Sensor data can be posted under these source types only: {choices}.",
+        ),
+        metadata=dict(
+            description=(
+                "The type of data source to record the values under, such as `forecaster` for forecasts. "
+                "Either way, the data source is the posting user's own, so the data stays traceable to who posted it; "
+                "each type is a separate data source of that user, which a GET request can filter on with its own `source-type`. "
+                f"Accepted types: {', '.join(POSTABLE_SOURCE_TYPES)}. Defaults to `user`."
+            ),
+            example="forecaster",
+        ),
+    )
     repeat = fields.Str(
         required=False,
         validate=OneOf(["daily", "same-weekday", "workdays", "weekends"]),
@@ -495,13 +610,18 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
                 "Give both `repeat` and `until` to repeat the values, or neither."
             )
 
-    @validates("duration")
-    def check_duration_is_exact(self, duration, **kwargs):
-        """Refuse a calendar duration (such as P1M), whose length depends on when it starts, before the resolution checks divide it."""
-        if not isinstance(duration, timedelta):
-            raise ValidationError(
-                "Give the duration in weeks, days, hours or minutes (such as P1D), rather than in months or years."
-            )
+    @validates_schema
+    def check_duration_can_be_divided(self, data, **kwargs):
+        """Refuse a duration in months or years, whose length depends on when it starts, unless the sensor records values per month or year."""
+        if (
+            isinstance(data["duration"], (timedelta, NominalDuration))
+            and infer_event_resolution(data) is not None
+        ):
+            return
+        raise ValidationError(
+            "Give the duration in weeks, days, hours or minutes (such as P1D), rather than in months or years.",
+            field_name="duration",
+        )
 
     @validates_schema
     def check_pattern_can_be_repeated(self, data, **kwargs):
@@ -513,8 +633,12 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
             raise ValidationError(
                 "Repeating values is not supported for a sensor that records instantaneous values."
             )
-        inferred_resolution = data["duration"] / len(data["values"])
-        if inferred_resolution < sensor.event_resolution:
+        inferred_resolution = _try_to_infer_event_resolution(data)
+        if inferred_resolution is None:
+            return  # see check_duration_can_be_divided
+        if typical_length(inferred_resolution) < typical_length(
+            sensor.event_resolution
+        ):
             raise ValidationError(
                 f"Send the values to repeat at the sensor's resolution of {duration_isoformat(sensor.event_resolution)} or coarser, "
                 f"rather than at {duration_isoformat(inferred_resolution)}."
@@ -552,7 +676,7 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         """Reject inputs where a non-instantaneous sensor cannot infer any resolution."""
 
         required_resolution = data["sensor"].event_resolution
-        inferred_resolution = data["duration"] / len(data["values"])
+        inferred_resolution = _try_to_infer_event_resolution(data)
 
         if (
             required_resolution != timedelta(hours=0)
@@ -588,10 +712,17 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
 
         # The event frequency is inferred by assuming sequential, equidistant values within a time interval.
         # The event resolution is assumed to be equal to the event frequency.
-        inferred_resolution = data["duration"] / len(data["values"])
-        if inferred_resolution % required_resolution != timedelta(
-            hours=0
-        ) and required_resolution % inferred_resolution != timedelta(hours=0):
+        inferred_resolution = _try_to_infer_event_resolution(data)
+        if inferred_resolution is None or inferred_resolution == timedelta(0):
+            return  # see check_duration_can_be_divided and check_single_value_zero_duration_for_non_instantaneous_sensor
+        if isinstance(required_resolution, NominalDuration) and fits_in(
+            inferred_resolution, required_resolution
+        ):
+            return
+        if (
+            _events_per_event(required_resolution, inferred_resolution) is None
+            and _events_per_event(inferred_resolution, required_resolution) is None
+        ):
             raise ValidationError(
                 f"Resolution of {inferred_resolution} is incompatible with the sensor's required resolution of {required_resolution}."
             )
@@ -602,9 +733,7 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         That is, two values spanning the same moment (a zero duration).
         """
 
-        if len(data["values"]) > 1 and data["duration"] / len(
-            data["values"]
-        ) == timedelta(0):
+        if len(data["values"]) > 1 and data["duration"] == timedelta(0):
             raise ValidationError(
                 "Cannot save multiple instantaneous values that overlap. That is, two values spanning the same moment (a zero duration). Try sending a single value or definining a non-zero duration."
             )
@@ -633,10 +762,10 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         # Post-load validation against message type
         _type = data.get("type", None)
         if _type == "PostMeterDataRequest":
-            if any(h > timedelta(0) for h in bdf.belief_horizons):
+            if (bdf.belief_horizons > timedelta(0)).any():
                 raise ValidationError("Meter data must lie in the past.")
         elif _type == "PostPrognosisRequest":
-            if any(h < timedelta(0) for h in bdf.belief_horizons):
+            if (bdf.belief_horizons < timedelta(0)).any():
                 raise ValidationError("Prognoses must lie in the future.")
 
         return dict(bdf=bdf)
@@ -664,12 +793,22 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         Convert values if needed, to fit the sensor's unit.
         Marshmallow runs this after validation.
         """
-        data["values"] = convert_units(
-            data["values"],
+        resolution = infer_event_resolution(data)
+        values = data["values"]
+        if isinstance(resolution, NominalDuration):
+            # Not all of these events last equally long, so the conversion needs to know when they start
+            values = pd.Series(
+                values,
+                index=PostSensorDataSchema.event_starts(data, resolution),
+                dtype=float,
+            )
+        values = convert_units(
+            values,
             from_unit=data["unit"],
             to_unit=data["sensor"].unit,
-            event_resolution=data["duration"] / len(data["values"]),
+            event_resolution=resolution,
         )
+        data["values"] = values.tolist() if isinstance(values, pd.Series) else values
         return data
 
     @staticmethod
@@ -688,18 +827,14 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
 
         # The event frequency is inferred by assuming sequential, equidistant values within a time interval.
         # The event resolution is assumed to be equal to the event frequency.
-        inferred_resolution = data["duration"] / len(data["values"])
+        inferred_resolution = infer_event_resolution(data)
 
         # we already know resolutions are compatible (see validation)
         # Only values posted at a coarser resolution are upsampled; finer ones are downsampled later (see `possibly_downsample_bdf`).
-        if inferred_resolution > required_resolution:
-            values = upsample_values(
-                data["values"],
-                from_resolution=inferred_resolution,
-                to_resolution=required_resolution,
-            )
+        if typical_length(inferred_resolution) > typical_length(required_resolution):
+            n = _events_per_event(required_resolution, inferred_resolution)
+            values = [value for value in data["values"] for _ in range(n)]
             if split:
-                n = inferred_resolution // required_resolution
                 values = [value / n if value is not None else None for value in values]
             data["values"] = values
         return data
@@ -717,24 +852,29 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         :param method: how to aggregate the values (see `downsampling_method`): ``sum`` for changes over the interval
                        (1 kWh in each quarter-hour is 4 kWh in the hour), ``mean`` for levels, flows and prices,
                        ``max`` or ``min`` for bounds, or ``last`` for instants
+
+        Missing values are skipped, and an event with only missing values is not recorded.
         """
         if required_resolution == timedelta(hours=0):
             return bdf
 
-        if bdf.event_resolution < required_resolution:
+        if typical_length(bdf.event_resolution) < typical_length(required_resolution):
             from_horizon = "belief_horizon" in bdf.index.names
             if from_horizon:
                 # Posted with a horizon, each value has its own belief time; aggregating them needs one belief per event.
                 bdf = bdf.convert_index_from_belief_horizon_to_time()
             if method == "sum":
-                bdf = bdf.resample_events(
-                    required_resolution, method="sum", keep_only_most_recent_belief=True
-                )
+                bdf = sum_events(bdf, required_resolution)
             elif method == "mean":
                 bdf = bdf.resample_events(
                     required_resolution, keep_only_most_recent_belief=from_horizon
                 )
             else:
+                if method == "last":
+                    current_app.logger.warning(
+                        f"Sensor {getattr(bdf.sensor, 'id', '')} has 'cell-method: point' and a resolution other than zero, which is no longer allowed for new sensors."
+                        " Of the values posted for each event, only the last one is saved."
+                    )
                 bdf = _aggregate_events(bdf, required_resolution, method)
         return bdf
 
@@ -752,7 +892,9 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         pattern = pd.Series(
             data["values"],
             index=pd.date_range(
-                start, periods=len(data["values"]), freq=sensor.event_resolution
+                start,
+                periods=len(data["values"]),
+                freq=to_calendar_offset(sensor.event_resolution),
             ),
             dtype=float,
         )
@@ -795,30 +937,39 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         if sensor.event_resolution != timedelta(0) and sensor.get_attribute(
             "floor_datetimes_to_resolution", True
         ):
-            return pd.Timestamp(start).floor(sensor.event_resolution)
+            return floor_to_event_start(start, sensor.event_resolution, sensor.timezone)
         elif frequency := sensor.get_attribute("frequency"):
+            # time-code-ok: the start of posted data has a fixed UTC offset, for which no hour occurs twice
             return pd.Timestamp(start).round(frequency)
         return start
+
+    @staticmethod
+    def event_starts(
+        data: dict, resolution: timedelta | NominalDuration
+    ) -> pd.DatetimeIndex:
+        """List when each of the posted values starts, on the calendar of the sensor if the resolution has calendar units."""
+        sensor = data["sensor"]
+        start = PostSensorDataSchema.align_start_to_sensor(data["start"], sensor)
+        if isinstance(resolution, NominalDuration):
+            start = pd.Timestamp(start).tz_convert(sensor.timezone)
+        return pd.date_range(
+            start, periods=len(data["values"]), freq=to_calendar_offset(resolution)
+        )
 
     def load_bdf(self, sensor_data: dict) -> BeliefsDataFrame:
         """
         Turn the de-serialized and validated data into a BeliefsDataFrame.
         """
         num_values = len(sensor_data["values"])
-        event_resolution = sensor_data["duration"] / num_values
-        start = self.align_start_to_sensor(sensor_data["start"], sensor_data["sensor"])
+        event_resolution = infer_event_resolution(sensor_data)
 
         if event_resolution == timedelta(hours=0):
             dt_index = pd.date_range(
-                start,
+                self.align_start_to_sensor(sensor_data["start"], sensor_data["sensor"]),
                 periods=num_values,
             )
         else:
-            dt_index = pd.date_range(
-                start,
-                periods=num_values,
-                freq=event_resolution,
-            )
+            dt_index = self.event_starts(sensor_data, event_resolution)
         s = pd.Series(sensor_data["values"], index=dt_index)
         return self.make_bdf(s, sensor_data, event_resolution=event_resolution)
 
@@ -826,7 +977,10 @@ class PostSensorDataSchema(SensorDataDescriptionSchema):
         self, s: pd.Series, sensor_data: dict, event_resolution: timedelta
     ) -> BeliefsDataFrame:
         """Turn values indexed by event start into beliefs of the posting user, timed as the sensor data says."""
-        source = get_or_create_source(self.source_user or current_user)
+        source = get_or_create_source(
+            self.source_user or current_user,
+            source_type=sensor_data.get("source_type", "user"),
+        )
 
         # Work out what the recording time should be
         belief_timing = {}
@@ -896,6 +1050,9 @@ class PostSensorDataRequestSchema(PostSensorDataSchema):
             sensor_data["prior"] = datetime_isoformat(server_now())
         if "type" in data:
             sensor_data["type"] = data["type"]
+        if data.get("source_type", "user") != "user":
+            # Only another type than the default is passed on, so the default leaves the payload of an ingestion job as it was.
+            sensor_data["source-type"] = data["source_type"]
         if "repeat" in data:
             sensor_data["repeat"] = data["repeat"]
             sensor_data["until"] = data["until"].isoformat()
@@ -915,15 +1072,25 @@ class PostSensorDataRequestSchema(PostSensorDataSchema):
         """
         sensor = data["sensor"]
         start = PostSensorDataSchema.align_start_to_sensor(data["start"], sensor)
-        resolution = data["duration"] / len(data["values"])
+        resolution = infer_event_resolution(data)
         index = (
-            pd.date_range(start, periods=len(data["values"]), freq=resolution)
+            PostSensorDataSchema.event_starts(data, resolution)
             if resolution > timedelta(0)
             else pd.DatetimeIndex([start] * len(data["values"]))
         )
         values = pd.Series(data["values"], index=index, dtype=float)
-        if timedelta(0) < resolution < sensor.event_resolution:
-            grouped = values.groupby(values.index.floor(sensor.event_resolution))
+        if (
+            timedelta(0)
+            < typical_length(resolution)
+            < typical_length(sensor.event_resolution)
+        ):
+            grouped = values.groupby(
+                values.index.map(
+                    lambda event_start: floor_to_event_start(
+                        event_start, sensor.event_resolution, sensor.timezone
+                    )
+                )
+            )
             values = (
                 grouped.sum(min_count=1) if method == "sum" else grouped.agg(method)
             )

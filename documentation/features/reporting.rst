@@ -213,6 +213,11 @@ so a PV installation that later becomes curtailable stays in the aggregate.
 so a group's members are looked for anywhere below the site, exactly as a scheduler of that site counts them.
 A PV installation hanging directly off the site, with ``"group": {"asset": <street>}``, is part of the street's aggregate.
 
+**Members that count for a share.** A device may belong to a group for a share of its power only, such as a three-phase device on one phase of a connection (see :ref:`several_groups`).
+A report over the group then counts that share of what the device measured, so it matches the group's schedule.
+The report's data source records the shares next to the members, in ``resolved-shares``.
+That assumes the device spreads its power as configured; to know the actual load of a phase, measure that phase.
+
 **Units and resolutions.** Values are converted to the unit of the output sensor at each sensor's *own* resolution,
 before being resampled to the output's resolution.
 That order matters for a conversion between a stock and a flow: a sensor recording 1 kWh every quarter of an hour is recording 4 kW,
@@ -297,6 +302,81 @@ which matches the class name case-insensitively and includes its subclasses.
 For instance, ``data-generator=AggregatorReporter`` lists only the sums, and ``data-generator=Reporter`` every report.
 Such a source stores a reporter, not a forecaster, so use it to set up a report, for instance with ``flexmeasures add report --source <id>``;
 the forecasting CLI, API and automations don't accept it.
+
+
+.. _pandas_reporter_source_types:
+
+Example: a retail tariff from known prices, filled with forecasts
+--------------------------------------------------------------------
+
+The ``PandasReporter`` saves its report under a ``reporter``-type source, whatever it read, unless it is told otherwise.
+There are two ways to do so.
+
+**Per report.** With ``"derive-source-type": true`` in the report's parameters, the type follows the inputs, as for the ``AggregatorReporter``, but for the report as a whole:
+
+- if any input read beliefs from a ``forecaster``-type source, the report is a forecast, saved under a ``forecaster``-type source;
+- otherwise, if any input read beliefs from a ``scheduler``-type source, it is a schedule, saved under a ``scheduler``-type source;
+- otherwise it is a report, saved under a ``reporter``-type source.
+
+This looks at the sources of the beliefs the inputs actually read, not at how the transformations combine them, nor at the inputs' filters:
+an input asking for forecasts in a period that has none does not make the report a forecast.
+
+.. note::
+
+   ``derive-source-type`` is off by default in FlexMeasures v1.3, and will be on by default from v1.4.
+   A report computed from forecasts then starts being saved under a ``forecaster``-type source,
+   so flex-contexts and sensor references filtering on ``"source-types": ["reporter"]`` would stop finding it.
+   To keep a report under its ``reporter``-type source, set ``"derive-source-type": false`` in its parameters.
+   The flag is a parameter, not part of the reporter's configuration, so switching it does not change which reporter computed the report:
+   reports saved under a ``reporter``-type source stay under the same source as before,
+   those derived from forecasts or schedules are saved under a source of that type with the same configuration, and earlier reports stay where they are.
+
+**Per event.** A report that combines firm and forecast inputs per event is a forecast only where it took a forecast.
+Take a retail tariff, which fills the gaps in the known day-ahead prices with price forecasts, so that one sensor holds the best tariff available for every hour:
+tomorrow's tariff comes from known prices, and the days after from forecasts.
+The forecasts are read for all of these days, so judging by what was read would make all of it a forecast.
+Which events took a forecast can't be told in general, as transformations can shift, resample and mask their data,
+so the reporter's configuration says it, with a boolean frame of its own, named in the output's ``source-type-from``:
+
+.. code-block:: json
+
+    {
+        "required-input": [{"name": "known-price"}, {"name": "price-forecast"}],
+        "required-output": [{"name": "tariff", "source-type-from": "is-forecast"}],
+        "transformations": [
+            {"df-input": "known-price", "df-output": "tariff", "method": "combine_first", "args": ["@price-forecast"]},
+            {"df-input": "tariff", "df-output": "tariff", "method": "multiply", "args": [1.21]},
+            {"df-input": "known-price", "df-output": "is-forecast", "method": "reindex_like", "args": ["@tariff"]},
+            {"df-input": "is-forecast", "df-output": "is-forecast", "method": "isna"}
+        ],
+        "droplevels": true
+    }
+
+with parameters reading the known prices and the forecasts from the same sensor:
+
+.. code-block:: json
+
+    {
+        "input": [
+            {"name": "known-price", "sensor": 1, "source-types": ["market", "user"]},
+            {"name": "price-forecast", "sensor": 1, "source-types": ["forecaster"]}
+        ],
+        "output": [{"name": "tariff", "sensor": 2}]
+    }
+
+The tariff of an hour without a known price is saved under a ``forecaster``-type source, and the others under the ``reporter``-type source.
+The known prices only cover the hours that have one, so they are reindexed like the tariff before ``isna`` tells the hours without one:
+the frame has to hold a boolean for every event of its output, or the report is refused.
+An output naming such a frame needs no ``derive-source-type``, which it overrides.
+
+Such a report cannot have a ``belief-horizon`` in its parameters.
+That records each result as known a fixed time before the end of its event, whenever the report ran,
+so a forecast tariff and the known tariff that later replaces it would count as known at the same time, and the forecast could keep being used.
+Without it, each result is recorded as known when the report ran, and the known tariff replaces the forecast one.
+Use ``belief-horizon`` for reports computed afterwards from measurements, for instance over last year, whose results should count as known at the time rather than only today.
+
+Both sources belong to the same reporter and configuration, so the report can be set up again from either, for instance with ``flexmeasures add report --source <id>``,
+and ``data-generator=PandasReporter`` lists both.
 
 
 Example: Profits & losses

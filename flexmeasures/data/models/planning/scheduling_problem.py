@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import cached_property
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -162,6 +162,8 @@ SubCommitmentHeader = TypedDict(
         # The device group label in each row, or None when the commitment declares no device groups, which "has_device_group" tells.
         "device_group": "np.ndarray | None",
         "has_device_group": bool,
+        # The share of each device's flow that counts, by device index, or None when every device counts in full.
+        "device_share": "dict[int, float] | None",
         # The deviation prices this sub-commitment carries: each half of a two-sided group carries only its own direction's price.
         "upwards deviation price": object,
         "downwards deviation price": object,
@@ -309,7 +311,7 @@ def convert_commitments_to_subcommitments(
                 or _is_missing(df[column].iloc[0])
                 else df[column].iloc[0]
             )
-            for column in ("name", "class", "stock")
+            for column in ("name", "class", "stock", "device_share")
         }
         shared["class"] = shared["class"] or FlowCommitment
         # Prices are constant within a group (checked just above),
@@ -426,6 +428,7 @@ def _header_from_frame(commitment: pd.DataFrame) -> SubCommitmentHeader:
         "class": _first_row_value(commitment, "class") or FlowCommitment,
         "commodity": _first_row_value(commitment, "commodity"),
         "stock": _first_row_value(commitment, "stock"),
+        "device_share": _first_row_value(commitment, "device_share"),
         "device": commitment["device"].to_numpy() if has_device else None,
         "device_group": (
             commitment["device_group"].to_numpy()
@@ -449,7 +452,7 @@ def _subcommitment_shape(header: SubCommitmentHeader, scope: dict) -> tuple:
     """What makes two sub-commitments impose the identical constraint.
 
     A sub-commitment contributes ``quantity[j] + downwards + upwards - (the scoped flow at j)``, bounded below by zero where it carries an upwards price and above by zero where it carries a downwards price.
-    So two sub-commitments constrain the solver identically when they agree on all of: which prices they carry (that is what sets the bounds), what they bind (flow or stock, and for a stock which stock), the devices they are scoped to, and their quantity at every time step they cover.
+    So two sub-commitments constrain the solver identically when they agree on all of: which prices they carry (that is what sets the bounds), what they bind (flow or stock, and for a stock which stock), the devices they are scoped to (and the share of each that counts), and their quantity at every time step they cover.
     They may still differ in the *level* of those prices, which is the whole point: that is what distinguishes the commitments while leaving their constraints interchangeable.
     The commodity is part of the shape too, since costs are reported per commodity off the sub-commitment that carried them.
 
@@ -472,6 +475,7 @@ def _subcommitment_shape(header: SubCommitmentHeader, scope: dict) -> tuple:
             (label, frozenset(devices))
             for label, devices in sorted(scope.items(), key=repr)
         ),
+        frozenset((header.get("device_share") or {}).items()),
     )
 
 
@@ -667,6 +671,92 @@ def loss_coefficient_arrays(efficiency: np.ndarray) -> tuple[np.ndarray, np.ndar
     return a, b
 
 
+class PowerBand(NamedTuple):
+    """One operation mode of a device, as the device scheduler sees it: a signed power band, and what holds only while the device runs in it.
+
+    The power is in flow units (e.g. MW), positive for consumption.
+    An efficiency left at None is the device's own ("derivative up efficiency" or "derivative down efficiency").
+    """
+
+    min: float
+    max: float
+
+    #: Conversion efficiency of flow into the device (stock increase : flow in), constant or one value per time step.
+    up_efficiency: float | Sequence[float] | None = None
+
+    #: Conversion efficiency of flow out of the device (flow out : stock decrease), constant or one value per time step.
+    down_efficiency: float | Sequence[float] | None = None
+
+    @property
+    def has_own_efficiency(self) -> bool:
+        return self.up_efficiency is not None or self.down_efficiency is not None
+
+
+def resolve_band_efficiencies(
+    bands: Sequence[PowerBand], up_efficiency: np.ndarray, down_efficiency: np.ndarray
+) -> list[PowerBand]:
+    """The bands with both efficiencies filled in, as one value per time step, taking the device's own where a band states none.
+
+    :raises ValueError: When a band's efficiency makes no sense for the direction(s) the band can flow in,
+                        or does not have one value per time step.
+    """
+
+    def resolve(own, device_level: np.ndarray) -> np.ndarray:
+        values = device_level if own is None else np.asarray(own, dtype=float)
+        if values.ndim and values.shape != device_level.shape:
+            raise ValueError(
+                f"An operation mode's efficiency has {len(values)} values, for {len(device_level)} time steps."
+            )
+        return np.broadcast_to(values, device_level.shape)
+
+    resolved = []
+    for band in bands:
+        band = band._replace(
+            up_efficiency=resolve(band.up_efficiency, up_efficiency),
+            down_efficiency=resolve(band.down_efficiency, down_efficiency),
+        )
+        if band.max > 0 and not (band.up_efficiency >= 0).all():
+            raise ValueError(
+                "The charging efficiency of an operation mode cannot be negative."
+            )
+        if band.min < 0 and not (band.down_efficiency > 0).all():
+            raise ValueError(
+                "The discharging efficiency of an operation mode must be positive."
+            )
+        resolved.append(band)
+    return resolved
+
+
+def banded_stock_change_interval(
+    bands: Sequence[PowerBand], flow_lower: np.ndarray, flow_upper: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The least and the greatest stock change of a device whose bands convert at their own (resolved) efficiencies.
+
+    Takes the device's flow to lie between ``flow_lower`` and ``flow_upper``, and within one of its bands.
+    Where no band fits in between, nothing is claimed: the interval is unbounded.
+    """
+    lowest = np.full(flow_lower.shape, infinity)
+    highest = np.full(flow_lower.shape, -infinity)
+    for band in bands:
+        lower = np.maximum(flow_lower, band.min)
+        upper = np.minimum(flow_upper, band.max)
+        fits = lower <= upper
+        # The division only counts where the band can flow out, which is where its efficiency was checked to be positive.
+        down_efficiency = band.down_efficiency if band.min < 0 else 1.0
+        change_lower, change_upper = (
+            np.minimum(flow, 0) / down_efficiency
+            + np.maximum(flow, 0) * band.up_efficiency
+            for flow in (lower, upper)
+        )
+        lowest = np.where(fits, np.minimum(lowest, change_lower), lowest)
+        highest = np.where(fits, np.maximum(highest, change_upper), highest)
+    nothing_fits = lowest > highest
+    return (
+        np.where(nothing_fits, -infinity, lowest),
+        np.where(nothing_fits, infinity, highest),
+    )
+
+
 @dataclass
 class DeviceBounds:
     """The devices' bounds and coefficients, as arrays of shape (devices, time steps).
@@ -849,19 +939,23 @@ def _device_flow_intervals(problem: SchedulingProblem) -> tuple[np.ndarray, np.n
     # An EMS constraint bounds the summed flow of its devices,
     # so each device is bounded by what the constraint leaves after the least (or most) the others can take.
     # Each constraint is applied to the intervals as they were before it, which keeps the result independent of the order of its devices.
-    for (ems_min, ems_max), devices in zip(
-        problem.ems_bounds, problem.ems_constraint_device_groups
+    # Where only a share of a device's flow counts, what is left for it is that much larger in its own power.
+    for g, ((ems_min, ems_max), devices) in enumerate(
+        zip(problem.ems_bounds, problem.ems_constraint_device_groups)
     ):
         devices = [int(d) for d in devices]
         if not devices or len(set(devices)) != len(devices):
             continue
+        shares = np.array(problem.ems_shares(g))[:, None]
         group_lower = lower[devices]
         group_upper = upper[devices]
         lower[devices] = np.maximum(
-            group_lower, ems_min - _sum_of_the_others(group_upper, infinity)
+            group_lower,
+            (ems_min - _sum_of_the_others(shares * group_upper, infinity)) / shares,
         )
         upper[devices] = np.minimum(
-            group_upper, ems_max - _sum_of_the_others(group_lower, -infinity)
+            group_upper,
+            (ems_max - _sum_of_the_others(shares * group_lower, -infinity)) / shares,
         )
     return lower, upper
 
@@ -910,6 +1004,13 @@ def _stock_intervals(
     senseless = ~(up_efficiency > 0) | ~(down_efficiency > 0)
     change_lower = np.where(senseless | np.isnan(change_lower), -infinity, change_lower)
     change_upper = np.where(senseless | np.isnan(change_upper), infinity, change_upper)
+    # A device whose bands have efficiencies of their own does not convert at the device's.
+    for d, bands in problem.converting_bands.items():
+        lowest, highest = banded_stock_change_interval(
+            bands, flow_lower[d], flow_upper[d]
+        )
+        change_lower[d] = lowest + bounds.stock_delta[d]
+        change_upper[d] = highest + bounds.stock_delta[d]
     for d, spec in problem.stock_delta_slack_specs.items():
         change_lower[d] += spec.lower
         change_upper[d] += spec.upper
@@ -973,7 +1074,9 @@ def commitment_deviation_bounds(problem: SchedulingProblem) -> np.ndarray:
         if len(quantities) == 0:
             continue
         for devices in _bound_device_sets(problem, c, expression):
-            lower, upper = enclosures.of(expression, devices)
+            lower, upper = enclosures.of(
+                expression, devices, header.get("device_share")
+            )
             with np.errstate(invalid="ignore"):
                 distance = np.maximum(
                     np.abs(upper[time_steps] - quantities),
@@ -1007,10 +1110,15 @@ class _ExpressionEnclosures:
     def __init__(self, problem: SchedulingProblem):
         self.problem = problem
         self.flow_lower, self.flow_upper = _device_flow_intervals(problem)
+        # Each EMS constraint's devices with the share of each that counts, and its limits.
         self.ems_groups = [
-            (frozenset(int(d) for d in devices), ems_min, ems_max)
-            for (ems_min, ems_max), devices in zip(
-                problem.ems_bounds, problem.ems_constraint_device_groups
+            (
+                {int(d): share for d, share in zip(devices, problem.ems_shares(g))},
+                ems_min,
+                ems_max,
+            )
+            for g, ((ems_min, ems_max), devices) in enumerate(
+                zip(problem.ems_bounds, problem.ems_constraint_device_groups)
             )
             if devices and len(set(devices)) == len(devices)
         ]
@@ -1020,27 +1128,35 @@ class _ExpressionEnclosures:
     def stock_intervals(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         return _stock_intervals(self.problem, self.flow_lower, self.flow_upper)
 
-    def of(self, expression: str, devices) -> tuple[np.ndarray, np.ndarray]:
-        """The (lower, upper) ends of the interval enclosing ``expression`` for ``devices``."""
-        devices = frozenset(int(d) for d in devices)
-        key = (expression, devices)
+    def of(
+        self, expression: str, devices, shares: dict[int, float] | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The (lower, upper) ends of the interval enclosing ``expression`` for ``devices``, each counting for its share (in full by default)."""
+        shares = shares or {}
+        members = frozenset((int(d), float(shares.get(int(d), 1.0))) for d in devices)
+        key = (expression, members)
         if key not in self._enclosures:
-            self._enclosures[key] = getattr(self, f"_{expression}")(devices)
+            self._enclosures[key] = getattr(self, f"_{expression}")(dict(members))
         return self._enclosures[key]
 
-    def _flow(self, devices: frozenset) -> tuple[np.ndarray, np.ndarray]:
-        """``ems_power`` summed over the devices, which an EMS constraint over some of them bounds further."""
-        members = sorted(devices)
-        lower = self.flow_lower[members].sum(axis=0)
-        upper = self.flow_upper[members].sum(axis=0)
-        for ems_devices, ems_min, ems_max in self.ems_groups:
-            if ems_devices <= devices:
-                others = sorted(devices - ems_devices)
-                lower = np.maximum(lower, ems_min + self.flow_lower[others].sum(axis=0))
-                upper = np.minimum(upper, ems_max + self.flow_upper[others].sum(axis=0))
+    def _flow(self, shares: dict[int, float]) -> tuple[np.ndarray, np.ndarray]:
+        """``ems_power`` times its share, summed over the devices, which an EMS constraint over some of them (with the same shares) bounds further."""
+
+        def summed(flows: np.ndarray, members) -> np.ndarray:
+            members = sorted(members)
+            weights = np.array([shares[d] for d in members]).reshape(-1, 1)
+            return (flows[members] * weights).sum(axis=0)
+
+        lower = summed(self.flow_lower, shares)
+        upper = summed(self.flow_upper, shares)
+        for ems_shares, ems_min, ems_max in self.ems_groups:
+            if ems_shares.items() <= shares.items():
+                others = shares.keys() - ems_shares.keys()
+                lower = np.maximum(lower, ems_min + summed(self.flow_lower, others))
+                upper = np.minimum(upper, ems_max + summed(self.flow_upper, others))
         return lower, upper
 
-    def _stock(self, devices: frozenset) -> tuple[np.ndarray, np.ndarray]:
+    def _stock(self, devices: dict[int, float]) -> tuple[np.ndarray, np.ndarray]:
         """The stock change since the start, summed over the devices: each contributes the stock of its primary stock group, less its own initial stock."""
         T = self.flow_lower.shape[1]
         lower, upper = np.zeros(T), np.zeros(T)
@@ -1076,6 +1192,8 @@ def loose_commitment_big_m(problem: SchedulingProblem) -> float:
     up_efficiency = bounds.derivative_up_efficiency
     down_efficiency = bounds.derivative_down_efficiency
     sensible = (up_efficiency > 0) & (down_efficiency > 0)
+    # The efficiencies of a device's own bands were checked already (see resolve_band_efficiencies).
+    sensible[list(problem.converting_bands)] = True
     unbounded = not (np.isfinite(lower).all() and np.isfinite(upper).all())
     unbounded = unbounded or not sensible.all()
 
@@ -1084,6 +1202,13 @@ def loose_commitment_big_m(problem: SchedulingProblem) -> float:
         gain = np.where(
             sensible, np.maximum(1, np.maximum(up_efficiency, 1 / down_efficiency)), 1
         )
+    for d, bands in problem.converting_bands.items():
+        gain[d] = 1
+        for band in bands:
+            if band.max > 0:
+                gain[d] = np.maximum(gain[d], band.up_efficiency)
+            if band.min < 0:
+                gain[d] = np.maximum(gain[d], 1 / band.down_efficiency)
     flows = np.maximum(np.abs(lower), np.abs(upper))
     total = float(np.sum(np.where(np.isfinite(flows), flows, 0) * gain))
     total += float(np.sum(np.abs(bounds.stock_delta)))
@@ -1279,7 +1404,7 @@ class SchedulingProblem:
     Md: float
 
     #: device index -> its signed power bands (S2 operation modes)
-    band_lookup: dict[int, list[tuple[float, float]]]
+    band_lookup: dict[int, list[PowerBand]]
 
     #: (group index, device index, coefficient) triples for hard flow-coupling constraints
     coupling_device_specs: list[tuple[int, int, float]]
@@ -1295,9 +1420,27 @@ class SchedulingProblem:
         default_factory=dict
     )
 
+    #: Per EMS constraint, the share of each device's flow that counts, by device index (None where every device counts in full).
+    #: See :meth:`ems_shares`.
+    ems_constraint_shares: list[dict[int, float] | None] | None = None
+
     #: The commitments as passed in, before the sub-commitment split.
     #: Only kept to derive :attr:`commodity_devices` lazily.
     original_commitments: list[pd.DataFrame] = field(default_factory=list, repr=False)
+
+    def ems_shares(self, g: int) -> list[float]:
+        """The share of each device's flow that counts towards EMS constraint ``g``, aligned with the constraint's devices."""
+        shares = (
+            self.ems_constraint_shares[g] if self.ems_constraint_shares else None
+        ) or {}
+        return [
+            float(shares.get(int(d), 1.0)) for d in self.ems_constraint_device_groups[g]
+        ]
+
+    def commitment_share(self, c: int, d) -> float:
+        """The share of device ``d``'s flow that counts towards sub-commitment ``c``."""
+        shares = self.commitment_headers[c].get("device_share")
+        return float(shares.get(int(d), 1.0)) if shares else 1.0
 
     def initial_stock_of(self, d) -> float:
         """The initial stock of device ``d``, defaulting to 0.
@@ -1322,6 +1465,24 @@ class SchedulingProblem:
     def loose_Mc(self) -> float:
         """One big-M that is safe for the deviations of every sub-commitment, to fall back on (see :func:`loose_commitment_big_m`)."""
         return loose_commitment_big_m(self)
+
+    @cached_property
+    def converting_bands(self) -> dict[int, list[PowerBand]]:
+        """device index -> its power bands, for the devices with a band that states an efficiency of its own.
+
+        The efficiencies are resolved to one value per time step (see :func:`resolve_band_efficiencies`).
+        The stock of these devices depends on which band they run in,
+        so the model needs their power per band, and these devices are the only ones to get variables for it.
+        """
+        return {
+            d: resolve_band_efficiencies(
+                bands,
+                self.device_bounds.derivative_up_efficiency[d],
+                self.device_bounds.derivative_down_efficiency[d],
+            )
+            for d, bands in self.band_lookup.items()
+            if any(band.has_own_efficiency for band in bands)
+        }
 
     @cached_property
     def device_bounds(self) -> DeviceBounds:
@@ -1374,9 +1535,12 @@ def prepare_scheduling_problem(  # noqa C901
     initial_stock: float | list[float] = 0,
     stock_groups: dict[int, list[int]] | None = None,
     ems_constraint_groups: list[list[int]] | None = None,
-    device_power_bands: list[list[tuple[float, float]] | None] | None = None,
+    device_power_bands: (
+        list[list[PowerBand | tuple[float, float]] | None] | None
+    ) = None,
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
+    ems_constraint_shares: list[dict[int, float] | None] | None = None,
 ) -> SchedulingProblem:
     """Normalise and validate ``device_scheduler``'s arguments into a SchedulingProblem.
 
@@ -1407,6 +1571,18 @@ def prepare_scheduling_problem(  # noqa C901
             ems_constraint_device_groups = [all_devices for _ in ems_constraints_list]
         else:
             ems_constraint_device_groups = ems_constraint_groups
+    if ems_constraint_shares is not None:
+        if len(ems_constraint_shares) != len(ems_constraints_list):
+            raise ValueError(
+                f"ems_constraint_shares lists {len(ems_constraint_shares)} EMS constraints, "
+                f"while ems_constraints lists {len(ems_constraints_list)}."
+            )
+        if any(
+            share <= 0
+            for shares in ems_constraint_shares
+            for share in (shares or {}).values()
+        ):
+            raise ValueError("The shares in ems_constraint_shares must be positive.")
 
     # map device -> primary stock group (used for per-device stock bounds)
     # and map stock group -> all member devices (used for stock accumulation).
@@ -1664,18 +1840,15 @@ def prepare_scheduling_problem(  # noqa C901
             f"device_power_bands lists {len(device_power_bands)} devices, "
             f"while device_constraints lists {len(device_constraints)} devices."
         )
-    band_lookup: dict[int, list[tuple[float, float]]] = {
-        d: list(bands)
-        for d, bands in enumerate(device_power_bands)
-        if bands is not None and len(bands) > 0
-    }
-    for d, bands in band_lookup.items():
-        for band in bands:
-            if len(band) != 2 or band[0] > band[1]:
+    band_lookup: dict[int, list[PowerBand]] = {}
+    for d, bands in enumerate(device_power_bands):
+        for band in bands or []:
+            if not (isinstance(band, PowerBand) or len(band) == 2) or band[0] > band[1]:
                 raise ValueError(
                     f"Invalid power band {band} for device {d}: "
                     f"expected a (min, max) pair with min <= max."
                 )
+            band_lookup.setdefault(d, []).append(PowerBand(*band))
 
     problem = SchedulingProblem(
         start=start,
@@ -1699,6 +1872,7 @@ def prepare_scheduling_problem(  # noqa C901
         initial_stock=initial_stock,
         stock_delta_slack_specs=stock_delta_slack_specs(device_constraints, resolution),
         original_commitments=original_commitments,
+        ems_constraint_shares=ems_constraint_shares,
     )
     _validate_commitments_are_enforceable(problem)
     return problem

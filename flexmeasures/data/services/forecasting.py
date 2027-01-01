@@ -192,16 +192,17 @@ def run_forecast(
     # method merely queues the cycles, and the workers running them log their own start.
     log_start = logging.debug if as_job else logging.info
     log_start(
-        f"Starting Train-Predict Pipeline to predict for {pipeline._parameters['predict_period_in_hours']} hours."
+        f"Starting Train-Predict Pipeline to predict for {pipeline._parameters['predict_period_in_hours']:g} hours."
     )
     # Resolve before anything reads the target or the regressors, so that the cycles,
     # the queued payloads and the data source all see the same inputs.
     pipeline._resolved_config = pipeline._resolve_inputs()
     connection = current_app.queues[queue].connection
-    # How much to move forward to the next cycle one prediction period later
-    cycle_frequency = max(
-        pipeline._config["retrain_frequency"],
-        pipeline._parameters["forecast_frequency"],
+    # How much to move forward to the next cycle.
+    # Retraining only makes a difference once a new forecast is made, so round up to a whole number of forecasts.
+    forecast_frequency = pipeline._parameters["forecast_frequency"]
+    cycle_frequency = forecast_frequency * max(
+        -(-pipeline._config["retrain_frequency"] // forecast_frequency), 1
     )
 
     predict_start = pipeline._parameters["predict_start"]
@@ -215,15 +216,8 @@ def run_forecast(
         timedelta(hours=1) / sensor_resolution
     )  # multiplier used to adapt n_steps_to_predict to hours from sensor resolution, e.g. 15 min sensor resolution will have 7*24*4 = 168 predictions to predict a week
 
-    # Compute number of training cycles (at least 1)
-    n_cycles = max(
-        timedelta(hours=pipeline._parameters["predict_period_in_hours"])
-        // max(
-            pipeline._config["retrain_frequency"],
-            pipeline._parameters["forecast_frequency"],
-        ),
-        1,
-    )
+    # Compute number of training cycles (at least 1), rounded up so that a last, shorter cycle covers what is left of the predict period
+    n_cycles = max(-(-pipeline._predict_period // cycle_frequency), 1)
 
     cumulative_cycles_runtime = 0  # To track the cumulative runtime of TrainPredictPipeline cycles when not running as a job.
     cycles_job_params = []

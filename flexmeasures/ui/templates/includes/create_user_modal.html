@@ -58,7 +58,7 @@
           $("#createUserModal").modal("hide");
           $("#createUserForm")[0].reset();
           $("#usersTable").DataTable().ajax.reload();
-          showToast(`User <i class='fw-bold'>${escapeHtml(username)}</i> created.`, "success");
+          showToast(`User <i class='fw-bold'>${escapeHtml(username)}</i> created.`, "success", { html: true });
         },
         error: function (xhr) {
           let message = "Something went wrong.";
@@ -67,7 +67,7 @@
           } else {
             try {
               const response = JSON.parse(xhr.responseText);
-              message = escapeHtml(typeof response.message === "string" ? response.message : JSON.stringify(response.message));
+              message = typeof response.message === "string" ? response.message : JSON.stringify(response.message);
             } catch (error) {
               // Not a JSON answer; keep the general message.
             }

@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
+import http.client
+import io
 import logging
 import re
 from pathlib import Path
@@ -309,6 +311,72 @@ def test_fetch_replaces_a_stored_file_that_does_not_match_its_hash(
     assert vendor_assets.fetch(download=download, libraries=libraries) == 1
     assert downloads == [f"https://cdn.example/lib@1.0/{path}"]
     assert target.read_bytes() == contents[f"https://cdn.example/lib@1.0/{path}"]
+
+
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "https://cdn.example/lib.js", code, "message", http.client.HTTPMessage(), None
+    )
+
+
+@pytest.fixture
+def cdn(monkeypatch):
+    """A CDN that fails with the given errors, one per request, before it serves the file, and the waits between the requests."""
+    failures: list[Exception] = []
+    requests: list[str] = []
+    waits: list[float] = []
+
+    def urlopen(request, timeout):
+        requests.append(request.full_url)
+        if failures:
+            raise failures.pop(0)
+        return io.BytesIO(b"content")
+
+    monkeypatch.setattr(vendor_assets.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(vendor_assets.time, "sleep", waits.append)
+    return failures, requests, waits
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        urllib.error.URLError("EOF occurred in violation of protocol"),
+        ConnectionResetError("Connection reset by peer"),
+        TimeoutError("The read operation timed out"),
+        http.client.IncompleteRead(b"cont"),
+        http_error(503),
+        http_error(429),
+    ],
+    ids=lambda failure: getattr(failure, "code", type(failure).__name__),
+)
+def test_download_tries_again_after_a_passing_failure(cdn, failure):
+    """A dropped connection, or a server that is down or busy for a moment, does not fail the download."""
+    failures, requests, waits = cdn
+    failures += [failure, failure]
+
+    assert vendor_assets.download("https://cdn.example/lib.js") == b"content"
+    assert len(requests) == 3
+    assert waits == list(vendor_assets.DOWNLOAD_RETRY_WAITS[:2])
+
+
+def test_download_gives_up_when_the_failure_lasts(cdn):
+    failures, requests, waits = cdn
+    failures += [urllib.error.URLError("no internet")] * 10
+
+    with pytest.raises(urllib.error.URLError, match="no internet"):
+        vendor_assets.download("https://cdn.example/lib.js")
+    assert len(requests) == len(vendor_assets.DOWNLOAD_RETRY_WAITS) + 1
+    assert waits == list(vendor_assets.DOWNLOAD_RETRY_WAITS)
+
+
+def test_download_does_not_try_a_missing_file_again(cdn):
+    failures, requests, waits = cdn
+    failures.append(http_error(404))
+
+    with pytest.raises(urllib.error.HTTPError):
+        vendor_assets.download("https://cdn.example/lib.js")
+    assert len(requests) == 1
+    assert waits == []
 
 
 @pytest.mark.parametrize("path", ["dist/lib.css", "NOTICE"])

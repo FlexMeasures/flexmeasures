@@ -103,7 +103,7 @@ def test_graph_template_remembers_picker_selection_across_pages(assert_js):
     source = template_path.read_text()
     initialization = re.search(
         r"    (?:const initialRange|{% if event_starts_after and event_ends_before %})"
-        r".*?(?=    {% if active_page == \"sensors\" and sensor.event_resolution)",
+        r".*?(?=    {% if active_page == \"sensors\" and sensor.as_dict.event_resolution)",
         source,
         re.DOTALL,
     ).group()

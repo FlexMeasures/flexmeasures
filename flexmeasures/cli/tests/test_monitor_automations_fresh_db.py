@@ -10,7 +10,10 @@ from sqlalchemy import delete, select
 
 from flexmeasures.cli.tests.utils import to_flags
 from flexmeasures.data.models.automations import Automation, AutomationRun
-from flexmeasures.data.services.automations import AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+from flexmeasures.data.services.automations import (
+    AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS,
+    record_automation_job_started,
+)
 
 RECIPIENT = "ops@example.test"
 DUE_AT = datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc)
@@ -51,6 +54,13 @@ def forecast_automation(
     assert result.exit_code == 0, result.output
     freeze_server_now(DUE_AT)
     return fresh_db.session.scalars(select(Automation)).one()
+
+
+# An error that users can do something about, as a run records it.
+MISSING_DATA = dict(
+    last_error_type="NotEnoughDataException",
+    last_error_message="Sensor inverter power (ID: 512)_target has 80.0% missing values which exceeds the allowed threshold of 50.0%",
+)
 
 
 def run_automations(app, exit_code: int = 0):
@@ -233,7 +243,7 @@ def test_a_forecast_dispatch_is_reported_once_its_attempts_are_used_up(
 
 
 def test_which_runs_count_as_failed(fresh_db, forecast_automation):
-    """Failures are judged the same way for every automation type, except that only a forecast or schedule run is dispatched again."""
+    """Failures are judged the same way for every automation type, except that a run of a type whose plugin is gone is not dispatched again."""
     from flexmeasures.data.services.automation_monitoring import (
         get_unalerted_failed_automation_runs,
     )
@@ -262,12 +272,16 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         # A runner which died mid-dispatch leaves its claim behind, until its lease runs out.
         add(
             4,
-            automation_type="reporting",
+            automation_type="gone-plugin",
             dispatch_state="claimed",
             dispatch_completed_at=None,
             claim_owner="runner:dead",
             claim_expires_at=DUE_AT - timedelta(minutes=1),
         ).id: "dispatch failed",
+        # Its jobs were queued over half an hour ago, and no worker started any of them.
+        add(
+            12, first_enqueued_at=DUE_AT - timedelta(minutes=31)
+        ).id: "jobs not started",
     }
     not_failed = [
         add(5, execution_state="succeeded"),
@@ -278,7 +292,14 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         ),
         # A forecast run with attempts to spare will be dispatched again.
         add(7, dispatch_state="failed", dispatch_completed_at=None),
-        # So will a schedule run.
+        # So will a schedule run, and a report run.
+        add(
+            16,
+            automation_type="reporting",
+            dispatch_state="failed",
+            dispatch_completed_at=None,
+            attempt_count=1,
+        ),
         add(
             11,
             automation_type="scheduling",
@@ -296,6 +317,21 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
             claim_expires_at=DUE_AT + timedelta(minutes=5),
         ),
         add(9, execution_state="failed", alerted_at=DUE_AT - timedelta(hours=1)),
+        # Its jobs have not waited for a worker for long enough to count.
+        add(13, first_enqueued_at=DUE_AT - timedelta(minutes=29)),
+        # A worker started its jobs.
+        add(
+            14,
+            first_enqueued_at=DUE_AT - timedelta(hours=2),
+            execution_state="running",
+            execution_started_at=DUE_AT - timedelta(hours=1),
+        ),
+        add(
+            15,
+            first_enqueued_at=DUE_AT - timedelta(hours=2),
+            execution_state="succeeded",
+            execution_started_at=DUE_AT - timedelta(hours=1),
+        ),
         # A run waiting for the runs of other automations is not dispatched yet, and nobody holds a claim on it.
         add(
             10,
@@ -440,7 +476,7 @@ def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
         fresh_db.session.add(automations[key])
     fresh_db.session.commit()
     for automation in automations.values():
-        add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+        add_run(fresh_db, automation, DUE_AT, execution_state="failed", **MISSING_DATA)
     return automations
 
 
@@ -476,7 +512,7 @@ def automations_of_a_consultancy_and_its_client(fresh_db, automations_per_organi
     )
     fresh_db.session.add(automation)
     fresh_db.session.commit()
-    add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+    add_run(fresh_db, automation, DUE_AT, execution_state="failed", **MISSING_DATA)
     return automation
 
 
@@ -515,13 +551,13 @@ def test_users_hear_only_about_the_automations_they_may_read(
         "test_consultant@seita.nl",
     }
     assert len(outbox) == 1 + len(digests)
-    assert f"Automation {prosumer.id} " in digests["test_prosumer_user_2@seita.nl"]
+    assert f"'{prosumer.name}' on asset" in digests["test_prosumer_user_2@seita.nl"]
     for email in ("test_consultant_client@seita.nl", "test_consultant@seita.nl"):
-        assert f"Automation {client.id} " in digests[email]
+        assert f"'{client.name}' on asset" in digests[email]
     for body in digests.values():
-        assert body.count("Automation ") == 1
-        assert f"Automation {public.id} " not in body
-        assert "These automations on assets you look after" in body
+        assert body.count("' on asset '") == 1
+        assert public.name not in body
+        assert "on assets you look after" in body
         assert "check the logs" not in body
     assert "Sent a digest of failed automation runs to 3 user(s)." in result.output
 
@@ -557,8 +593,8 @@ def test_a_consultant_hears_nothing_about_their_own_organisation_unless_subscrib
 
     assert result.exit_code == 0, result.output
     digests = emails_by_user(outbox)
-    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
-    assert f"Automation {own.id} " not in digests["test_consultant@seita.nl"]
+    assert f"'{client.name}' on asset" in digests["test_consultant@seita.nl"]
+    assert own.name not in digests["test_consultant@seita.nl"]
     # The host still hears about the new failure.
     assert f"Automation {own.id} " in next(
         message.body for message in outbox if message.bcc
@@ -591,8 +627,8 @@ def test_a_consultant_subscribed_to_their_own_organisation_hears_about_it(
 
     assert result.exit_code == 0, result.output
     digest = emails_by_user(outbox)["test_consultant@seita.nl"]
-    assert f"Automation {own.id} " in digest
-    assert f"Automation {client.id} " not in digest
+    assert f"'{own.name}' on asset" in digest
+    assert client.name not in digest
 
 
 def test_users_without_a_subscription_hear_nothing(
@@ -918,18 +954,18 @@ def test_digests_do_not_depend_on_the_order_users_are_processed_in(
         fresh_db.session.add(automation)
     fresh_db.session.commit()
     for automation in automations.values():
-        add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+        add_run(fresh_db, automation, DUE_AT, execution_state="failed", **MISSING_DATA)
 
     result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     digests = emails_by_user(outbox)
     consultant_digest = digests["order_test_consultant@seita.nl"]
-    assert f"Automation {automations['client'].id} " in consultant_digest
-    assert f"Automation {automations['consultancy'].id} " not in consultant_digest
+    assert automations["client"].name in consultant_digest
+    assert automations["consultancy"].name not in consultant_digest
     plain_digest = digests["order_test_plain@seita.nl"]
-    assert f"Automation {automations['consultancy'].id} " in plain_digest
-    assert f"Automation {automations['client'].id} " not in plain_digest
+    assert automations["consultancy"].name in plain_digest
+    assert automations["client"].name not in plain_digest
 
 
 def test_admins_and_consultants_are_emailed_by_default_without_any_saved_choice(
@@ -948,9 +984,390 @@ def test_admins_and_consultants_are_emailed_by_default_without_any_saved_choice(
 
     assert result.exit_code == 0, result.output
     digests = emails_by_user(outbox)
-    assert f"Automation {prosumer.id} " in digests["test_prosumer_user_2@seita.nl"]
-    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
-    assert f"Automation {client.id} " in digests["test_consultant_client@seita.nl"]
+    assert f"'{prosumer.name}' on asset" in digests["test_prosumer_user_2@seita.nl"]
+    assert f"'{client.name}' on asset" in digests["test_consultant@seita.nl"]
+    assert f"'{client.name}' on asset" in digests["test_consultant_client@seita.nl"]
     # Plain users are subscribed to nothing by default.
     assert "test_prosumer_user@seita.nl" not in digests
     assert "test_prosumer_user_3@seita.nl" not in digests
+
+
+def test_jobs_that_no_worker_started_are_reported_once_with_their_queue(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A run whose jobs were queued, but which no worker started for half an hour, is reported once, naming the queue its jobs wait in."""
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.first_enqueued_at == DUE_AT
+    assert {intent.queue for intent in run.job_intents} == {"forecasting"}
+
+    freeze_server_now(DUE_AT + timedelta(minutes=29))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    freeze_server_now(DUE_AT + timedelta(minutes=30))
+    result, outbox = monitor(app, "--not-started-after-minutes", "60")
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    body = outbox[0].body
+    assert "failed once (jobs not started: 1)" in body
+    assert "no worker took the jobs on the 'forecasting' queue" in body
+    assert "no worker started within 30 minutes" in body
+    assert "Runs not dispatched" not in body
+    fresh_db.session.refresh(run)
+    assert run.alerted_at == DUE_AT + timedelta(minutes=30)
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_run_reported_as_not_started_is_reported_again_if_it_fails_once_a_worker_took_it(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A run reported because no worker started its jobs, whose jobs a worker takes later, and which then fails, is reported again, for that failure."""
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    freeze_server_now(DUE_AT + timedelta(minutes=30))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert "jobs not started: 1" in outbox[0].body
+
+    # A worker is back, and the wrap-up job fails, as one of the cycle jobs it reports on is gone.
+    freeze_server_now(DUE_AT + timedelta(minutes=40))
+    queue = app.queues["forecasting"]
+    wrap_up = next(i for i in run.job_intents if i.kind == "forecast-wrap-up")
+    cycle = next(i for i in run.job_intents if i.kind == "forecast-cycle")
+    queue.fetch_job(cycle.rq_job_id).delete()
+    perform_job(app, wrap_up)
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "failed"
+
+    freeze_server_now(DUE_AT + timedelta(minutes=41))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert "failed once (execution failed: 1)" in outbox[0].body
+    assert "no worker took the jobs" not in outbox[0].body
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_run_reported_for_its_dispatch_is_not_reported_again_once_a_job_of_it_starts(
+    app, fresh_db, forecast_automation, freeze_server_now, mocker
+):
+    """A run whose dispatch was given up after queueing some of its jobs is reported once, also if a worker starts one of those jobs only later."""
+    queue = app.queues["forecasting"]
+    enqueue_job = queue.enqueue_job
+    n_enqueued = 0
+
+    def enqueue_only_the_first(job, *args, **kwargs):
+        nonlocal n_enqueued
+        n_enqueued += 1
+        if n_enqueued > 1:
+            raise RuntimeError("redis unavailable")
+        return enqueue_job(job, *args, **kwargs)
+
+    mocker.patch.object(queue, "enqueue_job", side_effect=enqueue_only_the_first)
+    run_automations(app, exit_code=1)
+    for attempt_no in range(2, AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS + 1):
+        freeze_server_now(DUE_AT + timedelta(hours=attempt_no))
+        run_automations(app, exit_code=1)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    fresh_db.session.refresh(run)
+    assert run.attempt_count == AUTOMATION_RUN_MAX_DISPATCH_ATTEMPTS
+    assert run.dispatch_state == "partially_queued"
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+
+    queued = next(i for i in run.job_intents if i.status == "queued")
+    record_automation_job_started(run.id, queued.logical_job_key)
+    fresh_db.session.refresh(run)
+    assert run.execution_state == "running"
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_job_that_started_before_its_run_recorded_it_counts_as_started(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A job whose start did not reach its run's record is recorded as started from Redis, so that its run is not reported as never started."""
+    from rq.job import JobStatus
+
+    from flexmeasures.data.services.automations import (
+        reconcile_unfinished_automation_jobs,
+    )
+
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    intent = next(i for i in run.job_intents if i.kind == "forecast-cycle")
+    queue = app.queues["forecasting"]
+    queue.fetch_job(intent.rq_job_id).set_status(JobStatus.STARTED)
+
+    freeze_server_now(DUE_AT + timedelta(minutes=1))
+    reconcile_unfinished_automation_jobs()
+
+    fresh_db.session.refresh(run)
+    fresh_db.session.refresh(intent)
+    assert intent.started_at == DUE_AT + timedelta(minutes=1)
+    assert run.execution_state == "running"
+    freeze_server_now(DUE_AT + timedelta(minutes=30))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_a_runner_outage_is_reported_once_per_automation(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """An automation whose run has been due for 15 minutes without being dispatched is reported, once, until a runner dispatches it again."""
+    freeze_server_now(DUE_AT + timedelta(minutes=14))
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    freeze_server_now(DUE_AT + timedelta(minutes=15))
+    result, outbox = monitor(app, "--not-dispatched-after-minutes", "16")
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert outbox[0].subject == "Runs of 1 automation(s) not dispatched"
+    body = outbox[0].body
+    assert "Runs not dispatched" in body
+    assert (
+        f"Automation {forecast_automation.id} 'Monitored forecasts' (forecasting)"
+        in body
+    )
+    assert "not dispatched: its runs due from 2026-08-05 01:00 UTC on" in body
+    assert "check that `flexmeasures jobs run-automations` runs every minute" in body
+    assert "check the logs" not in body
+    assert "1 automation(s) not dispatched" in result.output
+    # Nothing about the run itself was recorded, so the runner can still catch it up.
+    assert fresh_db.session.scalars(select(AutomationRun)).all() == []
+
+    # The outage goes on, and the next day's run is missed, too, but that is the same outage.
+    for moment in (
+        DUE_AT + timedelta(minutes=25),
+        DUE_AT + timedelta(days=1, minutes=15),
+    ):
+        freeze_server_now(moment)
+        result, outbox = monitor(app)
+        assert result.exit_code == 0, result.output
+        assert outbox == [], moment
+        assert "All good" in result.output
+
+    # A runner is back, and catches up the latest missed run.
+    run_automations(app)
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.scheduled_at == DUE_AT + timedelta(days=1)
+    result, outbox = monitor(app)
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+    # Once it is gone again, the next missed run is a new outage.
+    freeze_server_now(DUE_AT + timedelta(days=2, minutes=15))
+    result, outbox = monitor(app, "--not-started-after-minutes", "6000")
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert "not dispatched: its runs due from 2026-08-07 01:00 UTC on" in outbox[0].body
+
+
+def test_a_frequent_automation_is_reported_from_its_first_missed_run(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """However often an automation is due, its latest run is always recent, so it is the first run it missed that counts."""
+    forecast_automation.cronstr = "*/15 * * * *"
+    fresh_db.session.commit()
+
+    freeze_server_now(DUE_AT + timedelta(minutes=15))
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert len(outbox) == 1
+    assert "not dispatched: its runs due from 2026-08-05 01:00 UTC on" in outbox[0].body
+
+
+def test_a_run_skipped_as_too_old_to_catch_up_counts_as_dispatched(
+    app, fresh_db, forecast_automation, freeze_server_now
+):
+    """A runner that skips a missed run on purpose (see --max-catchup) records it, so the monitor does not report it as not dispatched."""
+    from flexmeasures.cli.jobs import run_automations as run_automations_command
+
+    freeze_server_now(DUE_AT + timedelta(minutes=20))
+    result = app.test_cli_runner().invoke(
+        run_automations_command, ["--max-catchup", "5"]
+    )
+    assert result.exit_code == 0, result.output
+    run = fresh_db.session.scalars(select(AutomationRun)).one()
+    assert run.execution_state == "skipped"
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+@pytest.mark.parametrize("column", ["active", "monitored"])
+def test_inactive_and_unmonitored_automations_are_not_reported_as_not_dispatched(
+    app, fresh_db, forecast_automation, freeze_server_now, column
+):
+    """An inactive automation is not due at all, and an automation that opted out of monitoring is left out, like its failures."""
+    setattr(forecast_automation, column, False)
+    fresh_db.session.commit()
+    freeze_server_now(DUE_AT + timedelta(hours=1))
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    assert outbox == []
+
+
+def test_only_the_host_hears_about_automations_that_were_not_dispatched(
+    app, fresh_db, automations_per_organisation, freeze_server_now
+):
+    """A user cannot get the runner going again, so their digest only holds the failure they can do something about."""
+    prosumer = automations_per_organisation["prosumer"]
+    # Two days later, the daily run of each automation was due a day ago.
+    freeze_server_now(prosumer.created_at + timedelta(days=2))
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    host_digest = next(message for message in outbox if message.bcc)
+    assert (
+        host_digest.subject
+        == "Failed runs of 3 automation(s); Runs of 3 automation(s) not dispatched"
+    )
+    assert "check the logs" in host_digest.body
+    assert "flexmeasures jobs run-automations" in host_digest.body
+    body = emails_by_user(outbox)["test_prosumer_user_2@seita.nl"]
+    assert body.count(f"'{prosumer.name}' on asset") == 1
+    assert "dispatched" not in body
+
+
+def test_a_user_reads_what_is_wrong_and_what_to_do(
+    app, fresh_db, automations_per_organisation, monkeypatch
+):
+    """The digest of a user is in plain words, on the automation's own clock, while the raw error only goes to the host."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_BASE_URL", "https://fm.example.com")
+    prosumer = automations_per_organisation["prosumer"]
+    prosumer.timezone = "Europe/Amsterdam"
+    owner_id = prosumer.asset.owner.id
+    add_run(
+        fresh_db,
+        prosumer,
+        DUE_AT + timedelta(hours=1),
+        execution_state="failed",
+        **MISSING_DATA,
+    )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    [message] = [m for m in outbox if m.recipients == ["test_prosumer_user_2@seita.nl"]]
+    assert message.subject == "1 automation needs your attention"
+    assert (
+        message.body
+        == f"""1 automation on assets you look after could not do its work, and you can help:
+
+'prosumer forecasts' on asset 'prosumer site' of organisation 'Test Prosumer Account' (id {owner_id})
+  2 runs did not finish their forecast, from 2026-08-05 03:00 CEST to 2026-08-05 04:00 CEST.
+  What is wrong: Sensor 512 ('inverter power') misses 80.0% of the values this needs, while at most 50.0% may be missing.
+  What you can do: Check whether that sensor still receives data, for instance whether the device that sends it is online.
+  Open the automation: https://fm.example.com/assets/{prosumer.asset_id}/automations?automation={prosumer.id}"""
+    )
+    [host_digest] = [m for m in outbox if m.bcc]
+    assert "NotEnoughDataException" in host_digest.body
+
+
+def test_a_user_reads_about_each_kind_of_problem_once(
+    app, fresh_db, automations_per_organisation
+):
+    """Runs of one automation that failed for different reasons are each explained, starting with the most recent reason."""
+    prosumer = automations_per_organisation["prosumer"]
+    for hours, error in (
+        (1, MISSING_DATA),
+        (2, dict(last_error_type="InfeasibleProblemException")),
+        (3, dict(last_error_type="OperationalError")),
+    ):
+        add_run(
+            fresh_db,
+            prosumer,
+            DUE_AT + timedelta(hours=hours),
+            execution_state="failed",
+            **error,
+        )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    body = emails_by_user(outbox)["test_prosumer_user_2@seita.nl"]
+    assert "3 runs did not finish their forecast" in body
+    assert body.count("What is wrong: No schedule can meet all the limits") == 1
+    assert body.count("Before that: Sensor 512 ('inverter power') misses 80.0%") == 1
+    assert body.count("What you can do: ") == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        dict(last_error_type="AbandonedJobError"),
+        dict(
+            last_error_type="OperationalError",
+            last_error_message="(psycopg.OperationalError) connection refused",
+        ),
+        dict(last_error_type="ValueError", last_error_message="some bug of ours"),
+        # RQ says why it failed such a job in words only.
+        dict(last_error_message="Work-horse terminated unexpectedly"),
+        # Stuck, whatever went wrong with an earlier attempt.
+        dict(
+            execution_state="running",
+            execution_started_at=DUE_AT - timedelta(hours=7),
+            **MISSING_DATA,
+        ),
+        dict(
+            execution_state="pending",
+            first_enqueued_at=DUE_AT - timedelta(hours=1),
+            **MISSING_DATA,
+        ),
+    ],
+)
+def test_only_the_host_hears_about_failures_users_can_do_nothing_about(
+    app, fresh_db, automations_per_organisation, failure
+):
+    """Failures of the platform, and those we cannot explain, are left out of the digests of users, and a user with no others gets no email."""
+    prosumer = automations_per_organisation["prosumer"]
+    client = automations_per_organisation["client"]
+    [client_run] = client.runs
+    [prosumer_run] = prosumer.runs
+    for column in ("last_error_type", "last_error_message"):
+        setattr(prosumer_run, column, None)
+    for column, value in failure.items():
+        setattr(prosumer_run, column, value)
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    [host_digest] = [message for message in outbox if message.bcc]
+    assert f"Automation {prosumer.id} " in host_digest.body
+    assert set(emails_by_user(outbox)) == {
+        "test_consultant_client@seita.nl",
+        "test_consultant@seita.nl",
+    }
+    # It counts as reported, so that it does not reach the user later either.
+    fresh_db.session.refresh(prosumer_run)
+    assert prosumer_run.alerted_at is not None

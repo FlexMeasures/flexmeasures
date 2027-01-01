@@ -129,6 +129,31 @@ which ``flexmeasures.data.services.forecasting`` sees to.
 What each of these methods returns is described in its docstring.
 
 
+.. _plugin_forecasting_models:
+
+Adding your own forecasting model
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If you only want another model than LightGBM, you can keep the built-in ``TrainPredictPipeline``, with its regressors, training periods and automations, and register your model from your plugin's ``__init__.py``:
+
+.. code-block:: python
+
+    from flexmeasures.data.models.forecasting.custom_models import register_model
+
+    register_model("MyModel", "my_plugin.models:MyModel")
+
+The model is named by its import path, so its dependencies are only imported when a forecast uses it.
+A forecaster config then chooses it with ``{"model": "MyModel"}``. A config that names a model nobody registered is refused.
+
+Your class inherits from ``flexmeasures.data.models.forecasting.custom_models.base_model.BaseModel``:
+
+- ``_setup`` prepares the model. If you fill ``self.models`` with one Darts model per forecast horizon, the inherited ``fit`` and ``predict`` use them. Otherwise, override both; ``predict`` returns a Darts ``TimeSeries`` with the next ``self.max_forecast_horizon`` values, with samples if ``self.probabilistic`` is set.
+- ``from_pipeline`` creates the model from the pipeline's arguments. By default, it passes the config's ``model-params`` to ``__init__`` as keyword arguments. Override it if your model needs anything else, such as the sensor's resolution.
+- Set ``reads_missing_values = True`` if your model handles gaps itself. It then gets gaps in the history of the sensor being forecast as NaN, rather than interpolated.
+
+.. note:: The API only accepts the ``model-params`` that tune LightGBM. Set those of your own model through the CLI, or give them defaults in your class.
+
+
 Deploying your plugin via Docker
 ----------------------------------
 
@@ -464,10 +489,40 @@ A few things to note:
   A real ingestion plugin would fetch its data from an external service here.
 - Unknown top-level fields in the configuration or parameters are always refused.
 - The handler's ``queue`` must be one of ``forecasting``, ``scheduling``, ``ingestion`` or ``reporting``.
+- ``safe_to_retry=True`` declares that a job of this type can be run again after it failed, also when it failed halfway,
+  which lets its automations set ``max-job-retries`` (see :ref:`automation_retry_settings`).
+  A job that lost its worker or a connection is then retried even if its automation sets no retries.
+  Leave it out (it is off by default) for a generator that does more than return results, such as one that sends a command to a device,
+  as running it again could send that command twice.
+- ``safe_to_requeue=True`` declares that a run of this type can be queued again after queueing it failed,
+  which lets its automations set ``max-dispatch-attempts`` and ``dispatch-retry-delay`` (see :ref:`automation_retry_settings`).
+  A handler that leaves queueing to FlexMeasures, as this one does, can declare that, as each run's job gets an ID derived from the run, so a second attempt queues it only if the first one did not.
+  Leave it out (it is off by default) for a handler that overrides ``run`` to queue its jobs in a way of its own, as a second attempt could queue the same work twice.
 
 The generator's results are recorded under a data source, whose type is ``__data_generator_base__`` and whose version is the generator class's ``__version__``.
 The version is stored when the automation is created, and runs only go ahead while the installed generator has that same version.
 So raising that ``__version__`` means existing automations need to be recreated (the module's ``__version__`` is the plugin's own version, and does not affect them).
+
+The data source belongs to the organisation that owns the automation's asset.
+On a public asset it belongs to no organisation, unless the sensors written to belong to one.
+A plugin that imports data of an outside party, such as a market or weather service, can name that party's organisation for this case,
+so that the ``source-account`` filter (see :ref:`sources`) finds the imported data.
+To do so, overwrite ``get_provider_account`` in the generator:
+
+.. code-block:: python
+
+    def get_provider_account(self):
+        return db.session.scalar(select(Account).filter_by(name="My weather service"))
+
+The hook takes no arguments.
+Decide from what the generator itself knows: its class and its configuration, ``self._config``, validated against its schema.
+It is not handed the sensors or assets written to — if your decision needs those, overwrite ``derive_source_account(output_sensors)`` or the ``source_account`` property instead.
+FlexMeasures calls the hook only when no organisation owns any of the assets written to.
+
+FlexMeasures calls it when it looks up or creates a data source, so existing data sources keep the organisation they have.
+The organisation is part of what identifies a data source.
+So once the plugin names one, a new automation, or an existing one given a new configuration, no longer finds the data source it made before without an organisation, and gets a new one.
+To prevent that, set the organisation on the existing data source.
 
 Make sure the plugin is listed in ``FLEXMEASURES_PLUGINS`` (see :ref:`plugin-config`) for the web app, the automation dispatcher and the worker alike,
 and run a worker for the handler's queue (here ``flexmeasures jobs run-worker --queue ingestion``).
@@ -580,20 +635,20 @@ and which a host lists in :ref:`FLEXMEASURES_CONNECTORS <connectors-config>`.
 FlexMeasures calls it server-side with ``flexmeasures.utils.connector_admin.ConnectorAdminClient``, sending ``Authorization: Bearer <token>``.
 A daemon which answers these routes shows up on the page without any further code in FlexMeasures:
 
-* ``GET /health`` answers ``200`` with ``status`` (``"ok"`` or ``"degraded"``, with a ``detail``), ``connector`` (its kind, such as ``"s2connect"``), ``version``, ``started_at``,
-  ``endpoint_name``, ``node_id``, ``fingerprint`` (``SHA256:...``), ``pairing_url``, ``deployment``, ``devices_paired`` and ``devices_connected``.
-* ``GET /devices`` answers a list of ``{"node_id", "name", "asset_id", "paired_at", "connected", "last_seen", "control_type", "address"}``, where ``asset_id`` is the FlexMeasures asset the device maps to (``null`` until its first connection).
-* ``POST /pairing-code`` (empty body) answers ``201`` with ``code``, ``expires_at``, ``ttl`` (seconds), ``fingerprint``, ``pairing_url`` and ``qr_svg`` (an SVG document, or ``null``),
-  or ``429 {"error": "rate_limited", "retry_after": 5}`` when codes are requested faster than once per 5 seconds.
-* ``DELETE /devices/{node_id}`` answers ``204`` once the device is unpaired (its FlexMeasures asset is kept), or ``404 {"error": "not_found"}``.
+* ``GET /health`` answers ``200`` with ``status`` (``"ok"`` or ``"degraded"``, with a ``detail``), ``connector`` (its kind, such as ``"s2connect"``), ``version``, ``started-at``,
+  ``endpoint-name``, ``node-id``, ``fingerprint`` (``SHA256:...``), ``pairing-url``, ``deployment``, ``devices-paired`` and ``devices-connected``.
+* ``GET /devices`` answers a list of ``{"node-id", "name", "asset-id", "paired-at", "connected", "last-seen", "control-type", "address"}``, where ``asset-id`` is the FlexMeasures asset the device maps to (``null`` until its first connection).
+* ``POST /pairing-code`` (empty body) answers ``201`` with ``code``, ``expires-at``, ``ttl`` (seconds), ``fingerprint``, ``pairing-url`` and ``qr-svg`` (an SVG document, or ``null``),
+  or ``429 {"error": "rate_limited", "retry-after": 5}`` when codes are requested faster than once per 5 seconds.
+* ``DELETE /devices/{node-id}`` answers ``204`` once the device is unpaired (its FlexMeasures asset is kept), or ``404 {"error": "not_found"}``.
 * ``GET /pairing-attempts`` (optional, FlexMeasures tolerates a ``404``) answers a list of ``{"at", "address", "outcome", "detail"}``, with ``outcome`` one of ``paired``, ``rejected`` or ``expired``.
 * ``GET /pairing-candidates`` (optional: on a ``404`` the page leaves out its *Waiting to pair* section) answers a list of the devices which wait to be paired,
-  ``{"node_id", "kind", "name", "brand", "model", "address", "prepared", "error"}``, where ``kind`` is ``"longpolling"`` for a device which waits for a code to be typed in,
-  or ``"prepare"`` for a device which asked the daemon for a code (S2 Connect ``preparePairing``), which the daemon then also lists as ``pairing_code`` (to be accepted on the device).
-* ``POST /pairing-candidates/{node_id}/pair`` with ``{"pairing_code": "..."}``, the code the device shows, answers ``202`` once the daemon starts pairing,
+  ``{"node-id", "kind", "name", "brand", "model", "address", "prepared", "error"}``, where ``kind`` is ``"longpolling"`` for a device which waits for a code to be typed in,
+  or ``"prepare"`` for a device which asked the daemon for a code (S2 Connect ``preparePairing``), which the daemon then also lists as ``pairing-code`` (to be accepted on the device).
+* ``POST /pairing-candidates/{node-id}/pair`` with ``{"pairing-code": "..."}``, the code the device shows, answers ``202`` once the daemon starts pairing,
   ``400 {"error": "invalid_pairing_code"}`` when it refuses the code, or ``404 {"error": "not_found"}`` when the device no longer waits.
-* ``POST /pairing-candidates/{node_id}/prepare`` (empty body) asks the device, on its next poll, to show its own pairing code (S2 Connect ``preparePairing``), for the admin to type in with ``pair``,
-  and ``DELETE /pairing-candidates/{node_id}/prepare`` withdraws a request for a code (S2 Connect ``cancelPreparePairing``), also the code offered to a device of kind ``"prepare"``;
+* ``POST /pairing-candidates/{node-id}/prepare`` (empty body) asks the device, on its next poll, to show its own pairing code (S2 Connect ``preparePairing``), for the admin to type in with ``pair``,
+  and ``DELETE /pairing-candidates/{node-id}/prepare`` withdraws a request for a code (S2 Connect ``cancelPreparePairing``), also the code offered to a device of kind ``"prepare"``;
   both answer ``202`` (the ``DELETE`` also ``204``), or ``404 {"error": "not_found"}`` when the device no longer waits.
 
 Timestamps are RFC 3339 with an offset. A wrong or missing token answers ``401 {"error": "unauthorized"}``;
