@@ -13,7 +13,7 @@ and own_page (whether the viewer is that user).
       </div>
       <form class="js-notifications-form" data-user-id="{{ notifications_user.id }}">
         <div class="modal-body">
-          <p>Choose the organisations whose automation failures {{ "you" if own_page else "this user" }} want{{ "" if own_page else "s" }} to hear about in a digest email.</p>
+          <p>Choose the organisations whose automation failures {{ "you" if own_page else "this user" }} want{{ "" if own_page else "s" }} to hear about in a digest email. It only lists failures that {{ "you" if own_page else "they" }} can do something about, such as missing data.</p>
           {% if notification_subscriptions | selectattr("effective", "equalto", false) | list %}
           <p class="alert alert-warning">The ticked organisations have no effect until {{ "you" if own_page else "this user" }} may monitor them again, for instance with the consultant role; no more can be added until then.</p>
           {% endif %}

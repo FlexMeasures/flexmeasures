@@ -45,6 +45,21 @@ def test_a_sensor_card_says_which_sensor_it_shows(assert_js):
         """)
 
 
+def test_a_sensor_card_explains_an_empty_unit(assert_js):
+    assert_js(STUB_API + """
+        import { renderSensorCard } from "/js/components.js";
+
+        localStorage.setItem("sensor_7", JSON.stringify({id: 7, name: "Efficiency", unit: "", generic_asset_id: 2}));
+        const card = await renderSensorCard(7, 0);
+        const text = card.element.textContent;
+        check("the card says the unit is dimensionless", text.includes("Unit: dimensionless, Name: Efficiency"), text);
+        eq("while the unit to compare is still the sensor's own", card.unit, "");
+        const other = (await renderSensorCard(1, 0)).element.textContent;
+        check("any other unit is shown as it is", other.includes("Unit: MW, Name: Power"), other);
+        localStorage.clear();
+        """)
+
+
 def test_a_sensor_card_for_a_sensor_which_is_gone_stays_removable(assert_js):
     """A graph can refer to a deleted sensor, and the dialogue has to let the user take it out."""
     assert_js(STUB_API + """

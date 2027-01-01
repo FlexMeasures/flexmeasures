@@ -111,7 +111,7 @@ def render_flexmeasures_template(html_filename: str, **variables):
     options = chart_options.copy()
     if "sensor_id" in variables:
         options["downloadFileName"] = f"sensor-{variables['sensor_id']}"
-    elif "asset" in variables:
+    elif variables.get("asset") is not None:
         asset = variables["asset"]
         options["downloadFileName"] = f"asset-{asset.id}-{asset.name}"
     # HTML-safe, as templates embed it in a script element, and the file name carries the asset's name.
@@ -133,7 +133,9 @@ def render_flexmeasures_template(html_filename: str, **variables):
 
     variables["extra_css"] = current_app.config.get("FLEXMEASURES_EXTRA_CSS_PATH")
 
-    if "asset" in variables:
+    # Plugin pages may pass no asset (None), such as a page that is only sometimes about one.
+    if variables.get("asset") is not None:
+        asset = variables["asset"]
         current_page = variables.get("current_page")
         variables["breadcrumb_info"] = get_breadcrumb_info(
             asset, current_page=current_page

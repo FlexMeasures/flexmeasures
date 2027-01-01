@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import timedelta
 import json
+from timely_beliefs import NominalDuration
 from http import HTTPStatus
 from typing import Any, TYPE_CHECKING
 
@@ -398,8 +398,10 @@ class SensorKPIFieldSchema(ma.SQLAlchemySchema):
 
     @validates("sensor")
     def validate_sensor(self, value, **kwargs):
-        if value.event_resolution != timedelta(days=1):
-            raise ValidationError(f"Sensor with ID {value} is not a daily sensor.")
+        if value.event_resolution != NominalDuration(days=1):
+            raise ValidationError(
+                f"Sensor with ID {value} is not a daily sensor: its resolution should be P1D."
+            )
         return value
 
 

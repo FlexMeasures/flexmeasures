@@ -149,6 +149,14 @@ class Config(object):
     FLEXMEASURES_MONITORING_MAIL_RECIPIENTS: list[str] = []
     # How long an automation run may execute before `flexmeasures monitor automations` reports it as stuck.
     FLEXMEASURES_MONITOR_AUTOMATIONS_STUCK_AFTER: timedelta = timedelta(hours=6)
+    # How long the jobs of an automation run may wait for a worker before `flexmeasures monitor automations` reports that none started.
+    FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_STARTED_AFTER: timedelta = timedelta(
+        minutes=30
+    )
+    # How long a run of an active automation may be due before `flexmeasures monitor automations` reports that no runner dispatched it.
+    FLEXMEASURES_MONITOR_AUTOMATIONS_NOT_DISPATCHED_AFTER: timedelta = timedelta(
+        minutes=15
+    )
     # Where this server is reached on the web, e.g. "https://ems.example.com", for links in emails sent outside of a request, such as monitoring digests.
     FLEXMEASURES_BASE_URL: str | None = None
 
@@ -175,6 +183,15 @@ class Config(object):
     )  # str will be checked for commas
     # Connector daemons the UI manages through their admin API, see flexmeasures.utils.connector_admin
     FLEXMEASURES_CONNECTORS: list[dict] = []
+    # The origin at which connectors reach this server, to pair, such as "https://flexmeasures.example.com"; without it, connectors cannot be registered.
+    # It goes into every pairing proof, so a connector led to another origin cannot pair, see flexmeasures.data.services.connector_pairing
+    FLEXMEASURES_CONNECTOR_LINK_ORIGIN: str | None = None
+    # How long a paired connector's access token lasts unused, before the connector has to pair again with a new installation code;
+    # each use restarts it, as for the API's refresh tokens (SECURITY_REFRESH_TOKEN_MAX_IDLE)
+    FLEXMEASURES_CONNECTOR_ACCESS_TOKEN_MAX_IDLE: timedelta = timedelta(days=7)
+    # How often a paired connector checks in while nobody needs it, which is also how long an action on its page may have to wait for it;
+    # see flexmeasures.utils.connector_check_in
+    FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL: timedelta = timedelta(seconds=10)
     FLEXMEASURES_PROFILE_REQUESTS: bool = False
     FLEXMEASURES_PROFILER_CONFIG: dict = dict(
         async_mode="disabled",

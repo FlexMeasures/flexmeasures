@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 import pandas as pd
 import pytest
 import numpy as np
@@ -632,8 +634,8 @@ def test_two_flexible_assets_with_commodity(app, db):
 
     assert isinstance(schedules, list)
     assert (
-        len(schedules) == 4
-    )  # 2 storage schedules + 1 commitment costs + 1 scheduling_result
+        len(schedules) == 5
+    )  # 2 storage schedules + 1 commitment costs + 1 stock values + 1 scheduling_result
 
     # Extract schedules by type
     storage_schedules = [
@@ -794,8 +796,8 @@ def test_mixed_gas_and_electricity_assets(app, db):
 
     assert isinstance(schedules, list)
     assert (
-        len(schedules) == 5
-    )  # 2 storage schedules + 1 commitment costs + 1 commodity costs + 1 scheduling_result
+        len(schedules) == 6
+    )  # 2 storage schedules + 1 commitment costs + 1 commodity costs + 1 stock values + 1 scheduling_result
 
     # Extract schedules by type
     storage_schedules = [
@@ -1003,9 +1005,9 @@ def test_two_devices_shared_stock(app, db):
         "(device schedules, commitment costs, SOC)."
     )
 
-    assert len(schedules) == 5, (
-        "Expected 5 outputs: two inverter schedules, one commitment_costs "
-        "object, one state_of_charge schedule, and one scheduling_result."
+    assert len(schedules) == 6, (
+        "Expected 6 outputs: two inverter schedules, one commitment_costs "
+        "object, one stock_values object, one state_of_charge schedule, and one scheduling_result."
     )
 
     # ---- extract schedules
@@ -2469,6 +2471,18 @@ def test_per_commodity_inflexible_device_sensors(app, db):
     )
 
 
+def make_device_sensor(sensor_id: int) -> Sensor:
+    """Make a power sensor without a database, for a flex-model entry to count as a device."""
+    sensor = Sensor(
+        name=f"device {sensor_id}",
+        generic_asset_id=1,
+        unit="MW",
+        event_resolution=timedelta(hours=1),
+    )
+    sensor.id = sensor_id
+    return sensor
+
+
 def test_electricity_device_indices_exclude_other_commodities():
     """test_electricity_device_indices_exclude_other_commodities: the device indices used
     for the aggregate-power sum should cover only electricity devices (flexible and
@@ -2477,9 +2491,9 @@ def test_electricity_device_indices_exclude_other_commodities():
     scheduler = object.__new__(StorageScheduler)
     # Flexible devices: 0 = electricity, 1 = gas, 2 = electricity (implicit default)
     scheduler._device_models = [
-        {"commodity": "electricity"},
-        {"commodity": "gas"},
-        {},  # defaults to electricity
+        {"sensor": make_device_sensor(1), "commodity": "electricity"},
+        {"sensor": make_device_sensor(2), "commodity": "gas"},
+        {"sensor": make_device_sensor(3)},  # defaults to electricity
     ]
     scheduler.flex_model = scheduler._device_models
     # Top-level inflexible sensors (electricity): indices 3 and 4.
@@ -2517,7 +2531,7 @@ def test_user_commitment_names_and_provenance(app):
             },
         ],
     }
-    flex_model = [{"commodity": "electricity"}]
+    flex_model = [{"sensor": make_device_sensor(1), "commodity": "electricity"}]
 
     from flexmeasures.data.models.planning.devices import DeviceInventory
 
@@ -2799,8 +2813,8 @@ def test_commitment_commodity_does_not_bind_other_commodity_devices():
     }
     # Flexible devices: 0 = electricity, 1 = gas.
     flex_model = [
-        {"commodity": "electricity"},
-        {"commodity": "gas"},
+        {"sensor": make_device_sensor(1), "commodity": "electricity"},
+        {"sensor": make_device_sensor(2), "commodity": "gas"},
     ]
 
     start = pd.Timestamp("2024-01-01T00:00:00+01:00")
@@ -3288,7 +3302,10 @@ def test_commitments_in_commodity_contexts_are_converted(app):
         ],
     }
     # Flexible devices: 0 = electricity, 1 = gas.
-    flex_model = [{"commodity": "electricity"}, {"commodity": "gas"}]
+    flex_model = [
+        {"sensor": make_device_sensor(1), "commodity": "electricity"},
+        {"sensor": make_device_sensor(2), "commodity": "gas"},
+    ]
 
     from flexmeasures.data.models.planning.devices import DeviceInventory
 

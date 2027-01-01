@@ -8,6 +8,8 @@ from flask import current_app
 from flask_security import current_user
 import pandas as pd
 from sqlalchemy import select, and_
+from sqlalchemy.orm import object_session
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.hybrid import hybrid_method
 from sqlalchemy.sql.expression import func
 from sqlalchemy.ext.mutable import MutableDict, MutableList
@@ -33,6 +35,7 @@ from flexmeasures.utils import geo_utils
 from flexmeasures.utils.time_utils import (
     determine_minimum_resampling_resolution,
     truncated_integer_epochs,
+    typical_length,
     with_epoch_milliseconds,
 )
 from flexmeasures.utils.unit_utils import find_smallest_common_unit
@@ -86,7 +89,7 @@ def _fixed_value_timestamps_ms(
     end_ms = int(event_ends_before.timestamp() * 1000)
 
     if resolution is not None and resolution > timedelta(0):
-        step_ms = int(resolution.total_seconds() * 1000)
+        step_ms = int(typical_length(resolution).total_seconds() * 1000)
         timestamps_ms = list(range(start_ms, end_ms + 1, step_ms))
         if not timestamps_ms or timestamps_ms[-1] != end_ms:
             timestamps_ms.append(end_ms)
@@ -181,6 +184,17 @@ def _generate_fixed_value_records_compressed(
             "bh": 0,
         }
         for ts_ms in timestamps_ms
+    ]
+
+
+def _epoch_milliseconds(
+    times: pd.DatetimeIndex | pd.TimedeltaIndex,
+) -> list[int | None]:
+    """The times (or durations) as integer milliseconds, truncated toward zero, with None for missing ones."""
+    milliseconds = truncated_integer_epochs(times.as_unit("ns").asi8, 1_000_000)
+    return [
+        None if is_missing else value
+        for value, is_missing in zip(milliseconds.tolist(), times.isna())
     ]
 
 
@@ -349,6 +363,7 @@ class GenericAsset(db.Model, AuthModelMixin):
         Creating and editing child assets, sensors and data is allowed for every user in the account or consultants.
         Members may delete an asset only if it holds no data;
         deleting an asset that holds data requires account-admin or consultant rights, which the endpoint checks.
+        Managing the connectors of an asset (pairing and unpairing devices) requires those rights, too.
         """
         operate_access = [
             f"account:{self.account_id}",
@@ -366,7 +381,7 @@ class GenericAsset(db.Model, AuthModelMixin):
             if self.account_id is not None
             else EVERY_LOGGED_IN_USER
         )
-        delete_data_access = [
+        account_admin_access = [
             (f"account:{self.account_id}", f"role:{ACCOUNT_ADMIN_ROLE}"),
             (
                 (
@@ -385,13 +400,14 @@ class GenericAsset(db.Model, AuthModelMixin):
             "edit-sensors": operate_access,
             "annotate": operate_access,
             "manage-automations": operate_access,
+            "manage-connectors": account_admin_access,
             "trigger-schedules": operate_access,
             "trigger-reports": operate_access,
-            "delete-data": delete_data_access,
+            "delete-data": account_admin_access,
             # Compatibility for callers still checking broad CRUD permissions.
             "create-children": operate_access,
             "update": operate_access,
-            "delete": delete_data_access,
+            "delete": account_admin_access,
         }
 
     def __repr__(self):
@@ -689,7 +705,9 @@ class GenericAsset(db.Model, AuthModelMixin):
                 id=fixed_value_sensor.id,
                 name=sensor_name,
                 sensor_unit=ref["unit"],
-                event_resolution=fixed_value_sensor.event_resolution.total_seconds(),
+                event_resolution=typical_length(
+                    fixed_value_sensor.event_resolution
+                ).total_seconds(),
                 description=sensor_name,
                 asset_id=parent_asset.id,
                 asset_description=parent_asset.name,
@@ -710,13 +728,61 @@ class GenericAsset(db.Model, AuthModelMixin):
         else:
             return f"{self.owner.get_path(separator=separator)}{separator}{self.name}"
 
+    def _subtree_is_loaded(self) -> bool:
+        """Whether the child assets of this asset and of all its offspring are loaded already, which this looks up without any query."""
+        return "child_assets" in self.__dict__ and all(
+            child._subtree_is_loaded() for child in self.child_assets
+        )
+
+    def _load_subtree(self) -> None:
+        """Load the child assets of this asset and of all its offspring with one recursive query.
+
+        Leaves are included (they get an empty list of child assets), so walking the subtree afterwards takes no further queries.
+        Does nothing when the whole subtree is already loaded, or when this asset is not in a session (then its child assets are whatever was assigned to it).
+        """
+        session = object_session(self)
+        if session is None or self.id is None or self._subtree_is_loaded():
+            return
+
+        subtree = (
+            select(GenericAsset.id)
+            .where(GenericAsset.parent_asset_id == self.id)
+            .cte(recursive=True)
+        )
+        # Not union_all, with which the query would never end if the assets' parents form a cycle.
+        subtree = subtree.union(
+            select(GenericAsset.id).where(GenericAsset.parent_asset_id == subtree.c.id)
+        )
+        # The parent ID is selected separately, as the asset itself may hold a new parent ID that is not flushed yet.
+        rows = session.execute(
+            select(GenericAsset, GenericAsset.parent_asset_id)
+            .where(GenericAsset.id.in_(select(subtree.c.id)))
+            .order_by(GenericAsset.id)
+        ).all()
+        children_by_parent_id: dict[int, list[GenericAsset]] = {}
+        for descendant, parent_id in rows:
+            children_by_parent_id.setdefault(parent_id, []).append(descendant)
+        for asset in [self, *(descendant for descendant, _ in rows)]:
+            # Leave collections alone that are already loaded: they may hold changes that are not flushed yet.
+            if "child_assets" not in asset.__dict__:
+                set_committed_value(
+                    asset, "child_assets", children_by_parent_id.get(asset.id, [])
+                )
+
     @property
     def offspring(self) -> list[GenericAsset]:
-        """Returns a flattened list of all offspring, which is looked up recursively."""
+        """Returns a flattened list of all offspring: for each child asset its own offspring, then the child assets themselves.
+
+        The whole subtree is fetched with one query, rather than one query per asset in it.
+        """
+        self._load_subtree()
+        return self._collect_offspring()
+
+    def _collect_offspring(self) -> list[GenericAsset]:
         offspring = []
 
         for child in self.child_assets:
-            offspring.extend(child.offspring)
+            offspring.extend(child._collect_offspring())
 
         return offspring + self.child_assets
 
@@ -1237,7 +1303,7 @@ class GenericAsset(db.Model, AuthModelMixin):
                         # renders their row with linear interpolation like Vega-Lite.
                         "event_resolution": as_dict.get(
                             "event_resolution",
-                            sensor.event_resolution.total_seconds(),
+                            typical_length(sensor.event_resolution).total_seconds(),
                         ),
                         "description": as_dict.get("description", sensor.name),
                         "asset_id": as_dict.get("asset_id"),
@@ -1350,9 +1416,10 @@ class GenericAsset(db.Model, AuthModelMixin):
             if sensors
             else {}
         )
-        if as_json and not compress_json:
-            from flexmeasures.data.services.time_series import simplify_index
+        # Imported here, as the time series services import this module
+        from flexmeasures.data.services.time_series import simplify_index
 
+        if as_json and not compress_json:
             if sensors:
                 if resolution is not None:
                     minimum_resampling_resolution = resolution
@@ -1417,8 +1484,6 @@ class GenericAsset(db.Model, AuthModelMixin):
 
             return with_epoch_milliseconds(df).to_json(orient="records")
         elif as_json and compress_json:
-            from flexmeasures.data.services.time_series import simplify_index
-
             if sensors:
                 if resolution is not None:
                     minimum_resampling_resolution = resolution
@@ -1436,8 +1501,9 @@ class GenericAsset(db.Model, AuthModelMixin):
                 # Collect all unique sources first
                 for sensor, bdf in bdf_dict.items():
                     if not bdf.empty and "source" in bdf.index.names:
+                        # On an index, unique() would first check whether it is sorted, comparing the source objects row by row
                         all_source_objs.update(
-                            bdf.index.get_level_values("source").unique()
+                            pd.unique(bdf.index.get_level_values("source").to_numpy())
                         )
 
                 # Build source metadata once
@@ -1468,79 +1534,48 @@ class GenericAsset(db.Model, AuthModelMixin):
                         "name": sensor_dict.get("name", ""),
                         "unit": sensor_dict.get("unit", sensor.unit),
                         "event_resolution": sensor_dict.get(
-                            "event_resolution", sensor.event_resolution.total_seconds()
+                            "event_resolution",
+                            typical_length(sensor.event_resolution).total_seconds(),
                         ),
                         "description": sensor_dict.get("description", ""),
                         "asset_id": sensor_dict.get(
                             "asset_id", getattr(sensor, "generic_asset_id", None)
                         ),
                         "asset_description": sensor_dict.get("asset_description", ""),
+                        **sensor.calendar,
                     }
 
                     if bdf.event_resolution > timedelta(0):
                         bdf = bdf.resample_events(minimum_resampling_resolution)
-                    bdf["belief_horizon"] = bdf.belief_horizons.to_numpy()
-                    df = simplify_index(
-                        bdf,
-                        index_levels_to_columns=(
-                            ["source"]
-                            if most_recent_beliefs_only
-                            else ["belief_time", "source"]
-                        ),
-                    ).reset_index()
 
-                    # VECTORIZED PROCESSING instead of for loops for speed
-                    # Convert timestamps to milliseconds vectorized,
-                    # from nanoseconds, which pandas 3 no longer uses by default.
-                    event_start_ms = (
-                        df["event_start"].dt.as_unit("ns").astype("int64") // 1_000_000
-                    ).astype(int)
-
-                    # Create base records using DataFrame operations
+                    # Read the columns straight from the index levels:
+                    # copying them into columns of a frame first takes longer than everything else here,
+                    # which adds up for an asset with many sensors.
+                    # Timestamps become milliseconds, from nanoseconds, which pandas 3 no longer uses by default.
                     base_records = {
-                        "ts": event_start_ms.tolist(),
-                        "sid": [sensor.id] * len(df),
-                        "val": df["event_value"].tolist(),
-                        "sf": [factors.get(sensor.unit, 1.0)] * len(df),
+                        "ts": (
+                            bdf.event_starts.as_unit("ns").asi8 // 1_000_000
+                        ).tolist(),
+                        "sid": [sensor.id] * len(bdf),
+                        "val": bdf["event_value"].tolist(),
+                        "sf": [factors.get(sensor.unit, 1.0)] * len(bdf),
                     }
 
-                    # Add source IDs if available
-                    if "source" in df.columns:
-                        source_codes, unique_sources = pd.factorize(df["source"])
-                        unique_source_ids = [
-                            source_obj.id if hasattr(source_obj, "id") else None
-                            for source_obj in unique_sources
-                        ]
-                        base_records["src"] = [
-                            unique_source_ids[code] if code >= 0 else None
-                            for code in source_codes
-                        ]
+                    source_codes, unique_sources = pd.factorize(
+                        bdf.index.get_level_values("source")
+                    )
+                    unique_source_ids = [
+                        source_obj.id if hasattr(source_obj, "id") else None
+                        for source_obj in unique_sources
+                    ]
+                    base_records["src"] = [
+                        unique_source_ids[code] if code >= 0 else None
+                        for code in source_codes
+                    ]
 
-                    # Add belief horizons if available (in milliseconds)
-                    if "belief_horizon" in df.columns:
-                        bh_values = df["belief_horizon"]
-                        bh_mask = bh_values.notna().to_numpy()
-                        bh_ms = truncated_integer_epochs(
-                            bh_values.to_numpy(dtype="timedelta64[ns]").view("int64"),
-                            1_000_000,
-                        )
-                        base_records["bh"] = [
-                            int(value) if keep else None
-                            for value, keep in zip(bh_ms, bh_mask)
-                        ]
-
-                    # Add belief times if needed (in milliseconds)
-                    if not most_recent_beliefs_only and "belief_time" in df.columns:
-                        bt_values = df["belief_time"]
-                        bt_mask = bt_values.notna().to_numpy()
-                        bt_ms = truncated_integer_epochs(
-                            bt_values.to_numpy(dtype="datetime64[ns]").view("int64"),
-                            1_000_000,
-                        )
-                        base_records["bt"] = [
-                            int(value) if keep else None
-                            for value, keep in zip(bt_ms, bt_mask)
-                        ]
+                    base_records["bh"] = _epoch_milliseconds(bdf.belief_horizons)
+                    if not most_recent_beliefs_only:
+                        base_records["bt"] = _epoch_milliseconds(bdf.belief_times)
 
                     # Convert to list of dictionaries
                     record_keys = list(base_records)
