@@ -151,7 +151,7 @@ Otherwise, you need to add some other user first. Here is how we add an admin:
 .. note::
 
     If you are on Windows, then running & developing FlexMeasures will not work 100%. For instance, the queueing only works if you install rq-win (https://github.com/michaelbrooks/rq-win) manually and the make tooling is difficult to get to work as well.
-    We recommend to use the Windows Sub-system for Linux (https://learn.microsoft.com/en-us/windows/wsl/install) or work via Docker-compose (https://flexmeasures.readthedocs.io/en/latest/dev/docker-compose.html).
+    We recommend to use the Windows Sub-system for Linux (https://learn.microsoft.com/en-us/windows/wsl/install) or work via Docker-compose (https://flexmeasures.readthedocs.io/latest/dev/docker-compose.html).
 
 
 We recommend you populate the database with some standard asset types, user roles, data sources etc.: 
@@ -220,6 +220,15 @@ Alternatively, if you don't feel like installing postgres for the time being, he
     $ docker run --rm --name flexmeasures-test-db -e POSTGRES_PASSWORD=flexmeasures_test -e POSTGRES_DB=flexmeasures_test -e POSTGRES_USER=flexmeasures_test -p 5432:5432 -v ./ci/load-psql-extensions.sql:/docker-entrypoint-initdb.d/load-psql-extensions.sql -d postgres:latest
 
 .. warning:: This assumes that the port 5432 is not being used on your machine (for instance by an existing postgres database service).
+
+To run the tests faster, you can run them in parallel, as our CI does. Each worker then needs a test database of its own, which you create once (here for four workers):
+
+.. code-block:: bash
+
+    $ for i in 0 1 2 3; do createdb -h 127.0.0.1 -U flexmeasures_test --template=flexmeasures_test flexmeasures_test_gw$i; done
+    $ uv run pytest -n 4 --dist loadfile
+
+Keep the ``--dist loadfile`` option: the tests in a file may share a database, so they need to stay on one worker.
 
 If you want the tests to create a coverage report (printed on the terminal), you can run the ``pytest`` command like this:
 

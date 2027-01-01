@@ -6,6 +6,7 @@ import json
 import os
 import threading
 from datetime import date, datetime
+from urllib.parse import quote
 
 from flask import current_app, Flask, Blueprint, send_from_directory, request
 from flask_security import login_required, roles_accepted
@@ -15,7 +16,7 @@ import pandas as pd
 import rq_dashboard
 from humanize import naturaldelta
 
-from werkzeug.exceptions import Forbidden
+from werkzeug.exceptions import Forbidden, MethodNotAllowed
 
 from flexmeasures.auth import policy as auth_policy
 from flexmeasures.auth.policy import ADMIN_ROLE, ADMIN_READER_ROLE
@@ -28,6 +29,7 @@ from flexmeasures.utils.time_utils import (
     localized_datetime_str,
     naturalized_datetime_str,
     to_utc_timestamp,
+    as_user_time_isoformat,
 )
 from flexmeasures.utils.app_utils import (
     parse_config_entry_by_account_roles,
@@ -82,12 +84,14 @@ def register_at(app: Flask):
     from flexmeasures.ui.views.users.views import UserCrudUI
     from flexmeasures.ui.views.accounts import AccountCrudUI
     from flexmeasures.ui.views.sensors import SensorUI
+    from flexmeasures.ui.views.connectors import ConnectorUI
     from flexmeasures.ui.utils.color_defaults import get_color_settings
 
     AssetCrudUI.register(app)
     UserCrudUI.register(app)
     SensorUI.register(app)
     AccountCrudUI.register(app)
+    ConnectorUI.register(app)
 
     import flexmeasures.ui.views  # noqa: F401 this is necessary to load the views
 
@@ -221,13 +225,34 @@ def _tolerate_non_json_job_data():
     rq_dashboard.web.json = TolerantJson()
 
 
+@login_required
+@roles_accepted(ADMIN_ROLE, ADMIN_READER_ROLE)
+def rq_dashboard_admin_auth():
+    """Allow only admins to use the task dashboard, and admin-readers only to look."""
+
+    # Requeueing runs jobs again (which write data), so it is not done on GET (or HEAD, which Flask routes to the same view),
+    # which a link or an image could trigger. The dashboard's own buttons use POST.
+    if request.method in ("GET", "HEAD") and "/requeue" in request.path:
+        raise MethodNotAllowed(
+            valid_methods=["POST"],
+            description="Requeueing jobs is only possible with POST.",
+        )
+    if current_user.has_role(ADMIN_READER_ROLE) and (request.method != "GET"):
+        raise Forbidden(
+            f"User with `{ADMIN_READER_ROLE}` role is only allowed to list/inspect tasks, queues and workers. Requeueing, editing or deleting is forbidden."
+        )
+
+    return
+
+
 def register_rq_dashboard(app):
     _tolerate_non_json_job_data()
     app.config.update(
         RQ_DASHBOARD_REDIS_URL=[
             "redis://:%s@%s:%s/%s"
             % (
-                app.config.get("FLEXMEASURES_REDIS_PASSWORD", ""),
+                # No password is None in the config, which should not end up in the URL as text.
+                quote(app.config.get("FLEXMEASURES_REDIS_PASSWORD") or "", safe=""),
                 app.config.get("FLEXMEASURES_REDIS_URL", ""),
                 app.config.get("FLEXMEASURES_REDIS_PORT", ""),
                 app.config.get("FLEXMEASURES_REDIS_DB_NR", ""),
@@ -236,33 +261,15 @@ def register_rq_dashboard(app):
         ]
     )
 
-    @login_required
-    def basic_auth():
-        """Ensure basic authorization."""
-        return
-
-    @login_required
-    @roles_accepted(ADMIN_ROLE, ADMIN_READER_ROLE)
-    def basic_admin_auth():
-        """Ensure basic admin authorization."""
-
-        if (
-            current_user.has_role(ADMIN_READER_ROLE)
-            and (request.method != "GET")
-            and ("requeue" not in request.path)
-        ):
-            raise Forbidden(
-                f"User with `{ADMIN_READER_ROLE}` role is only allowed to list/inspect tasks, queues and workers. Edition or deletion operations are forbidden."
-            )
-
-        return
-
-    # Logged-in users can view queues on the demo server, but only admins can view them on other servers
-    if app.config.get("FLEXMEASURES_ENV") != "documentation":
-        if app.config.get("FLEXMEASURES_MODE", "") == "demo":
-            rq_dashboard.blueprint.before_request(basic_auth)
-        else:
-            rq_dashboard.blueprint.before_request(basic_admin_auth)
+    # Only admins (and admin-readers, to look) may use the dashboard, in every mode and environment:
+    # it shows the arguments, results and errors of every account's jobs, and can delete them.
+    # The blueprint is shared by every app created in the same process (the documentation build creates one per API page),
+    # and Flask refuses new hooks on a blueprint that is already registered, so the hook is added only once.
+    # It is added before the first registration, so no app serves the dashboard without it.
+    if rq_dashboard_admin_auth not in rq_dashboard.blueprint.before_request_funcs.get(
+        None, []
+    ):
+        rq_dashboard.blueprint.before_request(rq_dashboard_admin_auth)
 
     # To set template variables, use set_global_template_variables in app.py
     app.register_blueprint(rq_dashboard.blueprint, url_prefix="/tasks")
@@ -270,23 +277,7 @@ def register_rq_dashboard(app):
 
 def add_jinja_filters(app):
     from flexmeasures.ui.utils.view_utils import asset_icon_name, username, accountname
-    from flexmeasures.data.models.charts.belief_charts import (
-        determine_shared_sensor_type,
-    )
-
-    def shared_sensor_type(sensors):
-        """Mirror the Vega-Lite y-axis title logic: if all sensors share a
-        sensor type use it, otherwise derive the dimension from the shared unit
-        (e.g. a group of kW sensors becomes "power").
-
-        ``sensor_type`` is normally set lazily inside the chart methods, so we
-        populate it here (as ``get_attribute("sensor_type", name)``) before
-        delegating to the shared helper.
-        """
-        sensors = list(sensors)
-        for sensor in sensors:
-            sensor.sensor_type = sensor.get_attribute("sensor_type", sensor.name)
-        return determine_shared_sensor_type(sensors)
+    from flexmeasures.ui.utils.chart_groups import chart_groups
 
     app.jinja_env.filters["zip"] = zip  # Allow zip function in templates
     app.jinja_env.add_extension(
@@ -295,11 +286,17 @@ def add_jinja_filters(app):
     app.jinja_env.filters["localized_datetime"] = localized_datetime_str
     app.jinja_env.filters["naturalized_datetime"] = naturalized_datetime_str
     app.jinja_env.filters["to_utc_timestamp"] = to_utc_timestamp
+    app.jinja_env.filters["user_time_isoformat"] = as_user_time_isoformat
     app.jinja_env.filters["naturalized_timedelta"] = naturaldelta
+    # Show an attribute's value as JSON, as people edit it, keeping text such as "°C" or "Müller & Söhne" readable
+    # (tojson writes it as "\u00b0C" and "M\u00fcller \u0026 S\u00f6hne", for embedding in scripts). Text stays as it is.
+    app.jinja_env.filters["attribute_json"] = lambda value: (
+        value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    )
     app.jinja_env.filters["capitalize"] = capitalize
     app.jinja_env.filters["pluralize"] = pluralize
     app.jinja_env.filters["parameterize"] = parameterize
-    app.jinja_env.filters["shared_sensor_type"] = shared_sensor_type
+    app.jinja_env.filters["chart_groups"] = chart_groups
     app.jinja_env.filters["isnull"] = pd.isnull
     app.jinja_env.filters["hide_nan_if_desired"] = lambda x: (
         ""
@@ -319,7 +316,7 @@ def add_jinja_filters(app):
 
 
 def add_jinja_variables(app):
-    from flexmeasures.data.models.charts.belief_charts import CHARGE_POINT_CHART_NAMES
+    from flexmeasures.data.models.charts.chart_types import CHARGE_POINT_CHART_NAMES
 
     # Set variables for Jinja template context
     for v, d in (

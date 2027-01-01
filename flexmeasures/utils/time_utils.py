@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from flask import current_app
+from flask import current_app, has_request_context
 from flask_security.core import current_user
 from humanize import naturaldate, naturaltime
 import numpy as np
@@ -15,6 +15,8 @@ import pandas as pd
 from pandas.tseries.frequencies import to_offset
 import pytz
 from dateutil import tz
+from timely_beliefs import NominalDuration, format_iso_duration
+from timely_beliefs.utils import parse_resolution, resolution_to_offset
 
 
 def server_now() -> datetime:
@@ -43,6 +45,25 @@ def as_server_time(dt: datetime) -> datetime:
     If dt is naive, we assume it is UTC time.
     """
     return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(get_timezone())
+
+
+def as_user_time(dt: datetime | None) -> datetime | None:
+    """The datetime represented in the timezone of the user making the request.
+
+    If dt is naive, we assume it is UTC time, as columns without a timezone store it.
+    Outside a request (such as in the CLI), or for a user without a known timezone,
+    this is the timezone of the FlexMeasures platform.
+    """
+    if dt is None:
+        return None
+    timezone = get_timezone(of_user=has_request_context())
+    return naive_utc_from(dt).replace(tzinfo=pytz.utc).astimezone(timezone)
+
+
+def as_user_time_isoformat(dt: datetime | None) -> str | None:
+    """An ISO-formatted string of the datetime in the timezone of the user making the request (see as_user_time)."""
+    user_time = as_user_time(dt)
+    return user_time.isoformat() if user_time is not None else None
 
 
 def localized_datetime(dt: datetime) -> datetime:
@@ -99,9 +120,7 @@ def localized_datetime_str(dt: datetime, dt_format: str = "%Y-%m-%d %I:%M %p") -
     """
     if dt is None:
         dt = server_now()
-    local_tz = get_timezone()
-    local_dt = naive_utc_from(dt).astimezone(local_tz)
-    return local_dt.strftime(dt_format)
+    return as_server_time(dt).strftime(dt_format)
 
 
 def naturalized_datetime_str(
@@ -149,6 +168,75 @@ def naturalized_datetime_str(
         return naturaldate(local_dt)
 
 
+def typical_length(resolution: timedelta | NominalDuration) -> timedelta:
+    """How long an event with the given resolution lasts, on average.
+
+    An absolute duration has just one length, but a calendar day with a clock change is an hour shorter or longer than 24 hours, and months differ, too.
+    So use this only where an average will do, such as to order resolutions or to space out a chart, and not to find out when an event ends:
+    for that, add the resolution to the start of the event, in the timezone of the sensor (see ``add_resolution`` in timely-beliefs).
+    """
+    if not isinstance(resolution, NominalDuration):
+        return resolution
+    average_month = timedelta(days=365.2425) / 12
+    return (
+        resolution.months * average_month
+        + timedelta(days=resolution.days)
+        + resolution.time
+    )
+
+
+def hours_per_event(
+    event_starts: pd.Index, resolution: timedelta | NominalDuration
+) -> float | np.ndarray:
+    """How many hours each event lasts: one number, or one per event if these do not all last equally long.
+
+    :param event_starts: the start of each event, in the timezone whose calendar applies, or an index with a level "event_start"
+    """
+    if not isinstance(resolution, NominalDuration):
+        return resolution / timedelta(hours=1)
+    if isinstance(event_starts, pd.MultiIndex):
+        event_starts = event_starts.get_level_values("event_start")
+    return (resolution.anchor(event_starts) / pd.Timedelta(hours=1)).to_numpy()
+
+
+def to_scheduling_resolution(
+    resolution: timedelta | NominalDuration | None,
+) -> timedelta | None:
+    """The resolution to schedule at, for a sensor with the given resolution.
+
+    A schedule consists of time steps of equal length, which calendar days (or months) are not.
+    So for these, we schedule by the hour, and let the schedule be resampled to the resolution of the sensor when it is saved.
+    """
+    if isinstance(resolution, NominalDuration):
+        return timedelta(hours=1)
+    return resolution
+
+
+def floor_to_event_start(
+    dt: datetime, resolution: timedelta | NominalDuration, timezone: str
+) -> pd.Timestamp:
+    """Floor a datetime to the start of an event.
+
+    Calendar days start at midnight in the given timezone, and calendar months, quarters and years at midnight on their first day.
+    Absolute durations are floored on the clock of the datetime itself (see ``floor_to_resolution``).
+    """
+    dt = pd.Timestamp(dt)
+    if not isinstance(resolution, NominalDuration):
+        return floor_to_resolution(dt, resolution)
+    day = dt.tz_convert(timezone).tz_localize(None).normalize()
+    if resolution.months:
+        months_since_new_year = day.month - 1
+        # Counting from the start of the year only makes sense if a whole number of these periods fits in it
+        if resolution.months % 12 == 0:
+            months_since_period = months_since_new_year
+        elif 12 % resolution.months == 0:
+            months_since_period = months_since_new_year % resolution.months
+        else:
+            months_since_period = 0
+        day = day.replace(day=1) - pd.DateOffset(months=months_since_period)
+    return day.tz_localize(timezone, ambiguous=True, nonexistent="shift_forward")
+
+
 def resolution_to_hour_factor(resolution: str | timedelta) -> float:
     """Return the factor with which a value needs to be multiplied in order to get the value per hour,
     e.g. 10 MW at a resolution of 15min are 2.5 MWh per time step.
@@ -169,9 +257,9 @@ def decide_resolution(start: datetime | None, end: datetime | None) -> str:
         return "15min"  # default if we cannot tell period
     period_length = end - start
     if period_length > timedelta(weeks=16):
-        resolution = "168h"  # So upon switching from days to weeks, you get at least 16 data points
+        resolution = "7D"  # So upon switching from days to weeks, you get at least 16 data points
     elif period_length > timedelta(days=14):
-        resolution = "24h"  # So upon switching from hours to days, you get at least 14 data points
+        resolution = "1D"  # So upon switching from hours to days, you get at least 14 data points
     elif period_length > timedelta(hours=48):
         resolution = "1h"  # So upon switching from 15min to hours, you get at least 48 data points
     elif period_length > timedelta(hours=8):
@@ -267,19 +355,24 @@ def get_most_recent_clocktime_window(
 
 
 def get_first_day_of_next_month() -> datetime:
-    return (datetime.now().replace(day=1) + timedelta(days=32)).replace(day=1)
+    """The first day of the next month in UTC, at the current time of day."""
+    return (datetime.now(timezone.utc).replace(day=1) + timedelta(days=32)).replace(
+        day=1
+    )
 
 
 def timedelta_to_pandas_freq_str(resolution: timedelta) -> str:
     return to_offset(resolution).freqstr
 
 
-def duration_isoformat(duration: timedelta):
+def duration_isoformat(duration: timedelta | NominalDuration) -> str:
     """Adapted version of isodate.duration_isoformat for formatting a datetime.timedelta.
 
-    The difference is that absolute days are not formatted as nominal days.
+    The difference is that absolute days are not formatted as nominal days: a timedelta of one day becomes PT24H, and only a NominalDuration becomes P1D.
     Workaround for https://github.com/gweis/isodate/issues/74.
     """
+    if isinstance(duration, NominalDuration):
+        return format_iso_duration(duration)
     ret = []
     usecs = abs(
         (duration.days * 24 * 60 * 60 + duration.seconds) * 1000000
@@ -305,11 +398,26 @@ def duration_isoformat(duration: timedelta):
     return re.sub("%P", repl, "P%P")
 
 
+def exact_duration_str(duration: timedelta) -> str:
+    """Say how long a duration is in whole hours or minutes, exactly, which a rounded duration such as humanize's would not.
+
+    For example, 6 hours is "6 hours" and 90 minutes is "90 minutes".
+    Seconds are left out.
+    """
+    minutes = int(duration.total_seconds() // 60)
+    if minutes % 60 == 0:
+        hours = minutes // 60
+        return "1 hour" if hours == 1 else f"{hours} hours"
+    return "1 minute" if minutes == 1 else f"{minutes} minutes"
+
+
 def determine_minimum_resampling_resolution(
-    event_resolutions: list[timedelta],
+    event_resolutions: list[timedelta | NominalDuration],
     fallback_resolution: timedelta = timedelta(0),
-) -> timedelta:
+) -> timedelta | NominalDuration:
     """Return minimum non-zero event resolution, or return the fallback_resolution if none of the event resolutions is non-zero.
+
+    Resolutions are ordered by their typical length, and out of 24 hours and a calendar day, the first one listed is returned.
 
     :param fallback_resolution: Resolution to fall back on in case of no non-zero event resolutions, defaults to 0 hours.
     """
@@ -318,7 +426,7 @@ def determine_minimum_resampling_resolution(
         for event_resolution in event_resolutions
         if event_resolution > timedelta(0)
     )
-    return min(condition) if any(condition) else fallback_resolution
+    return min(condition, key=typical_length) if condition else fallback_resolution
 
 
 def to_http_time(dt: pd.Timestamp | datetime) -> str:
@@ -339,7 +447,7 @@ def get_max_planning_horizon(resolution: timedelta) -> timedelta | None:
     max_planning_horizon = current_app.config.get("FLEXMEASURES_MAX_PLANNING_HORIZON")
     if isinstance(max_planning_horizon, int):
         # Config setting specifies maximum number of planning steps
-        max_planning_horizon *= resolution
+        max_planning_horizon *= typical_length(resolution)
     return max_planning_horizon
 
 
@@ -365,12 +473,130 @@ def _floor_on_wall_clock(dt: pd.Timestamp, freq: str) -> pd.Timestamp:
     and a day that begins in a DST gap begins when the gap ends.
     """
     if dt.tz is None:
-        return dt.floor(freq)
+        return dt.floor(freq)  # time-code-ok: this timestamp has no timezone
     return (
         dt.tz_localize(None)
         .floor(freq)
         .tz_localize(dt.tz, ambiguous=bool(dt.dst()), nonexistent="shift_forward")
     )
+
+
+def floor_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor to a multiple of the resolution, also next to a DST transition.
+
+    See `_snap_to_resolution` for how this differs from pandas' own ``floor``.
+    """
+    return _snap_to_resolution(dt, resolution, "floor")
+
+
+def ceil_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Ceil to a multiple of the resolution, also next to a DST transition.
+
+    See `_snap_to_resolution` for how this differs from pandas' own ``ceil``.
+    """
+    return _snap_to_resolution(dt, resolution, "ceil")
+
+
+def _snap_to_resolution(
+    dt: pd.Timestamp | pd.DatetimeIndex, resolution: timedelta, method: str
+) -> pd.Timestamp | pd.DatetimeIndex:
+    """Floor or ceil to a multiple of the resolution, keeping the timezone.
+
+    Pandas does so on the local wall clock, and then looks up which time that was.
+    That raises if the wall-clock time occurs twice or not at all, and it makes ``ceil`` skip the second pass through an hour that occurs twice.
+
+    Here, we keep to the UTC offset at the given time, as if it were given with that fixed offset,
+    so the result is always less than one resolution away.
+    A resolution of whole days still snaps to local midnights.
+    """
+    if dt.tz is None:
+        return getattr(dt, method)(resolution)
+    wall_clock = dt.tz_localize(None)
+    snapped = getattr(wall_clock, method)(resolution)
+    if resolution and resolution % timedelta(days=1) == timedelta(0):
+        # A day starts at the first of two midnights, or when the DST gap ends if it has no midnight.
+        first = True if isinstance(dt, pd.Timestamp) else np.ones(len(dt), dtype=bool)
+        return snapped.tz_localize(dt.tz, ambiguous=first, nonexistent="shift_forward")
+    utc_offset = wall_clock - dt.tz_convert("UTC").tz_localize(None)
+    return (snapped - utc_offset).tz_localize("UTC").tz_convert(dt.tz)
+
+
+def to_calendar_offset(
+    resolution: timedelta | NominalDuration | str | pd.DateOffset,
+) -> pd.DateOffset:
+    """Turn a resolution into the offset that date ranges and resampling step by.
+
+    Only a resolution with calendar units (a NominalDuration such as P1D, or text such as "1D") steps through the calendar.
+    A timedelta is a fixed amount of time, so timedelta(days=1) steps by 24 hours, like PT24H.
+    Offsets pass through unchanged (such as a Day or a MonthBegin).
+    """
+    if isinstance(resolution, pd.DateOffset):
+        return resolution
+    if isinstance(resolution, str):
+        try:
+            resolution = parse_resolution(resolution)
+        except (TypeError, ValueError):
+            return to_offset(resolution)
+    return to_offset(resolution_to_offset(resolution))
+
+
+# Offset aliases that pandas 3 no longer accepts, with the aliases that pandas 2.2 introduced to replace them.
+# Offset chains stored or scripted before pandas 3, such as an automation's "start-offset", may still use them.
+PANDAS_2_OFFSET_ALIASES = {
+    "H": "h",
+    "BH": "bh",
+    "CBH": "cbh",
+    "T": "min",
+    "S": "s",
+    "L": "ms",
+    "U": "us",
+    "N": "ns",
+    "M": "ME",
+    "BM": "BME",
+    "SM": "SME",
+    "Q": "QE",
+    "BQ": "BQE",
+    "A": "YE",
+    "Y": "YE",
+    "BA": "BYE",
+    "BY": "BYE",
+    "AS": "YS",
+    "BAS": "BYS",
+    "CBM": "CBME",
+}
+# A renamed alias wherever it stands on its own: after a number or a sign, in a compound such as "1H30T", or before an anchor such as "-JAN";
+# not inside another alias, nor where it is part of an offset's options, such as the "N" in "RE-N-DEC-MON".
+_PANDAS_2_OFFSET_ALIAS = re.compile(
+    r"(?<![A-Za-z])(?<![A-Za-z]-)("
+    + "|".join(sorted(PANDAS_2_OFFSET_ALIASES, key=len, reverse=True))
+    + r")(?![A-Za-z])"
+)
+# Pandas 2 also read anchors in lowercase, such as "Q-jan"; pandas 3 refuses them.
+_LOWERCASE_ANCHOR = re.compile(r"(?<=[A-Za-z])-([a-z]{3})$")
+
+
+def parse_offset(offset: str) -> pd.DateOffset:
+    """Read a single Pandas offset string, such as "-1h", also where it is spelled as before pandas 3, such as "-1H".
+
+    Pandas 3 refuses the aliases it renamed, so "-1H" reads as "-1h", "1M" as "1ME", "1H30T" as "1h30min" and "Q-jan" as "QE-JAN".
+
+    :raises ValueError: if the string is no Pandas offset in either spelling.
+    """
+    given = offset.strip()
+    offset = _PANDAS_2_OFFSET_ALIAS.sub(
+        lambda match: PANDAS_2_OFFSET_ALIASES[match.group(1)], given
+    )
+    offset = _LOWERCASE_ANCHOR.sub(lambda match: "-" + match.group(1).upper(), offset)
+    try:
+        return to_offset(offset)
+    except ValueError:
+        raise ValueError(
+            f"'{given}' is not a valid Pandas offset string (nor 'DB'/'HB')."
+        ) from None
 
 
 def apply_offset_chain(
@@ -386,12 +612,17 @@ def apply_offset_chain(
     so "1D,DB" is the start of the next local day, also across a DST transition.
     Where the same wall-clock time a day later is ambiguous or does not exist, a day is exactly 24 hours.
 
+    Offsets may also be spelled as before pandas 3, such as "-1H" (see `parse_offset`).
+
     Args:
         dt (pd.Timestamp | datetime)
         offset_chain (str)
 
     Returns:
         pd.Timestamp | datetime (same type as given dt)
+
+    Raises:
+        ValueError: if an offset is none of these, rather than skip it, which would silently move the result (empty ones are skipped).
     """
 
     if len(offset_chain) == 0:
@@ -407,24 +638,26 @@ def apply_offset_chain(
 
     # Apply the offsets
     for offset in offset_chain.split(","):
-        try:
-            pandas_offset = to_offset(offset.strip())
-        except ValueError:
-            if offset.strip().lower() == "db":  # db = day begin
-                _dt = _floor_on_wall_clock(_dt, "D")
-            elif offset.strip().lower() == "hb":  # hb = hour begin
-                _dt = _floor_on_wall_clock(_dt, "h")
+        offset = offset.strip()
+        if offset == "":
             continue
+        if offset.lower() == "db":  # db = day begin
+            _dt = _floor_on_wall_clock(_dt, "D")
+            continue
+        if offset.lower() == "hb":  # hb = hour begin
+            _dt = _floor_on_wall_clock(_dt, "h")
+            continue
+        pandas_offset = parse_offset(offset)
         if isinstance(pandas_offset, pd.offsets.Day):
             # Before Pandas 3, a Day offset is a fixed 24 hours
             _dt = _add_calendar_days(_dt, pandas_offset)
         else:
             _dt += pandas_offset
 
-    # Return output in the same type as the input
-    if isinstance(dt, datetime):
-        return _dt.to_pydatetime()
-    return _dt
+    # Return output in the same type as the input (a pd.Timestamp is also a datetime, so check for it first)
+    if isinstance(dt, pd.Timestamp):
+        return _dt
+    return _dt.to_pydatetime()
 
 
 def to_utc_timestamp(value):
@@ -484,3 +717,26 @@ def truncated_integer_epochs(ns: np.ndarray, divisor: int) -> np.ndarray:
     quotients, remainders = np.divmod(ns, divisor)
     quotients[(remainders != 0) & (ns < 0)] += 1
     return quotients
+
+
+def with_epoch_milliseconds(df: pd.DataFrame) -> pd.DataFrame:
+    """Replace datetime and timedelta columns with integer milliseconds, truncated toward zero, keeping missing values missing.
+
+    DataFrame.to_json wrote such columns like this by default, but pandas 3.1 deprecates that date format.
+    Converting them ourselves keeps the JSON we send unchanged.
+    """
+    df = df.copy()
+    for column, dtype in df.dtypes.items():
+        values = df[column]
+        if pd.api.types.is_datetime64_any_dtype(dtype):
+            if values.dt.tz is not None:
+                values = values.dt.tz_convert("UTC").dt.tz_localize(None)
+            ns = values.to_numpy(dtype="datetime64[ns]").view("int64")
+        elif pd.api.types.is_timedelta64_dtype(dtype):
+            ns = values.to_numpy(dtype="timedelta64[ns]").view("int64")
+        else:
+            continue
+        milliseconds = pd.array(truncated_integer_epochs(ns, 1_000_000), dtype="Int64")
+        milliseconds[values.isna().to_numpy()] = pd.NA
+        df[column] = milliseconds
+    return df

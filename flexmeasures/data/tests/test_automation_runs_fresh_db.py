@@ -66,7 +66,7 @@ def test_automation_run_unique_per_revision(fresh_db, due_forecast_automation):
     run = AutomationRun(
         automation=due_forecast_automation,
         scheduled_at=scheduled_at,
-        schedule_revision=due_forecast_automation.schedule_revision,
+        revision=due_forecast_automation.revision,
         automation_type="forecasting",
         generator_id=due_forecast_automation.generator_id,
         dispatch_state="pending",
@@ -80,7 +80,7 @@ def test_automation_run_unique_per_revision(fresh_db, due_forecast_automation):
     duplicate = AutomationRun(
         automation=due_forecast_automation,
         scheduled_at=scheduled_at,
-        schedule_revision=due_forecast_automation.schedule_revision,
+        revision=due_forecast_automation.revision,
         automation_type="forecasting",
         generator_id=due_forecast_automation.generator_id,
         dispatch_state="pending",
@@ -97,7 +97,7 @@ def test_automation_run_unique_per_revision(fresh_db, due_forecast_automation):
     same_occurrence_new_revision = AutomationRun(
         automation=due_forecast_automation,
         scheduled_at=scheduled_at,
-        schedule_revision=due_forecast_automation.schedule_revision + 1,
+        revision=due_forecast_automation.revision + 1,
         automation_type="forecasting",
         generator_id=due_forecast_automation.generator_id,
         dispatch_state="pending",
@@ -114,7 +114,7 @@ def test_job_intents_are_unique_per_run(fresh_db, due_forecast_automation):
     run = AutomationRun(
         automation=due_forecast_automation,
         scheduled_at=datetime(2026, 8, 5, 1, 0, tzinfo=timezone.utc),
-        schedule_revision=due_forecast_automation.schedule_revision,
+        revision=due_forecast_automation.revision,
         automation_type="forecasting",
         generator_id=due_forecast_automation.generator_id,
         dispatch_state="pending",
@@ -285,16 +285,16 @@ def test_run_plan_snapshot_is_immutable_after_automation_edit(
     assert first_result.exit_code == 0, first_result.output
     run = fresh_db.session.scalars(select(AutomationRun)).one()
     original_parameters = dict(run.parameters)
-    original_revision = run.schedule_revision
+    original_revision = run.revision
 
     due_forecast_automation.parameters["duration"] = "PT4H"
     due_forecast_automation.cronstr = "30 1 * * *"
-    due_forecast_automation.schedule_revision += 1
+    due_forecast_automation.revision += 1
     fresh_db.session.commit()
     fresh_db.session.refresh(run)
 
     assert run.parameters == original_parameters
-    assert run.schedule_revision == original_revision
+    assert run.revision == original_revision
     assert run.plan["cronstr"] == "0 1 * * *"
 
 
@@ -801,7 +801,7 @@ def _add_finished_runs(db, automation: Automation, count: int) -> None:
         run = AutomationRun(
             automation=automation,
             scheduled_at=first_scheduled_at + timedelta(minutes=index),
-            schedule_revision=automation.schedule_revision,
+            revision=automation.revision,
             automation_type="forecasting",
             generator_id=automation.generator_id,
             dispatch_state="queued" if index % 2 else "failed",
@@ -896,7 +896,7 @@ def _add_partially_queued_run(
     run = AutomationRun(
         automation=automation,
         scheduled_at=scheduled_at,
-        schedule_revision=automation.schedule_revision,
+        revision=automation.revision,
         automation_type=automation_type,
         generator_id=automation.generator_id,
         dispatch_state="partially_queued",
@@ -944,15 +944,17 @@ def test_a_schedule_run_is_dispatched_a_second_time_as_a_forecast_run_is(
     assert schedule_run.id in claimed_ids
 
 
-@pytest.mark.parametrize("automation_type", ("reporting", "my-plugin-type"))
-def test_a_run_of_another_type_is_not_dispatched_a_second_time(
-    fresh_db, due_forecast_automation, freeze_server_now, automation_type
+@pytest.mark.parametrize(
+    "automation_type, expect_retried", [("reporting", True), ("gone-plugin", False)]
+)
+def test_a_run_of_another_type_is_dispatched_a_second_time_if_its_type_is_installed(
+    fresh_db,
+    due_forecast_automation,
+    freeze_server_now,
+    automation_type,
+    expect_retried,
 ):
-    """Only forecast and schedule runs are retried, as only their jobs carry IDs derived from the run.
-
-    A report or plugin run whose dispatch stopped halfway is left where it failed,
-    since its jobs take a fresh ID on every dispatch, and a retry could queue the same work twice.
-    """
+    """A report run is dispatched again as a forecast run is, and a run of a type whose plugin is gone is left where it failed."""
     from flexmeasures.data.services.automations import (
         get_dispatchable_automation_runs,
     )
@@ -969,7 +971,60 @@ def test_a_run_of_another_type_is_not_dispatched_a_second_time(
         claimed.run.id for claimed in get_dispatchable_automation_runs(owner="runner:1")
     }
 
-    assert run.id not in claimed_ids
+    assert (run.id in claimed_ids) == expect_retried
+
+
+def test_report_runs_that_failed_before_the_upgrade_are_not_dispatched_again(
+    fresh_db, due_forecast_automation, freeze_server_now
+):
+    """The migration counts their attempts as used up, as they may be old, and leaves forecast runs and waiting runs alone."""
+    from importlib import util
+    from pathlib import Path
+
+    import flexmeasures
+    from flexmeasures.data.services.automations import (
+        get_dispatchable_automation_runs,
+    )
+
+    path = (
+        Path(flexmeasures.__file__).parent
+        / "data/migrations/versions/c4b8e1f72a96_leave_failed_report_and_plugin_runs_as_they_are.py"
+    )
+    spec = util.spec_from_file_location("use_up_attempts_migration", path)
+    migration = util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    freeze_server_now(datetime(2026, 8, 5, 2, 0, tzinfo=timezone.utc))
+    runs = {
+        name: _add_partially_queued_run(
+            fresh_db,
+            due_forecast_automation,
+            automation_type,
+            datetime(2026, 8, 5, 1, minute, tzinfo=timezone.utc),
+        )
+        for name, automation_type, minute in [
+            ("report", "reporting", 15),
+            ("waiting report", "reporting", 20),
+            ("forecast", "forecasting", 25),
+        ]
+    }
+    runs["waiting report"].dispatch_state = "waiting"
+    fresh_db.session.commit()
+
+    migration.use_up_dispatch_attempts(fresh_db.session.connection())
+    fresh_db.session.commit()
+    fresh_db.session.expire_all()
+
+    assert {name: run.attempt_count for name, run in runs.items()} == {
+        "report": 20,
+        "waiting report": 1,
+        "forecast": 1,
+    }
+    claimed_ids = {
+        claimed.run.id for claimed in get_dispatchable_automation_runs(owner="runner:1")
+    }
+    assert runs["report"].id not in claimed_ids
+    assert runs["forecast"].id in claimed_ids
 
 
 def test_a_dispatch_that_keeps_failing_is_given_up_on(
@@ -1300,8 +1355,8 @@ def test_a_forecast_cycle_records_only_on_the_sensors_its_automation_was_checked
     if not checked:
         resolve = automations_service.resolve_automation_sensors
 
-        def resolve_without_outputs(automation):
-            return {**resolve(automation), "output_sensors": []}
+        def resolve_without_outputs(automation, automation_run=None):
+            return {**resolve(automation, automation_run), "output_sensors": []}
 
         monkeypatch.setattr(
             automations_service, "resolve_automation_sensors", resolve_without_outputs

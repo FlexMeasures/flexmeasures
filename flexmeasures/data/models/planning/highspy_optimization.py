@@ -34,12 +34,16 @@ from flexmeasures.data.models.planning import (
     FlowCommitment,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.scheduling_problem import (
+    PowerBand,
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
     header_price,
+    loss_coefficient_arrays,
     planned_power_per_device,
     prepare_scheduling_problem,
+    solve_under_commitment_big_ms,
     solver_options,
 )
 
@@ -60,15 +64,30 @@ class _SolverInformation:
         self.status = status
 
 
+class _ProblemInformation:
+    """Mimics the ``problem`` entry of a Pyomo ``SolverResults`` object: the bounds on the objective (costs) of a minimisation."""
+
+    def __init__(self, lower_bound: float | None, upper_bound: float | None):
+        self.lower_bound = lower_bound
+        self.upper_bound = upper_bound
+
+
 class HighspySolverResults:
     """Small stand-in for Pyomo's ``SolverResults``.
 
-    Callers only consume ``results.solver.termination_condition`` (a string containing "optimal"/"infeasible")
-    and ``results.solver.status``.
+    Callers only consume ``results.solver.termination_condition`` (a string containing "optimal"/"infeasible"),
+    ``results.solver.status`` and, for a schedule cut short by a time limit, ``results.problem``'s bounds.
     """
 
-    def __init__(self, termination_condition: str, status: str):
+    def __init__(
+        self,
+        termination_condition: str,
+        status: str,
+        lower_bound: float | None = None,
+        upper_bound: float | None = None,
+    ):
         self.solver = _SolverInformation(termination_condition, status)
+        self.problem = _ProblemInformation(lower_bound, upper_bound)
 
 
 class _IndexedVarView:
@@ -106,6 +125,8 @@ class HighspyModel:
     - ``d`` and ``j``: the device and datetime index ranges
     - ``ems_power``, ``device_power_up``, ``device_power_down``, ``device_power_sign``:
       indexed variable views supporting ``var[d, j].value`` and ``var.extract_values()``
+    - ``device_band``: which of its power bands each banded device runs in (``device_band[d, b, j].value`` is 1 for the band it runs in)
+    - ``sd`` and ``stock_delta_slack``: the devices with a stock delta slack, and the slack itself (an indexed variable view, too)
     """
 
     def __init__(self):
@@ -118,38 +139,9 @@ class HighspyModel:
         self.device_power_up = _IndexedVarView({})
         self.device_power_down = _IndexedVarView({})
         self.device_power_sign = _IndexedVarView({})
-
-
-def _column(df: pd.DataFrame, name: str) -> np.ndarray:
-    """Return a DataFrame column as a float array (NaN featuring as np.nan)."""
-    return df[name].astype(float).to_numpy()
-
-
-def _column_or_default(df: pd.DataFrame, name: str, default: float) -> np.ndarray:
-    """Return a DataFrame column as a float array, with missing column or NaN values replaced by a default.
-
-    Mirrors e.g. ``device_efficiency`` in the Pyomo implementation
-    ("assume perfect efficiency if no efficiency information is available").
-    """
-    if name not in df.columns:
-        return np.full(len(df), float(default))
-    values = df[name].astype(float).to_numpy()
-    return np.where(np.isnan(values), float(default), values)
-
-
-def _loss_coefficient_arrays(efficiency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized version of ``_loss_coefficients`` in the Pyomo implementation.
-
-    stock[j] = a[j] * stock[j-1] + b[j] * change[j]
-    """
-    if np.any((efficiency != 1) & (efficiency <= 0)):
-        # Mirror math.log raising on non-positive efficiencies
-        raise ValueError("math domain error")
-    a = efficiency.astype(float)
-    b = np.ones_like(a)
-    mask = a != 1
-    b[mask] = (a[mask] - 1) / np.log(a[mask])
-    return a, b
+        self.device_band = _IndexedVarView({})
+        self.sd: list = []
+        self.stock_delta_slack = _IndexedVarView({})
 
 
 class _RowBuilder:
@@ -201,6 +193,11 @@ class _RowBuilder:
             np.array([value], dtype=float),
         )
 
+    @property
+    def n_rows(self) -> int:
+        """The number of rows added (and kept) so far."""
+        return sum(len(lower) for lower in self._lower)
+
     def build(self):
         if not self._lower:
             return 0, None, None, 0, None, None, None
@@ -223,9 +220,12 @@ def device_scheduler_highspy(  # noqa C901
     initial_stock: float | list[float] = 0,
     stock_groups: dict[int, list[int]] | None = None,
     ems_constraint_groups: list[list[int]] | None = None,
-    device_power_bands: list[list[tuple[float, float]] | None] | None = None,
+    device_power_bands: (
+        list[list[PowerBand | tuple[float, float]] | None] | None
+    ) = None,
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
+    ems_constraint_shares: list[dict[int, float] | None] | None = None,
 ) -> tuple[list[pd.Series], float, HighspySolverResults, HighspyModel]:
     """Direct HiGHS implementation of ``device_scheduler``.
 
@@ -258,6 +258,7 @@ def device_scheduler_highspy(  # noqa C901
         device_power_bands=device_power_bands,
         coupling_groups=coupling_groups,
         balance_groups=balance_groups,
+        ems_constraint_shares=ems_constraint_shares,
     )
 
     # Local aliases, so that the model below reads as it did before the (solver-agnostic)
@@ -274,10 +275,14 @@ def device_scheduler_highspy(  # noqa C901
     device_group_lookup = problem.device_group_lookup
     convex_cost_curve = problem.convex_cost_curve
     merged_constituents = problem.merged_constituents
-    Md, Mc = problem.Md, problem.Mc
+    Md = problem.Md
+    # Only the commitment-sign constraints of a non-convex cost curve use Mc, so it is not derived otherwise.
+    Mc = None if convex_cost_curve else problem.Mc
     band_lookup = problem.band_lookup
+    converting_bands = problem.converting_bands
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
+    stock_delta_slack_specs = problem.stock_delta_slack_specs
     _initial_stock_of = problem.initial_stock_of
 
     # ---------------------------------------------------------------
@@ -287,45 +292,16 @@ def device_scheduler_highspy(  # noqa C901
     T = len(device_constraints[0].index)
     C = len(commitments)
 
-    stock_min = np.empty((D, T))  # device_min_select
-    stock_max = np.empty((D, T))  # device_max_select
-    deriv_min = np.empty((D, T))  # device_derivative_min_select
-    deriv_max = np.empty((D, T))  # device_derivative_max_select
-    eff = np.empty((D, T))  # device_efficiency
-    down_eff = np.empty((D, T))  # device_derivative_down_efficiency
-    up_eff = np.empty((D, T))  # device_derivative_up_efficiency
-    delta = np.empty((D, T))  # stock delta
-
-    with np.errstate(invalid="ignore"):
-        for d in range(D):
-            dc = device_constraints[d]
-            minv = _column(dc, "min")
-            maxv = _column(dc, "max")
-            eqv = _column(dc, "equals")
-            # make min <= equals <= max where equals is given (see Pyomo reference)
-            eq_hi = np.where(np.isnan(eqv), np.nan, np.fmax(eqv, minv))
-            eq_lo = np.where(np.isnan(eqv), np.nan, np.fmin(eqv, maxv))
-            stock_max[d] = np.where(
-                np.isnan(maxv) & np.isnan(eqv), infinity, np.fmin(maxv, eq_hi)
-            )
-            stock_min[d] = np.where(
-                np.isnan(minv) & np.isnan(eqv), -infinity, np.fmax(minv, eq_lo)
-            )
-
-            dminv = _column(dc, "derivative min")
-            dmaxv = _column(dc, "derivative max")
-            deqv = _column(dc, "derivative equals")
-            deriv_max[d] = np.where(
-                np.isnan(dmaxv) & np.isnan(deqv), infinity, np.fmin(dmaxv, deqv)
-            )
-            deriv_min[d] = np.where(
-                np.isnan(dminv) & np.isnan(deqv), -infinity, np.fmax(dminv, deqv)
-            )
-
-            eff[d] = _column_or_default(dc, "efficiency", 1)
-            down_eff[d] = _column_or_default(dc, "derivative down efficiency", 1)
-            up_eff[d] = _column_or_default(dc, "derivative up efficiency", 1)
-            delta[d] = _column(dc, "stock delta")
+    # Shared with the derivation of the commitments' big-Ms, so the two cannot disagree on a device's bounds.
+    bounds = problem.device_bounds
+    stock_min = bounds.stock_min  # device_min_select
+    stock_max = bounds.stock_max  # device_max_select
+    deriv_min = bounds.derivative_min  # device_derivative_min_select
+    deriv_max = bounds.derivative_max  # device_derivative_max_select
+    eff = bounds.efficiency  # device_efficiency
+    down_eff = bounds.derivative_down_efficiency  # device_derivative_down_efficiency
+    up_eff = bounds.derivative_up_efficiency  # device_derivative_up_efficiency
+    delta = bounds.stock_delta  # stock delta
 
     # ---------------------------------------------------------------
     # Column (variable) layout
@@ -361,6 +337,27 @@ def device_scheduler_highspy(  # noqa C901
     col_alpha = ncol
     ncol += n_coupling_groups * T
 
+    # stock_delta_slack[d, j]: the part of device d's stock delta left unapplied (only for devices with a stock delta breach price).
+    slack_devices = sorted(stock_delta_slack_specs)
+    slack_col = {}  # d -> first column of its T slack variables
+    col_slack = ncol
+    for i, d in enumerate(slack_devices):
+        slack_col[d] = col_slack + i * T
+    ncol += len(slack_devices) * T
+
+    # band_power_up[d, b, j] and band_power_down[d, b, j]: power per band and direction,
+    # only for devices whose bands convert at their own efficiency, and only for the direction(s) a band can flow in.
+    band_up_col = {}  # (d, b) -> first column of its T upwards power variables
+    band_down_col = {}  # (d, b) -> first column of its T downwards power variables
+    for d in sorted(converting_bands):
+        for b, band in enumerate(converting_bands[d]):
+            if band.max > 0:
+                band_up_col[(d, b)] = ncol
+                ncol += T
+            if band.min < 0:
+                band_down_col[(d, b)] = ncol
+                ncol += T
+
     lower = np.full(ncol, -infinity)
     upper = np.full(ncol, infinity)
     cost = np.zeros(ncol)
@@ -384,6 +381,15 @@ def device_scheduler_highspy(  # noqa C901
     if band_pairs:
         lower[col_band:col_alpha] = 0
         upper[col_band:col_alpha] = 1
+    for d in slack_devices:
+        spec = stock_delta_slack_specs[d]
+        lower[slack_col[d] : slack_col[d] + T] = spec.lower
+        upper[slack_col[d] : slack_col[d] + T] = spec.upper
+        cost[slack_col[d] : slack_col[d] + T] = spec.cost
+    for first_col in band_up_col.values():
+        lower[first_col : first_col + T] = 0
+    for first_col in band_down_col.values():
+        upper[first_col : first_col + T] = 0
 
     # Per-subcommitment data: prices (objective), quantities and bounds.
     # Prices are constant down a commitment, so they come from the headers read once by prepare_scheduling_problem,
@@ -402,6 +408,21 @@ def device_scheduler_highspy(  # noqa C901
     rows = _RowBuilder()
     k = np.arange(nd)
 
+    def _flow_terms(dev: int, b: np.ndarray) -> list[tuple[int, np.ndarray]]:
+        """The first column of each power variable that moves device ``dev``'s stock, with its coefficients in the stock balance row."""
+        if dev not in converting_bands:
+            return [
+                (col_down + dev * T, -b / down_eff[dev]),
+                (col_up + dev * T, -b * up_eff[dev]),
+            ]
+        terms = []
+        for i, band in enumerate(converting_bands[dev]):
+            if (dev, i) in band_down_col:
+                terms.append((band_down_col[(dev, i)], -b / band.down_efficiency))
+            if (dev, i) in band_up_col:
+                terms.append((band_up_col[(dev, i)], -b * band.up_efficiency))
+        return terms
+
     # group_stock_balance: group_stock[g, j] = a[j] * previous + b[j] * change[j]
     # As a row: stock[g,j] - a_j * stock[g,j-1]
     #           - b_j * sum_dev(down/down_eff + up*up_eff) = b_j * sum_dev(delta)
@@ -410,7 +431,7 @@ def device_scheduler_highspy(  # noqa C901
         gi = group_index[g_key]
         devs = group_to_devices[g_key]
         d0 = devs[0]
-        a, b = _loss_coefficient_arrays(eff[d0])
+        a, b = loss_coefficient_arrays(eff[d0])
         delta_sum = delta[devs].sum(axis=0)
         init = _initial_stock_of(d0)
 
@@ -418,8 +439,12 @@ def device_scheduler_highspy(  # noqa C901
         idx0 = [col_stock + gi * T]
         val0 = [1.0]
         for dev in devs:
-            idx0 += [col_down + dev * T, col_up + dev * T]
-            val0 += [-b[0] / down_eff[dev, 0], -b[0] * up_eff[dev, 0]]
+            for first_col, coefficients in _flow_terms(dev, b):
+                idx0.append(first_col)
+                val0.append(coefficients[0])
+            if dev in slack_col:
+                idx0.append(slack_col[dev])
+                val0.append(-b[0])
         rhs0 = b[0] * delta_sum[0] + a[0] * init
         rows.add_row(rhs0, rhs0, idx0, val0)
 
@@ -429,8 +454,12 @@ def device_scheduler_highspy(  # noqa C901
             idx_cols = [col_stock + gi * T + js, col_stock + gi * T + js - 1]
             val_cols = [np.ones(T - 1), -a[js]]
             for dev in devs:
-                idx_cols += [col_down + dev * T + js, col_up + dev * T + js]
-                val_cols += [-b[js] / down_eff[dev, js], -b[js] * up_eff[dev, js]]
+                for first_col, coefficients in _flow_terms(dev, b):
+                    idx_cols.append(first_col + js)
+                    val_cols.append(coefficients[js])
+                if dev in slack_col:
+                    idx_cols.append(slack_col[dev] + js)
+                    val_cols.append(-b[js])
             rhs = b[js] * delta_sum[js]
             rows.add_uniform_rows(
                 rhs, rhs, np.column_stack(idx_cols), np.column_stack(val_cols)
@@ -485,34 +514,39 @@ def device_scheduler_highspy(  # noqa C901
         np.tile([1.0, 1.0, -1.0], (nd, 1)),
     )
 
-    # ems_derivative_bounds: ems min <= sum of device flows <= ems max
-    for g, ems_df in enumerate(ems_constraints_list):
+    # ems_derivative_bounds: ems min <= sum of device flows (times their shares) <= ems max
+    for g in range(len(ems_constraints_list)):
         devices = ems_constraint_device_groups[g]
         if not devices:
             continue
-        v_max = _column(ems_df, "derivative max")
-        v_min = _column(ems_df, "derivative min")
-        ems_max = np.where(np.isnan(v_max), infinity, v_max)
-        ems_min = np.where(np.isnan(v_min), -infinity, v_min)
+        ems_min, ems_max = problem.ems_bounds[g]
         js = np.arange(T)
         idx = np.column_stack([col_ems + int(d) * T + js for d in devices])
-        rows.add_uniform_rows(ems_min, ems_max, idx, np.ones_like(idx, dtype=float))
+        rows.add_uniform_rows(
+            ems_min, ems_max, idx, np.tile(problem.ems_shares(g), (T, 1))
+        )
 
     # commitment_up/down_derivative_sign (only for non-convex cost curves):
     # up deviation active only if sign points up, down deviation only if down
+    commitment_sign_rows = None
     if col_csign is not None and C > 0:
         cs = np.arange(C)
+        # Both families are kept in full (each row has a finite upper bound),
+        # so their row indices follow from the rows added so far.
+        commitment_sign_rows = rows.n_rows + cs
+        # up_dev - Mc * sign <= 0
         rows.add_uniform_rows(
             np.full(C, -infinity),
             np.zeros(C),
             np.column_stack([col_cup + cs, col_csign + cs]),
-            np.tile([1.0, -Mc], (C, 1)),
+            np.column_stack([np.ones(C), -Mc]),
         )
+        # -down_dev + Mc * sign <= Mc
         rows.add_uniform_rows(
             np.full(C, -infinity),
-            np.full(C, float(Mc)),
+            Mc,
             np.column_stack([col_cdown + cs, col_csign + cs]),
-            np.tile([-1.0, Mc], (C, 1)),
+            np.column_stack([-np.ones(C), Mc]),
         )
 
     # grouped_commitment_equalities:
@@ -553,7 +587,7 @@ def device_scheduler_highspy(  # noqa C901
         else:
             for dev in devices:
                 idx_cols.append(col_ems + int(dev) * T + jj)
-                val_cols.append(np.full(n_rows, -1.0))
+                val_cols.append(np.full(n_rows, -problem.commitment_share(c, dev)))
             offset = 0.0
         rows.add_uniform_rows(
             lb - quantity - offset,
@@ -610,6 +644,9 @@ def device_scheduler_highspy(  # noqa C901
             np.column_stack(band_cols),
             np.ones((T, len(bands))),
         )
+        if d in converting_bands:
+            # The bounds per band, below, imply the ones on the device's power.
+            continue
         # device_band_power_lower: down + up - sum_b band * band_min >= 0
         rows.add_uniform_rows(
             np.zeros(T),
@@ -628,6 +665,48 @@ def device_scheduler_highspy(  # noqa C901
                 [1.0, 1.0] + [-float(bands[b][1]) for b in range(len(bands))], (T, 1)
             ),
         )
+
+    # Power per band: zero unless the device runs in the band, and then within the band.
+    # A band through zero needs no lower limit on either direction;
+    # the device's sign constraints keep it from flowing in both directions at once.
+    js = np.arange(T)
+    for first_cols, is_up in ((band_up_col, True), (band_down_col, False)):
+        for (d, b), first_col in first_cols.items():
+            band = converting_bands[d][b]
+            idx = np.column_stack([first_col + js, band_col[(d, b)] + js])
+            # band_power_up_lower and band_power_down_lower: band power - band * band_min >= 0
+            if band.min > 0 or not is_up:
+                rows.add_uniform_rows(
+                    np.zeros(T),
+                    np.full(T, infinity),
+                    idx,
+                    np.tile([1.0, -float(band.min)], (T, 1)),
+                )
+            # band_power_up_upper and band_power_down_upper: band power - band * band_max <= 0
+            if band.max < 0 or is_up:
+                rows.add_uniform_rows(
+                    np.full(T, -infinity),
+                    np.zeros(T),
+                    idx,
+                    np.tile([1.0, -float(band.max)], (T, 1)),
+                )
+    # band_power_up_sum and band_power_down_sum: the device's power is that of the band it runs in
+    for d in sorted(converting_bands):
+        for col_device, first_cols in (
+            (col_up, band_up_col),
+            (col_down, band_down_col),
+        ):
+            own_cols = [
+                first_cols[(d, b)] + js
+                for b in range(len(converting_bands[d]))
+                if (d, b) in first_cols
+            ]
+            rows.add_uniform_rows(
+                np.zeros(T),
+                np.zeros(T),
+                np.column_stack([col_device + d * T + js] + own_cols),
+                np.tile([1.0] + [-1.0] * len(own_cols), (T, 1)),
+            )
 
     # flow_coupling_constraints: pin every coupled device's flow to the group's
     # common normalised flow, scaled by its coefficient:
@@ -690,29 +769,71 @@ def device_scheduler_highspy(  # noqa C901
     if nrow > 0:
         h.addRows(nrow, row_lower, row_upper, nnz, row_starts, a_index, a_value)
 
-    h.run()
+    def solve(new_Mc):
+        """Solve the model under these commitment big-Ms (see solve_under_commitment_big_ms)."""
+        if new_Mc is not None and new_Mc is not Mc and commitment_sign_rows is not None:
+            for c in range(C):
+                up_row = int(commitment_sign_rows[c])
+                down_row = up_row + C
+                # up_dev - Mc * sign <= 0
+                h.changeCoeff(up_row, col_csign + c, -float(new_Mc[c]))
+                # -down_dev + Mc * sign <= Mc
+                h.changeCoeff(down_row, col_csign + c, float(new_Mc[c]))
+                h.changeRowBounds(down_row, -infinity, float(new_Mc[c]))
 
-    status = h.getModelStatus()
-    termination_condition = {
-        highspy.HighsModelStatus.kOptimal: "optimal",
-        highspy.HighsModelStatus.kInfeasible: "infeasible",
-        highspy.HighsModelStatus.kUnboundedOrInfeasible: "infeasibleOrUnbounded",
-        highspy.HighsModelStatus.kUnbounded: "unbounded",
-        highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
-        highspy.HighsModelStatus.kIterationLimit: "maxIterations",
-    }.get(status, str(status))
-    results = HighspySolverResults(
-        termination_condition,
-        "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
-    )
+        # A second solve (under the loose Mc) gets only what is left of the job's time, too (see solver_time_limit).
+        time_limit = solver_options("highspy").get("time_limit")
+        if time_limit is not None:
+            h.setOptionValue("time_limit", time_limit)
+        h.run()
 
-    solution = h.getSolution()
-    if solution.value_valid:
-        col_value = np.asarray(solution.col_value)
-    else:
-        # Mirror the Pyomo path: when no feasible solution was found, the
-        # variables keep their initial values (all zeros).
-        col_value = np.zeros(ncol)
+        status = h.getModelStatus()
+        termination_condition = {
+            highspy.HighsModelStatus.kOptimal: "optimal",
+            highspy.HighsModelStatus.kInfeasible: "infeasible",
+            highspy.HighsModelStatus.kUnboundedOrInfeasible: "infeasibleOrUnbounded",
+            highspy.HighsModelStatus.kUnbounded: "unbounded",
+            highspy.HighsModelStatus.kTimeLimit: "maxTimeLimit",
+            highspy.HighsModelStatus.kIterationLimit: "maxIterations",
+        }.get(status, str(status))
+        solution = h.getSolution()
+        info = h.getInfo()
+        results = HighspySolverResults(
+            termination_condition,
+            "ok" if status == highspy.HighsModelStatus.kOptimal else "warning",
+            # bounds on the costs: an optimal schedule meets both; short of that, only a MIP solve with a schedule has a lower bound
+            lower_bound=(
+                info.objective_function_value
+                if status == highspy.HighsModelStatus.kOptimal
+                else (
+                    info.mip_dual_bound
+                    if len(integer_cols) > 0 and solution.value_valid
+                    else None
+                )
+            ),
+            upper_bound=(
+                info.objective_function_value if solution.value_valid else None
+            ),
+        )
+
+        if status == highspy.HighsModelStatus.kTimeLimit and not solution.value_valid:
+            raise SolverTimeLimitException(
+                "HiGHS reached its time limit before it found any feasible schedule."
+            )
+        if solution.value_valid:
+            col_value = np.asarray(solution.col_value)
+        else:
+            # Mirror the Pyomo path: when no feasible solution was found, the variables keep their initial values (all zeros).
+            col_value = np.zeros(ncol)
+        return (
+            termination_condition,
+            col_value[col_cup : col_cup + C],
+            col_value[col_cdown : col_cdown + C],
+            results,
+            col_value,
+        )
+
+    *_, results, col_value = solve_under_commitment_big_ms(problem, solve)
 
     # ---------------------------------------------------------------
     # Extract results (mirroring the Pyomo path's return contract)
@@ -732,6 +853,11 @@ def device_scheduler_highspy(  # noqa C901
     planned_costs = 0
     for c in range(C):
         planned_costs += subcommitment_costs[c]
+    slack_values = {
+        d: col_value[slack_col[d] : slack_col[d] + T] for d in slack_devices
+    }
+    for d in slack_devices:
+        planned_costs += float(np.dot(stock_delta_slack_specs[d].cost, slack_values[d]))
 
     planned_power = planned_power_per_device(ems_values, start, end, resolution)
 
@@ -761,6 +887,17 @@ def device_scheduler_highspy(  # noqa C901
     )
     model.device_power_sign = _IndexedVarView(
         {(d, j): float(sign_values[d, j]) for d in range(D) for j in range(T)}
+    )
+    model.device_band = _IndexedVarView(
+        {
+            (d, b, j): value
+            for (d, b), first_col in band_col.items()
+            for j, value in enumerate(col_value[first_col : first_col + T].tolist())
+        }
+    )
+    model.sd = slack_devices
+    model.stock_delta_slack = _IndexedVarView(
+        {(d, j): float(slack_values[d][j]) for d in slack_devices for j in range(T)}
     )
 
     return planned_power, planned_costs, results, model

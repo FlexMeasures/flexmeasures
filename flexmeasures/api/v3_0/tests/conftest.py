@@ -19,9 +19,18 @@ from flexmeasures.data.models.automations import (
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset, GenericAssetType
 from flexmeasures.data.models.time_series import TimedBelief
+from flexmeasures.data.services.data_sources import get_or_create_source
 
 # 10-minute resolution values for "some gas sensor"
 GAS_MEASUREMENTS_10MIN = [91.3, 91.7, 92.1]
+
+
+@pytest.fixture(autouse=True)
+def check_response_curve_segments(monkeypatch):
+    """Every response curve a test builds checks that each of its segments gives the best setpoint, and raises where one does not (see ``StorageScheduler.CHECK_CURVE_SEGMENTS``)."""
+    from flexmeasures.data.models.planning.storage import StorageScheduler
+
+    monkeypatch.setattr(StorageScheduler, "CHECK_CURVE_SEGMENTS", True)
 
 
 @pytest.fixture(scope="module")
@@ -196,7 +205,7 @@ def add_incineration_line(db, test_supplier_user) -> dict[str, Sensor]:
         generic_asset=incineration_asset,
     )
     db.session.add(gas_sensor)
-    add_gas_measurements(db, test_supplier_user.data_source[0], gas_sensor)
+    add_gas_measurements(db, get_or_create_source(test_supplier_user), gas_sensor)
     other_source = DataSource(name="Other source", type="demo script")
     db.session.add(other_source)
     db.session.flush()
@@ -210,7 +219,7 @@ def add_incineration_line(db, test_supplier_user) -> dict[str, Sensor]:
     )
     db.session.add(temperature_sensor)
     add_temperature_measurements(
-        db, test_supplier_user.data_source[0], temperature_sensor
+        db, get_or_create_source(test_supplier_user), temperature_sensor
     )
 
     empty_temperature_sensor = Sensor(
@@ -315,7 +324,7 @@ def create_test_automations(db, battery: GenericAsset) -> list[Automation]:
     run = AutomationRun(
         automation=automations[0],
         scheduled_at=datetime(2026, 7, 11, 4, 0, tzinfo=timezone.utc),
-        schedule_revision=automations[0].schedule_revision,
+        revision=automations[0].revision,
         automation_type="forecasting",
         generator_id=generator.id,
         dispatch_state="partially_queued",
@@ -358,7 +367,7 @@ def create_test_automations(db, battery: GenericAsset) -> list[Automation]:
     failed_before_queueing = AutomationRun(
         automation=automations[1],
         scheduled_at=datetime(2026, 7, 11, 5, 0, tzinfo=timezone.utc),
-        schedule_revision=automations[1].schedule_revision,
+        revision=automations[1].revision,
         automation_type="forecasting",
         generator_id=generator.id,
         dispatch_state="failed",
@@ -372,7 +381,7 @@ def create_test_automations(db, battery: GenericAsset) -> list[Automation]:
     fully_queued_and_succeeded = AutomationRun(
         automation=automations[1],
         scheduled_at=datetime(2026, 7, 11, 4, 0, tzinfo=timezone.utc),
-        schedule_revision=automations[1].schedule_revision,
+        revision=automations[1].revision,
         automation_type="forecasting",
         generator_id=generator.id,
         dispatch_state="queued",

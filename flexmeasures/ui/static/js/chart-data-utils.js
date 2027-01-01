@@ -11,7 +11,7 @@
  */
 
 import { getUniqueValues } from "./data-utils.js";
-import { countDSTTransitions } from "./daterange-utils.js";
+import { calendarEventEdges, countDSTTransitions } from "./daterange-utils.js";
 
 /**
  * Convert data from the new (>= FM v0.28) compressed reference-based format
@@ -47,6 +47,7 @@ export function decompressChartData(responseData) {
           sensor_unit: sensor.unit || "",
           unit: sensor.unit || "",
           event_resolution: sensor.event_resolution,
+          ...(sensor.calendar ? { calendar: sensor.calendar } : {}),
           description: sensor.description || "",
           asset_id: sensor.asset_id,
           asset_description: sensor.asset_description || "",
@@ -91,11 +92,34 @@ export function checkDSTTransitions(startDate, endDate) {
 
 export function checkSourceMasking(data, chartType) {
   var uniqueSourceIds = getUniqueValues(data, "source.id");
-  if (chartType == "daily_heatmap" && uniqueSourceIds.length > 1) {
+  if (["daily-heatmap", "daily_heatmap"].includes(chartType) && uniqueSourceIds.length > 1) {
     showToast(
       "Please note that only data from the most prevalent source is shown."
     );
   }
+}
+
+let kpiMissingDaysWarningShown = false;
+
+/**
+ * Warn when one or more selected days have no usable daily KPI result.
+ *
+ * Repeated responses with missing days should not stack identical toasts. A
+ * complete response resets the warning so a later incomplete selection can be
+ * pointed out again.
+ */
+export function checkMissingKpiDays(hasMissingKpiDays) {
+  if (!hasMissingKpiDays) {
+    kpiMissingDaysWarningShown = false;
+    return;
+  }
+  if (kpiMissingDaysWarningShown) return;
+
+  kpiMissingDaysWarningShown = true;
+  showToast(
+    "Some selected days have no results. KPIs are calculated only from days where the project was run.",
+    "info",
+  );
 }
 
 /**
@@ -162,21 +186,27 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * Widen a time range to whole events of a sensor, so that an annotation covers the events it was drawn over.
  *
  * The start is rounded down and the end up, to the event grid through the anchor (e.g. the first event shown).
- * Daily events are rounded on the local calendar, so that their grid survives a DST transition.
+ * Events of calendar days, months or years are rounded on the calendar of the sensor, as these do not all last equally long.
+ * Without that calendar, daily events are rounded on the local calendar, so that their grid survives a DST transition.
  * A range narrower than one event, even an empty one, becomes the event it lies in.
  * Instantaneous sensors (zero resolution) keep the range as it is.
  *
  * @param {{start: Date, end: Date}|null} range - The range to widen.
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date}|null} The widened range.
  */
-export function snapRangeToEvents(range, resolutionMs, anchorMs) {
+export function snapRangeToEvents(range, resolutionMs, anchorMs, calendar = null) {
   if (!range) return null;
   const start = range.start.getTime();
   const end = range.end.getTime();
   if (!(resolutionMs > 0) || !isFinite(anchorMs)) {
     return { start: new Date(start), end: new Date(end) };
+  }
+  if (calendar) {
+    const edges = calendarEventEdges(start, end, calendar, anchorMs);
+    return { start: new Date(edges[0]), end: new Date(edges[edges.length - 1]) };
   }
   let snappedStart;
   let snappedEnd;
@@ -215,13 +245,14 @@ export function snapRangeToEvents(range, resolutionMs, anchorMs) {
  * @param {number} resolutionMs - The sensor's event resolution, in milliseconds.
  * @param {number} anchorMs - Any event start, in milliseconds since the epoch.
  * @param {number} [stepMs=60000] - The step to round instants and instantaneous ranges to, in milliseconds.
+ * @param {{months: number, days: number, timezone: string}|null} [calendar] - The calendar units each event lasts, if any.
  * @returns {{start: Date, end: Date}|null} The range the annotation will cover.
  */
-export function snapSelection(range, resolutionMs, anchorMs, stepMs = 60 * 1000) {
+export function snapSelection(range, resolutionMs, anchorMs, stepMs = 60 * 1000, calendar = null) {
   if (!range) return null;
   const start = range.start.getTime();
   const end = range.end.getTime();
-  if (resolutionMs > 0 && end > start) return snapRangeToEvents(range, resolutionMs, anchorMs);
+  if (resolutionMs > 0 && end > start) return snapRangeToEvents(range, resolutionMs, anchorMs, calendar);
   const round = (t) => new Date(Math.round(t / stepMs) * stepMs);
   return { start: round(start), end: round(end) };
 }

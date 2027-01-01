@@ -4,12 +4,15 @@ Utils for serving the FlexMeasures app
 
 from __future__ import annotations
 
+import logging
+
 import click
 from flask import Flask, current_app, redirect
 from flask.cli import FlaskGroup, with_appcontext
 from flask_security import current_user
 import sentry_sdk
 from sentry_sdk.integrations.flask import FlaskIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.rq import RqIntegration
 
 from flexmeasures import __version__ as fm_version
@@ -85,6 +88,52 @@ def flexmeasures_cli():
     pass
 
 
+def _sentry_attach_user_id(event, hint):
+    """Identify the user of a request by id only (no email address, username or IP address).
+
+    Also tag the event with the user's account id, and add links to the user's and the account's pages
+    on this platform. Following these links requires logging in to FlexMeasures,
+    so Sentry still holds no names or email addresses.
+    """
+    try:
+        from flask import has_request_context, url_for
+        from flask_login import current_user
+
+        if not (has_request_context() and current_user.is_authenticated):
+            return event
+        event["user"] = {"id": str(current_user.id)}
+        account_id = getattr(current_user, "account_id", None)
+        if account_id is not None:
+            event.setdefault("tags", {})["account_id"] = str(account_id)
+        links = {}
+        try:
+            links["user_page"] = url_for(
+                "UserCrudUI:get", id=current_user.id, _external=True
+            )
+            if account_id is not None:
+                links["account_page"] = url_for(
+                    "AccountCrudUI:get", account_id=account_id, _external=True
+                )
+        except Exception:  # noqa: B902 - e.g. no UI registered; the ids suffice
+            pass
+        if links:
+            event.setdefault("contexts", {})["flexmeasures"] = links
+    except Exception:  # noqa: B902 - never lose an error report over this
+        pass
+    return event
+
+
+def trust_proxies(app: Flask):
+    """Take the client address from X-Forwarded-For, as set by the number of proxies in FLEXMEASURES_TRUSTED_PROXIES."""
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    number_of_proxies = int(app.config.get("FLEXMEASURES_TRUSTED_PROXIES") or 0)
+    if number_of_proxies > 0:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app, x_for=number_of_proxies, x_proto=0, x_host=0, x_port=0
+        )
+
+
 def init_sentry(app: Flask):
     """
     Configure Sentry.
@@ -125,6 +174,13 @@ def init_sentry(app: Flask):
                 _make_sentry_daily_rate_limiter(app, daily_rate_limit, redis_connection)
             )
 
+    # Personal data (email addresses, usernames, IP addresses, cookies and headers) only goes to Sentry if the host opts in.
+    # Without it, we attach only the ids of the user and their account, and links to their pages on this platform.
+    sentry_config = dict(app.config["FLEXMEASURES_SENTRY_CONFIG"])
+    send_default_pii = bool(sentry_config.pop("send_default_pii", False))
+    if not send_default_pii:
+        filters.append(_sentry_attach_user_id)
+
     def before_send(event, hint):
         for event_filter in filters:
             event = event_filter(event, hint)
@@ -132,18 +188,41 @@ def init_sentry(app: Flask):
                 break
         return event
 
+    # Since sentry-sdk 3, the logging integration is no longer enabled by default and its
+    # event_level defaults to None, so logged errors would never reach before_send (and our
+    # filters) as events. Opt in explicitly to keep the sentry-sdk 2 behavior.
     sentry_sdk.init(
         dsn=sentry_dsn,
-        integrations=[FlaskIntegration(), RqIntegration()],
+        integrations=[
+            FlaskIntegration(),
+            RqIntegration(),
+            LoggingIntegration(event_level=logging.ERROR),
+        ],
         debug=app.debug,
         release=f"flexmeasures@{fm_version}",
-        send_default_pii=True,  # user data (current user id, email address, username) is attached to the event.
         environment=app.config.get("FLEXMEASURES_ENV"),
         before_send=before_send if filters else None,
-        **app.config["FLEXMEASURES_SENTRY_CONFIG"],
+        **_sentry_personal_data_options(send_default_pii, sentry_config),
+        **sentry_config,
     )
     sentry_sdk.set_tag("mode", app.config.get("FLEXMEASURES_MODE"))
     sentry_sdk.set_tag("platform-name", app.config.get("FLEXMEASURES_PLATFORM_NAME"))
+
+
+def _sentry_personal_data_options(send_default_pii: bool, sentry_config: dict) -> dict:
+    """Tell the installed sentry-sdk whether personal data may be sent.
+
+    sentry-sdk 2 takes ``send_default_pii``. sentry-sdk 3 rejects that option (sentry_sdk.init
+    raises a TypeError, so the app would not start) and replaced it with ``data_collection``,
+    whose defaults do collect user info (such as the client's IP address) and cookies.
+    Without the host's opt-in, we switch exactly those off, which is what sentry-sdk 2 left out.
+    A ``data_collection`` set in FLEXMEASURES_SENTRY_CONFIG is passed on as it is.
+    """
+    if "send_default_pii" in sentry_sdk.consts.DEFAULT_OPTIONS:
+        return {"send_default_pii": send_default_pii}
+    if send_default_pii or "data_collection" in sentry_config:
+        return {}
+    return {"data_collection": {"user_info": False, "cookies": {"mode": "off"}}}
 
 
 def root_dispatcher():

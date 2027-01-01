@@ -2,7 +2,7 @@
 These descriptions are used in documentation/features/scheduling.rst and in OpenAPI.
 If you need to use a new .rst directive, update make_openapi_compatible accordingly, so it shows up nicely in OpenAPI.
 For instance:
-- the ``:abbr:`X (Y)``` directive is converted to a ``<abbr title="Y">X</abbr>`` HTML tag.
+- the ``:abbr:`X (Y)``` directive is converted to "X (Y)", as Markdown has no abbreviation tag.
 - any footnote references, such as ``[#quantity_field]_``, are stripped
   (these are meant for .rst docs to explain field types, which in OpenAPI is redundant,
   given that each field is already documented as being of an explicit type).
@@ -99,6 +99,7 @@ See the ``aggregate-consumption`` field for the full description of the split lo
 )
 COMMITMENTS = MetaData(
     description="""Prior commitments. Each commitment needs a ``name`` and a ``baseline``, plus at least one deviation price (``up-price`` and/or ``down-price``); its ``commodity`` defaults to electricity.
+To penalise falling short of the baseline, give a negative ``down-price``: a positive one rewards it.
 You can find more information in :ref:`commitments`.
 """,
     example=[
@@ -191,6 +192,35 @@ The same goes for the soc-targets, which need both breach prices to become soft.
 """,
     example="120 EUR/kWh",
 )
+PRIORITIES = MetaData(
+    description="""Breach prices per priority, overriding the ``soc-minima-breach-price`` and ``soc-maxima-breach-price`` for the devices that name that priority in their flex-model (see the flex-model's ``priority`` field).
+Each entry names a ``priority`` and sets one or both of the SoC breach prices; a breach price an entry leaves out falls back to the one set in the same context.
+In a multi-commodity flex-context, each commodity context lists the priorities of its own devices.
+Use this to decide who gives way when not all SoC constraints can be met.
+For example, give the EVs of one fleet a lower ``soc-minima-breach-price``, so an unavoidable shortfall lands on them first, or rank individual EVs with slightly different prices, so a shortfall lands on one EV rather than being spread over several.
+Devices that share a priority are priced alike, so how a shortfall is divided among them is not defined: it may land on any one of them, or be spread over several, and is not guaranteed to be fair.
+Priority names must be unique, and the prices must use the same currency as the other price settings.
+""",
+    example=[
+        {"priority": "high", "soc-minima-breach-price": "1500 EUR/kWh"},
+        {"priority": "low", "soc-minima-breach-price": "900 EUR/kWh"},
+    ],
+)
+SOC_DELTA_BREACH_PRICE = MetaData(
+    description="""This **penalty value** lets the scheduler leave part of the forecast ``soc-usage`` or ``soc-gain`` in the flex-model unapplied, priced per unit of energy left out.
+Such forecasts can outrun what a device is able to deliver, for example when a heat demand forecast exceeds what a heat pump can supply.
+Applying them in full would then push the state of charge past ``soc-min`` or ``soc-max``, which are hard constraints, so no schedule could be computed at all.
+With this price, the scheduler can instead leave forecast usage unserved, or forecast gain unabsorbed, but never more than was forecast, so it cannot create energy.
+The state-of-charge schedule then shows the stock the plan expects, and the scheduler logs a warning stating how much it left out.
+It must use the same currency as the other price settings and cannot be negative.
+Like the other breach prices, it is an internal nudge rather than a real-life cost.
+It is meant as a last resort, so it should be well above the ``soc-minima-breach-price`` and ``soc-maxima-breach-price``.
+Note that those breaches are also priced per hour of breach, so a breach lasting long enough costs more than leaving the same energy out.
+With the default prices, that only happens for breaches lasting more than about two days.
+Without this value, the forecast ``soc-usage`` and ``soc-gain`` are applied in full. [#penalty_field]_
+""",
+    example="50000 EUR/kWh",
+)
 CONSUMPTION_BREACH_PRICE = MetaData(
     description="""This **penalty value** is used to discourage the violation of the ``consumption-capacity`` constraint in the flex-model.
 It effectively treats the capacity as a **soft constraint**, allowing the scheduler to exceed it when necessary but with a high cost.
@@ -210,8 +240,9 @@ It must use the same currency as the other price settings and cannot be negative
 RELAX_CONSTRAINTS = MetaData(
     description="""If True (the default), several constraints are relaxed by setting default breach prices within the optimization problem, leading to the default priority:
 
-1. Avoid breaching the site consumption/production capacity.
-2. Avoid not meeting SoC minima/maxima.
+1. Avoid leaving forecast SoC usage/gain unapplied (over a SoC minima/maxima breach lasting up to about two days).
+2. Avoid breaching the site consumption/production capacity.
+3. Avoid not meeting SoC minima/maxima.
 
 The specific ``relax-soc-constraints`` and ``relax-site-capacity-constraints`` flags follow this flag unless they are set explicitly, in which case they take precedence.
 The device ``consumption-capacity`` and ``production-capacity`` are deliberately not covered; see ``relax-capacity-constraints``.
@@ -221,7 +252,7 @@ For tighter control over prices and priorities, the breach prices can also be se
     example=True,
 )
 RELAX_SOC_CONSTRAINTS = MetaData(
-    description="Whether to soften SoC minima/maxima with default breach prices. If not set, ``relax-constraints`` decides (so they are relaxed by default); an explicit value here takes precedence.",
+    description="Whether to soften SoC minima/maxima with default breach prices, and to let the scheduler leave forecast SoC usage/gain unapplied at a default breach price. If not set, ``relax-constraints`` decides (so they are relaxed by default); an explicit value here takes precedence.",
     example=True,
 )
 RELAX_CAPACITY_CONSTRAINTS = MetaData(
@@ -324,7 +355,7 @@ Only kWh and MWh are allowed.
 )
 SOC_MIN = MetaData(
     description="""A constant and non-negotiable lower boundary for all SoC values in the schedule.
-If omitted, no lower boundary is applied.
+If omitted, it defaults to 0 for storage whose state of charge is known and measured in energy units (kWh, MWh), since an energy stock cannot hold less than nothing.
 If used, this is regarded as an unsurpassable physical limitation.
 To set softer boundaries, use the ``soc-minima`` flex-model field instead together with the ``soc-minima-breach-price`` field in the flex-context. [#quantity_field]_
 """,
@@ -376,6 +407,7 @@ SOC_GAIN = MetaData(
 This field allows setting multiple components, either fixed or dynamic, which add up to an aggregated gain.
 This field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).
 The SoC gain is unaffected by the charging efficiency.
+If the scheduler cannot apply it in full without crossing ``soc-min`` or ``soc-max``, it may leave part of it out, at the ``soc-delta-breach-price`` in the flex-context.
 """,
     example=["100 Wh/h", {"sensor": 34}],
 )
@@ -385,6 +417,7 @@ Useful if energy is extracted by an external process or there are dissipating lo
 This field allows setting multiple components, either fixed or dynamic, which add up to an aggregated usage.
 This field represents an energy flow (for instance, in kW) rather than saying something about an (allowed) energy state (for instance, in kWh).
 The SoC drain is unaffected by the discharging efficiency.
+If the scheduler cannot apply it in full without crossing ``soc-min`` or ``soc-max``, it may leave part of it out, at the ``soc-delta-breach-price`` in the flex-context.
 """,
     example=["100 Wh/h", {"sensor": 23}],
 )
@@ -455,18 +488,41 @@ Each operation mode declares a ``consumption-range`` (non-negative, positive is 
 This is useful for devices that cannot modulate their power freely, such as a device that is either off or running at some minimum power (or at one fixed power).
 Terminology and semantics follow the `operation modes of the S2 standard <https://docs.s2standard.org/model-reference/FRBC/FRBC.OperationMode/>`_.
 S2 fixes one sign convention for power (positive is consumption), whereas FM leaves it to the user; an S2 signed power-range therefore maps onto these fields by sign: its non-negative part corresponds to the FM ``consumption-range``, negative S2 power values (production) correspond to the FM ``production-range`` (with their sign flipped to non-negative), and an S2 range spanning zero maps to a combination of both.
-Declaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times.
+A mode may also state its own ``charging-efficiency`` (with a ``consumption-range``) and/or ``discharging-efficiency`` (with a ``production-range``), which then replaces the device's own while the device runs in that mode.
+An efficiency that a mode does not state is the device's own.
+The device's own also applies, without a warning, at time steps for which the mode's sensor or time series has no value; if the device states no efficiency either, that is 100%.
+This suits devices that convert differently per mode, such as a heat pump with a backup heater: ``[{"consumption-range": ["0 kW", "0 kW"]}, {"consumption-range": ["1.2 kW", "1.2 kW"], "charging-efficiency": "350%"}, {"consumption-range": ["4.2 kW", "4.2 kW"], "charging-efficiency": "171%"}]``.
+It also helps to approximate a loss that does not scale with power, such as the standby consumption of an inverter, which weighs heavier at low power: split the power range into several modes, each with the efficiency around its middle.
+Declaring operation modes introduces binary decision variables into the optimization problem (making it a mixed-integer linear program), which may increase solve times, and more so for modes with their own efficiencies.
 """,
     example=[
         {"consumption-range": ["0 W", "0 W"]},
         {"consumption-range": ["883.7 W", "883.7 W"]},
     ],
 )
+PRIORITY = MetaData(
+    description="""Name of the priority this device belongs to.
+Its SoC constraints are then priced using the breach prices set for this priority in the flex-context's ``priorities`` field, rather than the flex-context's own ``soc-minima-breach-price`` and ``soc-maxima-breach-price``.
+In a multi-commodity flex-context, the priority is looked up in the context of the device's commodity, where the name must be listed in ``priorities``.
+Devices that share a priority are priced alike, so no fair division of a shortfall among them is guaranteed.
+""",
+    example="high",
+)
+REACT = MetaData(
+    description="""Whether this device reacts to deviations at the connection between two schedule triggers (defaults to false).
+Setting it to true opts in to the reaction rules: the device's schedule then comes with a per-slot ``reaction``, see :ref:`reaction_rules`.
+Devices react in series, in the order of the flex-model.
+""",
+    example=True,
+)
 GROUP = MetaData(
     description="""Reference to a group of devices whose aggregate power is constrained. The recommended form identifies the group by the ``asset`` that represents the shared equipment (``{"asset": <id>}``, e.g. a sub-EMS asset in the tree); a power ``sensor`` (``{"sensor": <id>}``) is also accepted - give exactly one of the two.
 The referenced asset or sensor should itself get its own flex-model entry defining the group's ``power-capacity`` (hard constraint) and/or ``consumption-capacity``/``production-capacity`` (soft constraints with default breach prices).
 When the group is referenced by ``asset``, the group entry defines no power sensor of its own; the group's aggregate power is saved via that entry's own ``consumption`` and/or ``production`` output sensors, following the usual output-sensor conventions.
 When the group is referenced by ``sensor``, the group's scheduled aggregate power is saved directly to that group sensor.
+A ``share`` says how much of the device's own power counts towards the group, as a fraction (``"1/3"``), a percentage (``"50%"``) or a number (``0.5``); by default, the device counts in full.
+A device behind several pieces of equipment that each have a limit of their own, such as the phases of a connection, lists them: ``[{"asset": 7, "share": "1/3"}, {"asset": 8, "share": "1/3"}, {"asset": 9, "share": "1/3"}]`` for a balanced three-phase device.
+A device can only belong to several groups if none of these belongs to a group itself, and, if the device sets ``react``, if none of them has a soft constraint.
 """,
     example={"asset": 7},
 )

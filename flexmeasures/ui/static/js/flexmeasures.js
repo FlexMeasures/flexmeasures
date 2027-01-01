@@ -2,7 +2,6 @@ $(document).ready(function () {
     ready();
 });
 
-
 $(window).resize(function () {
     $('body').css('padding-top', $("#navbar-fixed-top").height());
     $('.floatThead-container').css('top', $("#navbar-container").height() - $('#topnavbar').height());
@@ -18,6 +17,22 @@ $(window).scroll(function () {
 var offshoreOrdered = false;
 var batteryOrdered = false;
 
+
+/**
+ * Escape text for use in HTML, as element content or as a quoted attribute value.
+ *
+ * For the inline scripts of pages that build table cells as HTML (DataTables inserts cell data as HTML):
+ * names, emails and other strings users typed must go through this.
+ * Modules can import the same function from ui-utils.js.
+ */
+function escapeHtml(value) {
+    return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+}
 
 function showMsg(msg) {
     $("#msgModal .modal-content").html(msg);
@@ -63,14 +78,57 @@ function clickableTable(element, urlColumn) {
 
 
 function handleClick(event, url) {
-    // ignore clicks on <a href>, <button> or <input> elements
-    if (['a', 'button', 'input'].includes(event.target.tagName.toLowerCase())) {
+    // ignore clicks on (or inside) links, buttons and form controls, which act on their own
+    if (event.target.closest('a, button, input, select, label')) {
         return
     } else if (event.ctrlKey) {
         window.open(url, "_blank");
     } else {
         window.open(url, "_self");
     }
+}
+
+
+/**
+ * Set the defaults of every DataTables table, and give each the table look (see .fm-table in flexmeasures.css).
+ * base.html calls this right after loading DataTables, so tables a page builds before this script's ready() get them too.
+ */
+function setDataTablesDefaults() {
+    $.extend(true, $.fn.dataTable.defaults, {
+        "conditionalPaging": {
+            style: 'fade',
+            speed: 2000,
+        },
+        "searching": true,
+        "ordering": true,
+        "info": true,
+        "order": [],
+        "lengthMenu": [[5, 10, 25, 50, 100, -1], [5, 10, 25, 50, 100, "All"]],
+        "pageLength": 10,  // initial page length
+        // The search box above the table, then the table, then a footer with the page length, the record range and the pages,
+        // as in the listings of organisations, assets and users (see listing-table.js).
+        "dom": '<"fm-table-toolbar"f>rt<"fm-listing-footer"<"fm-listing-length"l><"fm-listing-info"i><"fm-listing-pages"p>>',
+        "language": {
+            "lengthMenu": "Rows per page _MENU_",
+            "search": "",
+            "searchPlaceholder": "Search",
+            "info": "_START_–_END_ of _TOTAL_",
+            "infoFiltered": "(of _MAX_)",
+            "infoEmpty": "",
+            "zeroRecords": "Nothing matches your search",
+            "emptyTable": "Nothing to show yet",
+            "paginate": {"previous": "‹", "next": "›"},
+        },
+        "columnDefs": [{
+            "targets": 'no-sort',
+            "orderable": false,
+        }],
+        "stateSave": true,
+    });
+    // Every DataTables table gets the table look (see .fm-table in flexmeasures.css), also those built later on.
+    $(document).on('preInit.dt', function (event, settings) {
+        $(settings.nTable).addClass('fm-table');
+    });
 }
 
 
@@ -93,32 +151,8 @@ function ready() {
         }
     );
 
-    // Table pagination
+    // Table pagination (the defaults are set by setDataTablesDefaults, once DataTables has loaded)
 
-    $.extend(true, $.fn.dataTable.defaults, {
-        "conditionalPaging": {
-            style: 'fade',
-            speed: 2000,
-        },
-        "searching": true,
-        "ordering": true,
-        "info": true,
-        "order": [],
-        "lengthMenu": [[5, 10, 25, 50, 100, -1], [5, 10, 25, 50, 100, "All"]],
-        "pageLength": 10,  // initial page length
-        "oLanguage": {
-            "sLengthMenu": "Show _MENU_ records",
-            "sSearch": "Filter records:",
-            "sInfo": "Showing _START_ to _END_ out of _TOTAL_ records",
-            "sInfoFiltered": "(filtered from _MAX_ total records)",
-            "sInfoEmpty": "No records to show",
-        },
-        "columnDefs": [{
-            "targets": 'no-sort',
-            "orderable": false,
-        }],
-        "stateSave": true,
-    });
     // just searching and ordering, no paging
     $('.paginate-without-paging').DataTable({
         "paging": false,
@@ -149,7 +183,8 @@ function ready() {
     // pointer events over the real (DataTables-bound) header cells, making
     // sort clicks fail silently. DataTables tables get the "dataTable" class
     // synchronously on init, and their own scripts run before this one.
-    $('table').not('.dataTable').floatThead({
+    // Nor tables with the table look, whose headers it styles; these tables are short.
+    $('table').not('.dataTable').not('.fm-table').floatThead({
         position: 'absolute',
         top: $('#topnavbar').height(),
         scrollContainer: true
@@ -559,7 +594,7 @@ function showSourceDetails(sourceId) {
     .then(source => {
         title.textContent = `Data source ${source.id}: ${source.description}`;
         const table = document.createElement('table');
-        table.className = 'table table-striped';
+        table.className = 'table fm-table';
         Object.entries(source).forEach(([field, value]) => {
             const row = document.createElement('tr');
             const fieldCell = document.createElement('th');

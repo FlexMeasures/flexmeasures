@@ -6,19 +6,106 @@ from copy import deepcopy, copy
 
 from flask import current_app
 from flexmeasures.utils.unit_utils import convert_units
+import numpy as np
 import timely_beliefs as tb
 import pandas as pd
+from timely_beliefs import NominalDuration
 from flexmeasures.data.models.reporting import Reporter, read_input_beliefs
 from flexmeasures.data.schemas.reporting.pandas_reporter import (
+    DERIVE_SOURCE_TYPE_DEFAULT,
     PandasReporterConfigSchema,
     PandasReporterParametersSchema,
+    pseudo_methods,
 )
 from flexmeasures.data.models.time_series import Sensor
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.models.data_sources import DataSource
+from pandas.core.groupby.groupby import BaseGroupBy
+from pandas.core.window.rolling import BaseWindow
+from flexmeasures.utils.time_utils import server_now, typical_length
+
+# The objects whose methods (from the allow-list) and properties a transformation may use.
+PANDAS_TYPES = (pd.Series, pd.DataFrame, pd.Index, BaseGroupBy, BaseWindow)
+
+
+def _is_plain_value(value: Any) -> bool:
+    """Whether a value is a plain JSON-like value, such as what get_attribute returns."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_is_plain_value(v) for v in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _is_plain_value(v) for k, v in value.items())
+    return False
+
+
+def check_transformation_step(
+    obj: Any, method: str | None, prop: str | None, pseudo_methods: set[str]
+) -> None:
+    """Refuse a transformation step whose input is not a pandas object.
+
+    The only exception is the sensor of a BeliefsDataFrame and its asset (reached with the `sensor` and
+    `generic_asset` properties), on which only the pseudo-methods the host trusts (such as get_attribute)
+    may be called, so that a transformation cannot walk on to other objects, such as an account.
+    """
+    if isinstance(obj, PANDAS_TYPES):
+        if prop != "generic_asset":
+            return
+    elif isinstance(obj, Sensor):
+        if prop == "generic_asset" or (method is not None and method in pseudo_methods):
+            return
+    elif isinstance(obj, GenericAsset):
+        if method is not None and method in pseudo_methods:
+            return
+    raise ValueError(
+        f"A transformation cannot {'call ' + method if method else 'read ' + str(prop)} on a {type(obj).__name__}."
+    )
+
+
+def check_transformation_argument(value: Any) -> None:
+    """Refuse an @-argument that is not a pandas object, a data source (to select by) or a plain value."""
+    if isinstance(value, (*PANDAS_TYPES, DataSource)) or _is_plain_value(value):
+        return
+    raise ValueError(
+        f"A transformation cannot take a {type(value).__name__} as an argument."
+    )
+
+
+def _conversion_factors(
+    bdf: tb.BeliefsDataFrame,
+    from_unit: str,
+    to_unit: str,
+    event_resolution: timedelta | NominalDuration,
+) -> float | np.ndarray:
+    """What to multiply the values with, to convert their unit.
+
+    This is one factor for all events, or a column with a factor per event if these do not all last equally long,
+    such as days: 1 kW on average is 24 kWh over a day, but 23 kWh or 25 kWh over a day with a clock change.
+    """
+    if not isinstance(event_resolution, NominalDuration) or bdf.empty:
+        return convert_units(1, from_unit, to_unit, typical_length(event_resolution))
+    factors = convert_units(
+        pd.Series(1.0, index=bdf.index.get_level_values("event_start")),
+        from_unit,
+        to_unit,
+        event_resolution,
+    )
+    return factors.to_numpy().reshape(-1, 1)
 
 
 class PandasReporter(Reporter):
-    """This reporter applies a series of pandas methods on"""
+    """This reporter applies a series of pandas methods on the beliefs it reads, and saves the frames they result in.
+
+    A report is saved under a reporter-type source, unless its parameters say to take the type from its inputs, with `derive-source-type`:
+    then any input read from a forecaster-type source makes the whole report a forecast, saved under a forecaster-type source,
+    otherwise any input read from a scheduler-type source makes it a schedule, and otherwise it is a report (see `INHERITED_SOURCE_TYPES`).
+    That is judged by the sources of the beliefs actually read, whatever the transformations make of them,
+    as a report computed from a forecast is a prediction, and must not be taken for what actually happened, for instance by a forecaster training on it.
+
+    Which events of an output are derived from forecasts can be told per event, too, by the config itself:
+    an output naming a boolean frame in `source-type-from` saves the events where it is true under a forecaster-type source,
+    and the others under the reporter-type source, whether or not `derive-source-type` is set.
+    """
 
     __version__ = "1"
     __author__ = "Seita"
@@ -31,6 +118,12 @@ class PandasReporter(Reporter):
     final_df_output: str = None
 
     data: dict[str, tb.BeliefsDataFrame | pd.DataFrame] = None
+
+    #: The types of the sources of the beliefs the last report read, whatever its transformations made of them.
+    _loaded_source_types: set[str] = None
+
+    #: The key under which a result carries the source type of each of its beliefs, from `_compute_report` to `_assign_sensors_and_source`.
+    _SOURCE_TYPES_KEY = "_source_types"
 
     def _get_input_target_unit(self, name: str) -> str | None:
         for required_input in self._config["required_input"]:
@@ -66,6 +159,7 @@ class PandasReporter(Reporter):
         droplevels = self._config.get("droplevels", False)
 
         self.data = {}
+        self._loaded_source_types = set()
         for input_search_parameters in input:
             _input_search_parameters = input_search_parameters.copy()
 
@@ -107,14 +201,19 @@ class PandasReporter(Reporter):
             # store data source as local variable
             for source in bdf.sources.unique():
                 self.data[f"source_{source.id}"] = source
+                self._loaded_source_types.add(source.type)
 
             unit = self._get_input_target_unit(name)
             if unit is not None:
-                bdf *= convert_units(
-                    1,
+                bdf *= _conversion_factors(
+                    bdf,
                     from_unit=sensor.unit,
                     to_unit=unit,
-                    event_resolution=sensor.event_resolution,
+                    event_resolution=(
+                        bdf.event_resolution
+                        if not bdf.empty
+                        else sensor.event_resolution
+                    ),
                 )
             if droplevels:
                 # dropping belief_time, source and cumulative_probability columns
@@ -125,6 +224,36 @@ class PandasReporter(Reporter):
 
             # store BeliefsDataFrame as local variable
             self.data[name] = bdf
+
+    def _compute(
+        self, check_output_resolution: bool = True, as_job: bool = False, **kwargs
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """Refuse a belief horizon for outputs that tell forecasts apart, before computing the report or queueing a job for it."""
+        if kwargs.get("belief_horizon") is not None:
+            self._refuse_belief_horizon_for_marked_outputs(kwargs["output"])
+        return super()._compute(
+            check_output_resolution=check_output_resolution, as_job=as_job, **kwargs
+        )
+
+    def _refuse_belief_horizon_for_marked_outputs(
+        self, output: list[dict[str, Any]]
+    ) -> None:
+        """Refuse a belief horizon for outputs whose config says, in `source-type-from`, which events are derived from forecasts.
+
+        The horizon would date a forecast and the report that later replaces it at the same time,
+        so the forecast could keep being taken for the most recent belief.
+
+        :raises ValueError: If any of the outputs names a frame in `source-type-from`.
+        """
+        for output_description in output:
+            name = output_description["name"]
+            marker = self._get_output_source_type_marker(name)
+            if marker is not None:
+                raise ValueError(
+                    f"Output `{name}` takes its source types from `{marker}` (in `source-type-from`), which cannot be combined with a `belief-horizon`:"
+                    " a forecast and the report that later replaces it would be recorded with the same belief time, so the forecast could keep being used."
+                    " Leave out `belief-horizon`, so that each result is recorded with the time at which it was computed."
+                )
 
     def _compute_report(self, **kwargs) -> list[dict[str, Any]]:
         """
@@ -147,7 +276,9 @@ class PandasReporter(Reporter):
 
         # by default, use the minimum resolution among the input sensors
         if resolution is None:
-            resolution = min([i["sensor"].event_resolution for i in input])
+            resolution = min(
+                [i["sensor"].event_resolution for i in input], key=typical_length
+            )
 
         # fetch sensor data
         self.fetch_data(
@@ -159,42 +290,164 @@ class PandasReporter(Reporter):
         # apply pandas transformations to the dataframes in `self.data`
         self._apply_transformations()
 
-        results = []
-
-        for output_description in output:
-            result = copy(output_description)
-
-            name = output_description["name"]
-
-            output_data = self.data[name]
-
-            if isinstance(output_data, tb.BeliefsDataFrame):
-                # if column is missing, use the first column
-                column = output_description.get("column", output_data.columns[0])
-                output_data = output_data.rename(columns={column: "event_value"})[
-                    ["event_value"]
-                ]
-                output_data = self._clean_belief_dataframe(
-                    output_data, belief_time, belief_horizon
+        report_source_type = self._report_source_type(
+            kwargs.get("derive_source_type", DERIVE_SOURCE_TYPE_DEFAULT)
+        )
+        with self._saving_as(report_source_type):
+            return [
+                self._output_result(
+                    output_description,
+                    report_source_type,
+                    belief_time,
+                    belief_horizon,
                 )
+                for output_description in output
+            ]
 
-            elif isinstance(output_data, tb.BeliefsSeries):
-                output_data = self._clean_belief_series(
-                    output_data, belief_time, belief_horizon
+    def _report_source_type(self, derive_source_type: bool) -> str:
+        """Tell the type of source the report is saved under, as a whole: its inputs' if it is to be derived, and otherwise the reporter's own."""
+        if derive_source_type:
+            return self._inherited_source_type(self._loaded_source_types or set())
+        return self.__data_generator_base__
+
+    def _output_result(
+        self,
+        output_description: dict[str, Any],
+        report_source_type: str,
+        belief_time: datetime,
+        belief_horizon: timedelta | None,
+    ) -> dict[str, Any]:
+        """Turn the frame an output names into the result to record on its sensor, telling the type of source each of its beliefs is saved under."""
+        result = copy(output_description)
+
+        name = output_description["name"]
+
+        output_data = self.data[name]
+
+        if isinstance(output_data, tb.BeliefsDataFrame):
+            # if column is missing, use the first column
+            column = output_description.get("column", output_data.columns[0])
+            output_data = output_data.rename(columns={column: "event_value"})[
+                ["event_value"]
+            ]
+            output_data = self._clean_belief_dataframe(
+                output_data,
+                belief_time,
+                belief_horizon,
+                event_resolution=output_description["sensor"].event_resolution,
+            )
+
+        elif isinstance(output_data, tb.BeliefsSeries):
+            output_data = self._clean_belief_series(
+                output_data, belief_time, belief_horizon
+            )
+        output_unit = self._get_output_target_unit(name)
+        if output_unit is not None:
+            output_data *= _conversion_factors(
+                output_data,
+                from_unit=output_unit,
+                to_unit=output_description["sensor"].unit,
+                event_resolution=output_description["sensor"].event_resolution,
+            )
+
+        result["data"] = output_data
+        marker = self._get_output_source_type_marker(name)
+        if marker is not None:
+            result[self._SOURCE_TYPES_KEY] = self._marked_source_types(
+                marker, name, output_data
+            )
+        else:
+            result[self._SOURCE_TYPES_KEY] = np.full(
+                len(output_data), report_source_type, dtype=object
+            )
+        return result
+
+    def _get_output_source_type_marker(self, name: str) -> str | None:
+        """Tell the name of the frame that says which events of the named output are derived from forecasts, if its config names one."""
+        for required_output in self._config["required_output"]:
+            if required_output.get("name") == name:
+                return required_output.get("source_type_from")
+        return None
+
+    def _marked_source_types(
+        self, marker: str, name: str, output_data: tb.BeliefsDataFrame
+    ) -> np.ndarray:
+        """Tell the type of source each belief of an output is saved under, from the boolean frame its config names in `source-type-from`.
+
+        Events where the frame is true are derived from forecasts, so they are saved under a forecaster-type source,
+        and the others under the reporter's own type.
+        The frame is matched to the output by event start, and has to say something about every event of the output,
+        as an event it leaves out could be taken for one derived from firm data only.
+
+        :param marker:      The name of the boolean frame.
+        :param name:        The name of the output, to say which one is at fault.
+        :param output_data: The output, as it is to be saved.
+        :raises ValueError: If the frame is not one column of booleans, or leaves out events of the output.
+        """
+        is_forecast = self.data[marker]
+        if isinstance(is_forecast, pd.DataFrame):
+            if len(is_forecast.columns) != 1:
+                raise ValueError(
+                    f"Output `{name}` takes its source types from `{marker}`, which has {len(is_forecast.columns)} columns, rather than one column of booleans."
                 )
-            output_unit = self._get_output_target_unit(name)
-            if output_unit is not None:
-                output_data *= convert_units(
-                    1,
-                    from_unit=output_unit,
-                    to_unit=output_description["sensor"].unit,
-                    event_resolution=output_description["sensor"].event_resolution,
+            is_forecast = is_forecast.iloc[:, 0]
+        if not isinstance(is_forecast, pd.Series) or not pd.api.types.is_bool_dtype(
+            is_forecast.dtype
+        ):
+            raise ValueError(
+                f"Output `{name}` takes its source types from `{marker}`, which does not hold booleans."
+                " Compute it as a boolean frame, for instance with the `isna` method."
+            )
+        if isinstance(is_forecast.index, pd.MultiIndex):
+            if "event_start" not in is_forecast.index.names:
+                raise ValueError(
+                    f"Output `{name}` takes its source types from `{marker}`, which is not indexed by event start."
                 )
+            # an event with several beliefs is derived from forecasts if any of them is
+            is_forecast = is_forecast.groupby(level="event_start").any()
+        elif not is_forecast.index.is_unique:
+            is_forecast = is_forecast.groupby(level=0).any()
 
-            result["data"] = output_data
+        event_starts = output_data.index.get_level_values("event_start")
+        missing = ~event_starts.isin(is_forecast.index)
+        if missing.any():
+            raise ValueError(
+                f"Output `{name}` takes its source types from `{marker}`, which says nothing about {int(missing.sum())} of its {len(event_starts)} events,"
+                f" the first starting at {event_starts[missing][0]}."
+                f" Give `{marker}` a value for every event of `{name}`, for instance by reindexing it like `{name}` (with the `reindex_like` method) before computing it."
+            )
+        return np.where(
+            is_forecast.reindex(event_starts).to_numpy(dtype=bool),
+            "forecaster",
+            self.__data_generator_base__,
+        ).astype(object)
 
-            results.append(result)
+    def _assign_sensors_and_source(
+        self, results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Assign each result its sensor, and each of its beliefs this report's source of the type `_compute_report` told for it.
 
+        A result without such types, such as one from a subclass computing its own report, gets the reporter's own source throughout, as any data generator's results do.
+        """
+        for result in results:
+            source_types = result.pop(self._SOURCE_TYPES_KEY, None)
+            if source_types is None:
+                super()._assign_sensors_and_source([result])
+                continue
+            data = result["data"]
+            data.sensor = result["sensor"]
+            sources = np.empty(len(data), dtype=object)
+            for source_type in pd.unique(source_types):
+                with self._saving_as(source_type):
+                    sources[source_types == source_type] = self.data_source
+            index = data.index
+            data.index = pd.MultiIndex.from_arrays(
+                [
+                    sources if name == "source" else index.get_level_values(name)
+                    for name in index.names
+                ],
+                names=index.names,
+            )
         return results
 
     def _clean_belief_series(
@@ -226,8 +479,15 @@ class PandasReporter(Reporter):
         bdf: tb.BeliefsDataFrame,
         belief_time: datetime | None = None,
         belief_horizon: timedelta | None = None,
+        event_resolution: timedelta | None = None,
     ) -> tb.BeliefsDataFrame:
-        """Add missing indexes to build a proper BeliefDataFrame."""
+        """Add missing indexes to build a proper BeliefDataFrame.
+
+        :param event_resolution: The resolution the events are recorded with, from whose ends a belief horizon counts back.
+                                 Defaults to the resolution of the frame, which may still be that of its inputs.
+        """
+        if event_resolution is None:
+            event_resolution = bdf.event_resolution
 
         # filing the missing indexes with default values:
         if "belief_time" not in bdf.index.names:
@@ -241,7 +501,7 @@ class PandasReporter(Reporter):
                 else:
                     event_start = bdf.index.get_event_values("event_start")
 
-                belief_time = event_start + bdf.event_resolution - belief_horizon
+                belief_time = event_start + event_resolution - belief_horizon
             else:
                 belief_time = [belief_time] * len(bdf)
             bdf["belief_time"] = belief_time
@@ -282,6 +542,7 @@ class PandasReporter(Reporter):
 
         if isinstance(value, str) and value.startswith("@"):
             value = value.replace("@", "")
+            check_transformation_argument(self.data[value])
             return self.data[value]
 
         if isinstance(value, list):
@@ -314,7 +575,7 @@ class PandasReporter(Reporter):
 
         All data exchange is made through the dictionary `self.data`. The superclass Reporter already fetches BeliefsDataFrames of
         the sensors and saves them in the self.data dictionary fields  `sensor_<sensor_id>`. In case you need to perform complex operations on dataframes, you can
-        split the operations in several steps and saving the intermediate results using the parameters `df_input` and `df_output` for the
+        split the operations in several steps and saving the intermediate results using the fields `df-input` and `df-output` for the
         input and output dataframes, respectively.
 
         Example:
@@ -334,6 +595,7 @@ class PandasReporter(Reporter):
             return False
 
         previous_df = None
+        trusted_pseudo_methods = pseudo_methods()
 
         for _transformation in self._config.get("transformations"):
             transformation = deepcopy(_transformation)
@@ -347,6 +609,9 @@ class PandasReporter(Reporter):
 
             method = transformation.get("method")
             _property = transformation.get("_property")
+            check_transformation_step(
+                self.data[df_input], method, _property, trusted_pseudo_methods
+            )
             args = self._process_pandas_args(transformation.get("args", []), method)
             kwargs = self._process_pandas_kwargs(
                 transformation.get("kwargs", {}), method

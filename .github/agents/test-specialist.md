@@ -159,8 +159,8 @@ escalate to the Tooling & CI Specialist.
 
 ### CI
 
-`.github/workflows/lint-and-test.yml` runs on Python 3.11-3.12 against a postgres:17.4 service container on Ubuntu runners: pre-commit checks,
-test execution with coverage (incl. doctests), Coveralls reporting.
+`.github/workflows/lint-and-test.yml` runs on Python 3.11-3.14 against a postgres:17.4 service container on Ubuntu runners: pre-commit checks,
+test execution (incl. doctests), with coverage and Coveralls reporting on Python 3.14 only.
 
 ## Interaction Rules
 

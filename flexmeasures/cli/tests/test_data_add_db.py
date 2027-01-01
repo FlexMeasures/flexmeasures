@@ -1,3 +1,4 @@
+import json
 import re
 
 import pytest
@@ -202,6 +203,33 @@ def test_add_forecast_rejects_config_with_existing_source(app, db, setup_dummy_d
     )
 
 
+def test_add_forecast_refuses_a_source_storing_a_reporter(app, db, setup_dummy_data):
+    """A sum of forecasts is saved under a forecaster-type source that stores a reporter, so `add forecasts --source` refuses it, as a forecast automation does."""
+    from flexmeasures.cli.data_add import add_forecast
+
+    sensor_id, *_ = setup_dummy_data
+    summed_forecasts = DataSource(
+        "FlexMeasures",
+        type="forecaster",
+        model="AggregatorReporter",
+        attributes={"data_generator": {"config": {"method": "sum"}}},
+    )
+    db.session.add(summed_forecasts)
+    db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        add_forecast, ["--source", str(summed_forecasts.id), "--sensor", str(sensor_id)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert not isinstance(result.exception, AttributeError), result.exception
+    assert (
+        f"Source {summed_forecasts.id} is not a forecaster, but a reporter (AggregatorReporter) computing forecasts from other forecasts, such as their sum."
+        ' To use this source, set the automation type to "reporting".'
+    ) in result.output
+
+
 @pytest.mark.parametrize(
     "event_resolution, name, success",
     [("PT20M", "ONE", True), (15, "TWO", True), ("some_string", "THREE", False)],
@@ -230,6 +258,50 @@ def test_add_sensor(app, db, setup_dummy_asset, event_resolution, name, success)
         sensor.unit == "kWh"
     else:
         assert result.exit_code == 1
+        assert sensor is None
+
+
+@pytest.mark.parametrize(
+    "event_resolution, attributes, message",
+    [
+        ("PT0M", '{"cell-method": "point"}', None),
+        ("PT1H", '{"cell-method": "mean"}', None),
+        (
+            "PT1H",
+            '{"cell-method": "point"}',
+            "needs a sensor with a resolution of zero",
+        ),
+        ("PT1H", '{"cell_method": "sum"}', "did you mean 'cell-method'?"),
+        ("PT1H", '{"interpolate": "wobbly"}', "Unknown value for 'interpolate'"),
+        ("PT1H", '{"my-plugin": {"cell_method": 1}, "Any_Name": null}', None),
+        ("PT1H", "[1]", "Attributes should be a dict."),
+    ],
+)
+def test_add_sensor_with_cell_method(
+    app, db, setup_dummy_asset, event_resolution, attributes, message
+):
+    """The attributes are checked like those of a sensor added through the API."""
+    from flexmeasures.cli.data_add import add_sensor
+
+    name = f"{event_resolution} {attributes}"
+    cli_input = {
+        "name": name,
+        "event-resolution": event_resolution,
+        "unit": "°C",
+        "asset": setup_dummy_asset,
+        "timezone": "UTC",
+        "attributes": attributes,
+    }
+    result = app.test_cli_runner().invoke(add_sensor, to_flags(cli_input))
+    sensor = db.session.execute(
+        select(Sensor).filter_by(name=name)
+    ).scalar_one_or_none()
+    if message is None:
+        check_command_ran_without_error(result)
+        assert sensor.attributes == json.loads(attributes)
+    else:
+        assert result.exit_code == 1
+        assert message in result.output
         assert sensor is None
 
 
@@ -297,7 +369,7 @@ def test_add_user_roles(
     """``--roles`` accepts a comma-separated list and/or repeated options (see issue #1237)."""
     from flexmeasures.cli.data_add import new_user
 
-    monkeypatch.setattr("getpass.getpass", lambda prompt="": "testtest")
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "testtest-long")
 
     account = setup_accounts["Prosumer"]
     # Name the user after the parametrization, so that each case creates a user of its own.
@@ -324,3 +396,72 @@ def test_add_user_roles(
 
     user = db.session.execute(select(User).filter_by(username=username)).scalar_one()
     assert {role.name for role in user.roles} == expected_roles | {"account-member"}
+
+
+@pytest.mark.parametrize(
+    "child_account, parent_account, warning",
+    [
+        (
+            "Supplier",
+            "Prosumer",
+            "Warning: asset 'CLI child' (id {child}) of organisation 'Test Supplier Account' (id {child_account})"
+            " gets parent 'CLI parent' (id {parent}) from another organisation, 'Test Prosumer Account' (id {parent_account}).",
+        ),
+        (
+            None,
+            "Prosumer",
+            "Warning: public asset 'CLI child' (id {child}) gets parent 'CLI parent' (id {parent})"
+            " from organisation 'Test Prosumer Account' (id {parent_account}).",
+        ),
+        ("Prosumer", "Prosumer", None),
+    ],
+    ids=["foreign-parent", "public-child-private-parent", "same-account-parent"],
+)
+def test_add_asset_warns_about_a_parent_in_another_organisation(
+    app,
+    db,
+    setup_accounts,
+    setup_generic_asset_types,
+    run_as_cli,
+    child_account,
+    parent_account,
+    warning,
+):
+    """The CLI may put an asset under a parent of another organisation, but says so."""
+    from flexmeasures.cli.data_add import add_asset
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    asset_type = setup_generic_asset_types["battery"]
+    parent = GenericAsset(
+        name="CLI parent",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts[parent_account].id,
+    )
+    db.session.add(parent)
+    db.session.commit()
+
+    cli_input = {
+        "name": "CLI child",
+        "asset-type": asset_type.id,
+        "parent-asset": parent.id,
+    }
+    if child_account is not None:
+        cli_input["account"] = setup_accounts[child_account].id
+    runner = app.test_cli_runner()
+    result = runner.invoke(add_asset, to_flags(cli_input))
+    check_command_ran_without_error(result)
+
+    child = db.session.execute(
+        select(GenericAsset).filter_by(name="CLI child", parent_asset_id=parent.id)
+    ).scalar_one()  # the asset is created anyway
+    if warning is None:
+        assert "another organisation" not in result.output
+        assert "from organisation" not in result.output
+    else:
+        expected = warning.format(
+            child=child.id,
+            child_account=child.account_id,
+            parent=parent.id,
+            parent_account=parent.account_id,
+        )
+        assert expected in " ".join(result.output.split())

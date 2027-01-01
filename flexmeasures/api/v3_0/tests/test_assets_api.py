@@ -1,9 +1,11 @@
+from copy import deepcopy
 import json
 from datetime import datetime, timedelta
 
 from flask import url_for
+import pandas as pd
 import pytest
-from sqlalchemy import select, func, event
+from sqlalchemy import select, func, event, text
 
 from pytz import utc
 
@@ -12,6 +14,7 @@ from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.generic_assets import GenericAssetType
 from flexmeasures.data.models.time_series import TimedBelief
 from flexmeasures.data.models.generic_assets import GenericAsset
+from flexmeasures.data.models.planning.storage import StorageScheduler
 from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.user import Account
 from flexmeasures.data.services.users import find_user_by_email
@@ -766,6 +769,48 @@ def test_alter_an_asset_with_json_attributes(
     )
     print(f"Editing Response: {asset_edit_response.json}")
     assert asset_edit_response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_alter_an_asset_to_no_graphs_and_back_to_suggested_graphs(
+    client, setup_api_test_data, requesting_user, db
+):
+    """Setting sensors_to_show to [] means no graphs, and setting it to null resets it, so graphs are suggested."""
+    with AccountContext("Test Prosumer Account") as prosumer:
+        prosumer_asset_id = prosumer.generic_assets[0].id
+    prosumer_asset = db.session.get(GenericAsset, prosumer_asset_id)
+    original_sensors_to_show = prosumer_asset.sensors_to_show
+    try:
+        for sensors_to_show, expected_event in (
+            ([], "Updated sensors_to_show: no graphs"),
+            (None, "Updated sensors_to_show: not set, so graphs are suggested"),
+        ):
+            response = client.patch(
+                url_for("AssetAPI:patch", id=prosumer_asset.id),
+                json={"sensors_to_show": sensors_to_show},
+            )
+            assert response.status_code == 200, response.json
+            assert json.loads(response.json["sensors_to_show"]) == sensors_to_show
+            db.session.refresh(prosumer_asset)
+            assert prosumer_asset.sensors_to_show == sensors_to_show
+            # null is stored as SQL NULL (not as the JSON value null), so the migration's IS NULL finds it
+            assert db.session.execute(
+                text(
+                    "SELECT sensors_to_show IS NULL FROM generic_asset WHERE id = :id"
+                ),
+                dict(id=prosumer_asset.id),
+            ).scalar_one() == (sensors_to_show is None)
+            check_audit_log_event(
+                db=db,
+                event=expected_event,
+                user=requesting_user,
+                asset=prosumer_asset,
+            )
+    finally:
+        prosumer_asset.sensors_to_show = original_sensors_to_show
+        db.session.commit()
 
 
 @pytest.mark.parametrize(
@@ -1560,6 +1605,464 @@ def test_copy_asset_replaces_sensor_refs_in_config(
     assert battery.flex_model["consumption-capacity"] == {"sensor": sensor_internal.id}
 
 
+def test_copy_asset_drops_private_sensor_refs_in_every_shape(
+    setup_api_test_data, setup_accounts, setup_markets, setup_generic_asset_types, db
+):
+    """References to private sensors outside the copy are dropped also when given as strings or under legacy keys."""
+    prosumer_account = setup_accounts["Prosumer"]
+    supplier_account = setup_accounts["Supplier"]
+    price_sensor = setup_markets["epex_da"]
+    asset_type = setup_generic_asset_types["battery"]
+    supplier_asset = GenericAsset(
+        name="Supplier asset for sensor ref shapes",
+        generic_asset_type_id=asset_type.id,
+        account_id=supplier_account.id,
+    )
+    battery = GenericAsset(
+        name="Battery for sensor ref shapes",
+        generic_asset_type_id=asset_type.id,
+        account_id=prosumer_account.id,
+    )
+    db.session.add_all([supplier_asset, battery])
+    db.session.flush()
+    private_ext_sensor = Sensor(
+        name="private external sensor",
+        generic_asset=supplier_asset,
+        event_resolution=timedelta(minutes=15),
+        unit="kW",
+    )
+    sensor_internal = Sensor(
+        name="internal sensor",
+        generic_asset=battery,
+        event_resolution=timedelta(minutes=15),
+        unit="kW",
+    )
+    db.session.add_all([private_ext_sensor, sensor_internal])
+    db.session.flush()
+    battery.flex_context = {
+        "site-power-capacity": {"sensor": str(private_ext_sensor.id)},
+        "consumption-price-sensor": private_ext_sensor.id,
+        "production-price-sensor": str(price_sensor.id),
+        "inflexible-device-sensors": [
+            str(private_ext_sensor.id),
+            str(sensor_internal.id),
+        ],
+        "site-consumption-capacity": {"sensor": str(sensor_internal.id)},
+    }
+    db.session.flush()
+
+    battery_copy = copy_asset(battery, account=prosumer_account).asset
+    new_sensor = db.session.scalars(
+        select(Sensor).filter(Sensor.generic_asset_id == battery_copy.id)
+    ).one()
+
+    assert battery_copy.flex_context == {
+        "production-price-sensor": price_sensor.id,
+        "inflexible-device-sensors": [new_sensor.id],
+        "site-consumption-capacity": {"sensor": new_sensor.id},
+    }
+
+
+@pytest.mark.parametrize("groups_copied, groups_outside", [(1, 1), (0, 2)])
+def test_copy_asset_drops_private_sensor_refs_in_lists(
+    setup_api_test_data,
+    setup_accounts,
+    setup_generic_asset_types,
+    db,
+    groups_copied,
+    groups_outside,
+):
+    """List entries that refer to private sensors outside the copy are dropped, such as when copying one device of a site whose phases are groups."""
+    prosumer_account = setup_accounts["Prosumer"]
+    asset_type = setup_generic_asset_types["battery"]
+    name = f"for sensor refs in lists ({groups_copied} copied)"
+    site, charger = (
+        GenericAsset(
+            name=f"{kind} {name}",
+            generic_asset_type_id=asset_type.id,
+            account_id=prosumer_account.id,
+        )
+        for kind in ("Site", "Charger")
+    )
+    charger.parent_asset = site
+    db.session.add_all([site, charger])
+    db.session.flush()
+    groups = [
+        Sensor(
+            name=f"group {i}",
+            generic_asset=charger if i < groups_copied else site,
+            event_resolution=timedelta(minutes=15),
+            unit="kW",
+        )
+        for i in range(groups_copied + groups_outside)
+    ]
+    db.session.add_all(groups)
+    db.session.flush()
+    charger.flex_model = {
+        "power-capacity": "11 kW",
+        "group": [{"sensor": group.id, "share": "1/2"} for group in groups],
+    }
+    charger.flex_context = {"inflexible-consumption": [{"sensor": groups[-1].id}]}
+    db.session.flush()
+
+    # Copied out of its site: within the site, the charger would keep its groups.
+    charger_copy = copy_asset(charger, account=prosumer_account).asset
+
+    new_groups = [
+        {"sensor": sensor.id, "share": "1/2"} for sensor in charger_copy.sensors
+    ]
+    assert len(new_groups) == groups_copied
+    # Without any group left, the field is removed, as an empty list is refused.
+    assert charger_copy.flex_model == {
+        "power-capacity": "11 kW",
+        **({"group": new_groups} if new_groups else {}),
+    }
+    assert charger_copy.flex_context == {"inflexible-consumption": []}
+
+
+@pytest.fixture
+def site_with_groups_by_asset(
+    setup_api_test_data, setup_accounts, setup_generic_asset_types, db, request
+) -> GenericAsset:
+    """A site with two feeders as groups (given by asset), a battery on one of them and a charger on both, and a commitment on a feeder."""
+    account = setup_accounts["Prosumer"]
+    asset_type = setup_generic_asset_types["battery"]
+
+    def add_asset(name: str, parent: GenericAsset | None = None) -> GenericAsset:
+        asset = GenericAsset(
+            name=name,
+            # Use ids: the shared account and type may be detached, and adding them can clash with assets in this session.
+            generic_asset_type_id=asset_type.id,
+            account_id=account.id,
+            parent_asset=parent,
+        )
+        db.session.add(asset)
+        db.session.flush()
+        return asset
+
+    site = add_asset(f"Site for {request.node.name}")
+    feeders = [add_asset(f"feeder {i}", site) for i in (1, 2)]
+    battery, charger = add_asset("battery", site), add_asset("charger", site)
+    for device in (battery, charger):
+        db.session.add(
+            Sensor(
+                name="power",
+                generic_asset=device,
+                event_resolution=timedelta(hours=1),
+                unit="kW",
+            )
+        )
+    for feeder in feeders:
+        feeder.flex_model = {"power-capacity": "3 kW"}
+    battery.flex_model = {
+        "power-capacity": "10 kW",
+        "group": {"asset": feeders[0].id},
+    }
+    charger.flex_model = {
+        "power-capacity": "10 kW",
+        "group": [{"asset": feeder.id, "share": "1/2"} for feeder in feeders],
+    }
+    site.flex_context = {
+        "consumption-price": "100 EUR/MWh",
+        "production-price": "100 EUR/MWh",
+        "site-power-capacity": "100 kW",
+        "commitments": [
+            {
+                "name": "feeder limit",
+                "baseline": "2 kW",
+                "up-price": "1 EUR/kW",
+                "group": {"asset": feeders[0].id},
+            }
+        ],
+    }
+    db.session.flush()
+    return site
+
+
+def test_copy_site_with_groups_by_asset(site_with_groups_by_asset, db):
+    """The devices and commitments of a copied site refer to the copied groups, so that the copy can be scheduled."""
+    site = site_with_groups_by_asset
+    feeder_ids = [a.id for a in site.child_assets if a.name.startswith("feeder")]
+
+    site_copy = copy_asset(site).asset
+
+    copies = {asset.name: asset for asset in site_copy.child_assets}
+    new_feeder_ids = [copies["feeder 1"].id, copies["feeder 2"].id]
+    assert not set(new_feeder_ids) & set(feeder_ids)
+    assert copies["battery"].flex_model["group"] == {"asset": new_feeder_ids[0]}
+    assert copies["charger"].flex_model["group"] == [
+        {"asset": feeder_id, "share": "1/2"} for feeder_id in new_feeder_ids
+    ]
+    (commitment,) = site_copy.flex_context["commitments"]
+    assert commitment["group"] == {"asset": new_feeder_ids[0]}
+
+    # The original is left as it was.
+    originals = {asset.name: asset for asset in site.child_assets}
+    assert originals["battery"].flex_model["group"] == {"asset": feeder_ids[0]}
+
+    # Schedule the copy, with needs that the 3 kW of each feeder only just allows.
+    start = pd.Timestamp("2026-01-15T00:00+01:00")
+    end = start + timedelta(hours=4)
+    sensors = {name: copies[name].sensors[0] for name in ("battery", "charger")}
+    needs = {"battery": "4 kWh", "charger": "16 kWh"}
+    results = StorageScheduler(
+        asset_or_sensor=site_copy,
+        start=start,
+        end=end,
+        resolution=timedelta(hours=1),
+        belief_time=start,
+        flex_model=[
+            {
+                "sensor": sensors[name].id,
+                "soc-at-start": "0 kWh",
+                "soc-min": "0 kWh",
+                "soc-max": "20 kWh",
+                "soc-targets": [{"datetime": end.isoformat(), "value": need}],
+                "production-capacity": "0 kW",
+                "roundtrip-efficiency": "100%",
+            }
+            for name, need in needs.items()
+        ],
+        flex_context={},
+        return_multiple=True,
+    ).compute()
+    schedules = {
+        result["sensor"].id: result["data"]
+        for result in results
+        if result["name"] == "storage_schedule"
+    }
+    battery, charger = (schedules[sensors[name].id] for name in needs)
+    assert battery.sum() == pytest.approx(4)
+    assert charger.sum() == pytest.approx(16)
+    assert (battery + charger / 2).max() <= 3 + 1e-6
+
+
+@pytest.mark.parametrize("public_feeder", [False, True])
+def test_copy_device_drops_private_groups_by_asset(
+    site_with_groups_by_asset, db, public_feeder
+):
+    """A device copied out of its site leaves the groups on private assets, and keeps those on public ones."""
+    site = site_with_groups_by_asset
+    originals = {asset.name: asset for asset in site.child_assets}
+    if public_feeder:
+        originals["feeder 2"].account_id = None
+    charger = originals["charger"]
+    commitments = [
+        {
+            "name": name,
+            "baseline": "2 kW",
+            "up-price": "1 EUR/kW",
+            "group": group,
+        }
+        for name, group in (
+            ("by private sensor", {"sensor": originals["battery"].sensors[0].id}),
+            ("by asset 1", {"asset": originals["feeder 1"].id}),
+            ("by asset 2", {"asset": originals["feeder 2"].id}),
+        )
+    ]
+    charger.flex_context = {"commitments": commitments}
+    db.session.flush()
+
+    charger_copy = copy_asset(charger, account=site.owner).asset
+    battery_copy = copy_asset(originals["battery"], account=site.owner).asset
+
+    assert battery_copy.flex_model == {"power-capacity": "10 kW"}
+    if public_feeder:
+        assert charger_copy.flex_model["group"] == [
+            {"asset": originals["feeder 2"].id, "share": "1/2"}
+        ]
+    else:
+        assert charger_copy.flex_model == {"power-capacity": "10 kW"}
+    # A commitment on a dropped group is dropped, too: without its group, it would apply to every device.
+    assert charger_copy.flex_context == {
+        "commitments": commitments[2:] if public_feeder else []
+    }
+
+
+def _site_limits_shown(asset: GenericAsset) -> list[tuple[int, float]]:
+    """The asset and value of each fixed limit in the graphs of the given asset."""
+    return [
+        (sensor.generic_asset.id, sensor.get_attribute("graph_value"))
+        for entry in asset.validate_sensors_to_show()
+        for plot in entry["plots"]
+        for sensor in plot["sensors"]
+        if sensor.id < 0
+    ]
+
+
+@pytest.mark.parametrize("to_account", [None, "Supplier"])
+def test_copy_site_with_limits_in_graphs(
+    site_with_groups_by_asset, setup_accounts, db, to_account
+):
+    """The graphs of a copied site show the limits of the copy, also in another account, and follow changes to them."""
+    site = site_with_groups_by_asset
+    battery = next(a for a in site.child_assets if a.name == "battery")
+    site.sensors_to_show = [
+        {
+            "title": "Power",
+            "plots": [
+                {"sensor": battery.sensors[0].id},
+                {"asset": site.id, "flex-context": "site-power-capacity"},
+                {"asset": battery.id, "flex-model": "power-capacity"},
+            ],
+        }
+    ]
+    db.session.flush()
+    original_graphs = deepcopy(site.sensors_to_show)
+
+    account = setup_accounts[to_account] if to_account else None
+    site_copy = copy_asset(site, account=account).asset
+
+    battery_copy = next(a for a in site_copy.child_assets if a.name == "battery")
+    assert site_copy.sensors_to_show == [
+        {
+            "title": "Power",
+            "plots": [
+                {"sensor": battery_copy.sensors[0].id},
+                {"asset": site_copy.id, "flex-context": "site-power-capacity"},
+                {"asset": battery_copy.id, "flex-model": "power-capacity"},
+            ],
+        }
+    ]
+    assert site.sensors_to_show == original_graphs
+    assert _site_limits_shown(site_copy) == [(site_copy.id, 100), (battery_copy.id, 10)]
+
+    site_copy.flex_context["site-power-capacity"] = "50 kW"
+    db.session.flush()
+    assert _site_limits_shown(site_copy) == [(site_copy.id, 50), (battery_copy.id, 10)]
+    assert _site_limits_shown(site) == [(site.id, 100), (battery.id, 10)]
+
+
+@pytest.mark.parametrize(
+    "to_account, public_site, kept",
+    [
+        (None, False, True),  # within its site
+        ("Prosumer", False, False),  # to the top level of the same account
+        ("Supplier", False, False),
+        ("Supplier", True, True),
+    ],
+)
+def test_copy_device_with_site_limit_in_graph(
+    site_with_groups_by_asset, setup_accounts, db, to_account, public_site, kept
+):
+    """The graph of a copied device keeps the limit of its site, if the copy is part of that site or the site is public."""
+    site = site_with_groups_by_asset
+    battery = next(a for a in site.child_assets if a.name == "battery")
+    if public_site:
+        site.account_id = None
+    site_limit = {"asset": site.id, "flex-context": "site-power-capacity"}
+    battery.sensors_to_show = [
+        {
+            "title": "Power",
+            "plots": [
+                site_limit,
+                {"asset": battery.id, "flex-model": "power-capacity"},
+            ],
+        }
+    ]
+    db.session.flush()
+
+    account = setup_accounts[to_account] if to_account else None
+    battery_copy = copy_asset(battery, account=account).asset
+
+    own_limit = {"asset": battery_copy.id, "flex-model": "power-capacity"}
+    assert battery_copy.sensors_to_show == [
+        {"title": "Power", "plots": [site_limit, own_limit] if kept else [own_limit]}
+    ]
+
+
+@pytest.mark.parametrize("by_sensor", [False, True])
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_copy_in_site_keeps_groups(
+    client, site_with_groups_by_asset, requesting_user, db, by_sensor
+):
+    """A device copied within its site stays in its groups, so that their limits hold for the copy, too."""
+    site = site_with_groups_by_asset
+    originals = {asset.name: asset for asset in site.child_assets}
+    battery, feeder = originals["battery"], originals["feeder 1"]
+    if by_sensor:
+        feeder_power = Sensor(
+            name="power",
+            generic_asset=feeder,
+            event_resolution=timedelta(hours=1),
+            unit="kW",
+        )
+        db.session.add(feeder_power)
+        db.session.flush()
+        group = {"sensor": feeder_power.id}
+    else:
+        group = {"asset": feeder.id}
+    # Only the group is kept: other references to the original's sensors are still dropped.
+    battery.flex_model = {
+        "power-capacity": "10 kW",
+        "group": group,
+        "consumption": {"sensor": battery.sensors[0].id},
+        "soc-minima": {"sensor": originals["charger"].sensors[0].id},
+    }
+    db.session.flush()
+
+    for query, parent in (({}, site), ({"parent": feeder.id}, feeder)):
+        response = client.post(url_for("AssetAPI:copy_assets", id=battery.id, **query))
+        assert response.status_code == 201, response.json
+        battery_copy = db.session.get(GenericAsset, response.json["asset"])
+        assert battery_copy.parent_asset_id == parent.id
+        assert battery_copy.flex_model == {
+            "power-capacity": "10 kW",
+            "group": group,
+            "consumption": {"sensor": battery_copy.sensors[0].id},
+        }
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
+)
+def test_copy_asset_api_checks_copied_output_sensors(
+    client, setup_api_test_data, setup_accounts, setup_markets, requesting_user, db
+):
+    """A copied flex-context may only record on a sensor outside the copy if the copying user may record data on it.
+
+    Here an admin let the asset record on a public sensor, which an account-admin may not do (E2).
+    """
+    prosumer_account = setup_accounts["Prosumer"]
+    public_sensor = setup_markets["epex_da"]
+    source_asset = db.session.scalars(
+        select(GenericAsset).filter_by(
+            account_id=prosumer_account.id,
+            name="Test grid connected battery storage",
+        )
+    ).first()
+    own_sensor = Sensor(
+        name="copied output",
+        generic_asset=source_asset,
+        event_resolution=timedelta(minutes=15),
+        unit="kW",
+    )
+    db.session.add(own_sensor)
+    db.session.flush()
+    number_of_assets = len(db.session.scalars(select(GenericAsset.id)).all())
+
+    source_asset.flex_context = {"aggregate-power": {"sensor": public_sensor.id}}
+    db.session.flush()
+    response = client.post(url_for("AssetAPI:copy_assets", id=source_asset.id))
+    assert response.status_code == 403, response.json
+    assert len(db.session.scalars(select(GenericAsset.id)).all()) == number_of_assets
+
+    # Recording on a sensor that is copied along is fine.
+    source_asset.flex_context = {"aggregate-power": {"sensor": own_sensor.id}}
+    db.session.flush()
+    response = client.post(url_for("AssetAPI:copy_assets", id=source_asset.id))
+    assert response.status_code == 201, response.json
+    copied_asset = db.session.get(GenericAsset, response.json["asset"])
+    copied_output = db.session.scalars(
+        select(Sensor).filter_by(generic_asset_id=copied_asset.id, name="copied output")
+    ).one()
+    assert copied_asset.flex_context == {
+        "aggregate-power": {"sensor": copied_output.id}
+    }
+
+
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user_2@seita.nl"], indirect=True
 )
@@ -1611,6 +2114,123 @@ def test_copy_asset_api_copies_direct_sensors(
         user=requesting_user,
         asset=copied_asset,
     )
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_copy_asset_api_refuses_a_target_account_the_user_cannot_edit(
+    client, setup_api_test_data, setup_accounts, requesting_user, db
+):
+    """A member may copy under their own parent asset, but not into another account by naming it next to that parent."""
+    prosumer_account = setup_accounts["Prosumer"]
+    supplier_account = setup_accounts["Supplier"]
+    source_asset = db.session.scalars(
+        select(GenericAsset).filter_by(
+            account_id=prosumer_account.id,
+            name="Test grid connected battery storage",
+        )
+    ).first()
+    own_parent = GenericAsset(
+        name="copy-target-own-parent",
+        generic_asset_type_id=source_asset.generic_asset_type_id,
+        account_id=prosumer_account.id,
+    )
+    db.session.add(own_parent)
+    db.session.flush()
+    assets_in_supplier_account = db.session.scalars(
+        select(GenericAsset.id).filter_by(account_id=supplier_account.id)
+    ).all()
+
+    response = client.post(
+        url_for(
+            "AssetAPI:copy_assets",
+            id=source_asset.id,
+            account=supplier_account.id,
+            parent=own_parent.id,
+        )
+    )
+    assert response.status_code == 403, response.json
+    assert (
+        db.session.scalars(
+            select(GenericAsset.id).filter_by(account_id=supplier_account.id)
+        ).all()
+        == assets_in_supplier_account
+    )
+
+    # Naming the parent's own account is still fine.
+    response = client.post(
+        url_for(
+            "AssetAPI:copy_assets",
+            id=source_asset.id,
+            account=prosumer_account.id,
+            parent=own_parent.id,
+        )
+    )
+    assert response.status_code == 201, response.json
+    copied_asset = db.session.get(GenericAsset, response.json["asset"])
+    assert copied_asset.account_id == prosumer_account.id
+    assert copied_asset.parent_asset_id == own_parent.id
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_copy_asset_api_checks_the_source_account_for_a_sibling_copy(
+    client, setup_api_test_data, setup_accounts, requesting_user, db
+):
+    """Without account or parent, the copy lands in the source's account, which may differ from its parent's.
+
+    Here a public asset sits under the member's own asset: copying it would create a public asset,
+    which only admins may do, so the parent's permission is not enough.
+    """
+    prosumer_account = setup_accounts["Prosumer"]
+    own_asset = db.session.scalars(
+        select(GenericAsset).filter_by(
+            account_id=prosumer_account.id,
+            name="Test grid connected battery storage",
+        )
+    ).first()
+    own_parent = GenericAsset(
+        name="sibling-copy-own-parent",
+        generic_asset_type_id=own_asset.generic_asset_type_id,
+        account_id=prosumer_account.id,
+    )
+    db.session.add(own_parent)
+    db.session.flush()
+    public_child = GenericAsset(
+        name="sibling-copy-public-child",
+        generic_asset_type_id=own_asset.generic_asset_type_id,
+        account_id=None,
+        parent_asset_id=own_parent.id,
+    )
+    own_child = GenericAsset(
+        name="sibling-copy-own-child",
+        generic_asset_type_id=own_asset.generic_asset_type_id,
+        account_id=prosumer_account.id,
+        parent_asset_id=own_parent.id,
+    )
+    db.session.add_all([public_child, own_child])
+    db.session.flush()
+    public_assets = db.session.scalars(
+        select(GenericAsset.id).filter(GenericAsset.account_id.is_(None))
+    ).all()
+
+    response = client.post(url_for("AssetAPI:copy_assets", id=public_child.id))
+    assert response.status_code == 403, response.json
+    assert (
+        db.session.scalars(
+            select(GenericAsset.id).filter(GenericAsset.account_id.is_(None))
+        ).all()
+        == public_assets
+    )
+
+    # A sibling copy within the parent's own account is still fine.
+    response = client.post(url_for("AssetAPI:copy_assets", id=own_child.id))
+    assert response.status_code == 201, response.json
+    copied_asset = db.session.get(GenericAsset, response.json["asset"])
+    assert copied_asset.account_id == prosumer_account.id
+    assert copied_asset.parent_asset_id == own_parent.id
 
 
 @pytest.mark.parametrize(
@@ -1709,7 +2329,8 @@ def test_regular_user_cannot_create_child_of_public_asset(
     client, setup_api_test_data, setup_accounts, setup_markets, requesting_user
 ):
     """A plain account member must not be able to create a child asset under a public
-    (account-less) parent because the parent and child have different owners.
+    (account-less) parent: the parent and child have different owners,
+    and only admins may add assets under a public asset.
     """
     epex_asset = setup_markets["epex_da"].generic_asset
     assert epex_asset.account_id is None, "epex must be a public asset"
@@ -1727,7 +2348,7 @@ def test_regular_user_cannot_create_child_of_public_asset(
     print("Server responded with:\n%s" % response.json)
     assert response.status_code == 422
     assert (
-        "must match the account of the parent asset"
+        "belongs to another organisation"
         in response.json["message"]["json"]["parent_asset_id"][0]
     )
 
@@ -1798,7 +2419,8 @@ def test_account_admin_cannot_create_child_under_cross_account_parent(
     """An account-admin of the Prosumer account must not be able to create a child
     asset whose *parent* belongs to the Supplier account.
 
-    The parent and child must belong to the same account, so the request is rejected.
+    A parent may be in another account only if the user may add assets under it,
+    which the account-admin of another account may not, so the request is rejected.
     """
     turbine = db.session.scalars(
         select(GenericAsset).filter_by(name="Test wind turbine")
@@ -1822,7 +2444,7 @@ def test_account_admin_cannot_create_child_under_cross_account_parent(
     print("Server responded with:\n%s" % response.json)
     assert response.status_code == 422
     assert (
-        "must match the account of the parent asset"
+        "belongs to another organisation"
         in response.json["message"]["json"]["parent_asset_id"][0]
     )
 
@@ -2085,7 +2707,7 @@ def _asset_with_daily_kpi(
     sensor = Sensor(
         name=f"kpi window sensor ({days} days)",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="MWh",
     )
     db.session.add(sensor)
@@ -2204,7 +2826,7 @@ def test_kpi_counts_an_event_once_when_two_sources_report_it(
     sensor = Sensor(
         name="kpi with two sources sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2277,7 +2899,7 @@ def test_kpi_prefers_the_latest_source_version_over_the_most_recent_belief(
     sensor = Sensor(
         name="kpi with two source versions sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2352,7 +2974,7 @@ def test_kpi_reports_what_the_chart_draws(
     sensor = Sensor(
         name="kpi agrees with chart sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
     )
     db.session.add(sensor)
@@ -2448,7 +3070,7 @@ def test_kpi_counts_each_event_under_one_day_only(
     sensor = Sensor(
         name="kpi owns its events sensor",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="EUR",
         timezone="UTC",
     )
@@ -2652,3 +3274,112 @@ def test_get_jobs_pagination_sorts_across_pages(
 
     app.queues["scheduling"].empty()
     app.queues["forecasting"].empty()
+
+
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_get_jobs_filtered_by_queue(
+    client, app, add_asset_with_children, clean_redis, requesting_user
+):
+    """Passing a queue lists only that queue's jobs, while num-records still counts all jobs."""
+    existing_asset = add_asset_with_children["child_1"]
+    asset = GenericAsset(
+        name="job filtering asset",
+        account_id=existing_asset.account_id,
+        generic_asset_type_id=existing_asset.generic_asset_type_id,
+    )
+    db.session.add(asset)
+    db.session.flush()
+    sensor = Sensor(
+        name="job filtering sensor",
+        generic_asset_id=asset.id,
+        event_resolution=timedelta(minutes=15),
+        unit="MW",
+    )
+    db.session.add(sensor)
+    db.session.flush()
+    forecast_jobs = [app.queues["forecasting"].enqueue(sum, [n]) for n in range(3)]
+    for job in forecast_jobs:
+        app.job_map.add(sensor.id, job.id, "forecasting", "sensor")
+    sensor_schedule_job = app.queues["scheduling"].enqueue(sum, [10])
+    app.job_map.add(sensor.id, sensor_schedule_job.id, "scheduling", "sensor")
+    # A schedule indexed under the asset itself, rather than under one of its sensors.
+    asset_schedule_job = app.queues["scheduling"].enqueue(sum, [11])
+    app.job_map.add(asset.id, asset_schedule_job.id, "scheduling", "asset")
+
+    url = url_for("AssetAPI:get_jobs", id=asset.id)
+
+    forecasts = client.get(url, query_string={"queue": "forecasting"})
+    assert forecasts.status_code == 200
+    assert {job["job_id"] for job in forecasts.json["jobs"]} == {
+        job.id for job in forecast_jobs
+    }, "without a page, only the forecasts are listed"
+
+    first = client.get(
+        url, query_string={"queue": "forecasting", "page": 1, "per-page": 2}
+    )
+    second = client.get(
+        url, query_string={"queue": "forecasting", "page": 2, "per-page": 2}
+    )
+    for response in (first, second):
+        assert response.status_code == 200
+        assert response.json["num-records"] == 5, "all jobs of the asset"
+        assert response.json["filtered-records"] == 3, "only its forecasts"
+    assert [job["job_id"] for job in first.json["jobs"] + second.json["jobs"]] == [
+        job.id for job in reversed(forecast_jobs)
+    ], "the forecasts are paged newest first, without the schedules in between"
+
+    schedules = client.get(url, query_string={"queue": "scheduling", "page": 1})
+    assert {job["job_id"] for job in schedules.json["jobs"]} == {
+        sensor_schedule_job.id,
+        asset_schedule_job.id,
+    }
+    assert schedules.json["filtered-records"] == 2
+
+    reports = client.get(url, query_string={"queue": "reporting", "page": 1})
+    assert reports.json["jobs"] == []
+    assert reports.json["num-records"] == 5
+    assert reports.json["filtered-records"] == 0
+
+    assert client.get(url, query_string={"queue": "unknown"}).status_code == 422
+
+    app.queues["scheduling"].empty()
+    app.queues["forecasting"].empty()
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("method", ["post", "patch"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_asset_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, db, method, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    if method == "post":
+        post_data = get_asset_post_data()
+        post_data["name"] = "Asset with list attributes"
+        post_data["attributes"] = attributes
+        response = client.post(url_for("AssetAPI:post"), json=post_data)
+    else:
+        asset = db.session.execute(
+            select(GenericAsset).order_by(GenericAsset.id).limit(1)
+        ).scalar_one()
+        response = client.patch(
+            url_for("AssetAPI:patch", id=asset.id), json={"attributes": attributes}
+        )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]
+
+
+@pytest.mark.parametrize("body", [[1, 2], "text", 5])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_patch_an_asset_with_a_body_that_is_not_an_object(
+    client, setup_api_test_data, requesting_user, db, body
+):
+    """A PATCH body that is valid JSON, but not a JSON object, is refused with a 422 rather than a 500."""
+    asset = db.session.execute(
+        select(GenericAsset).order_by(GenericAsset.id).limit(1)
+    ).scalar_one()
+    response = client.patch(url_for("AssetAPI:patch", id=asset.id), json=body)
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "JSON object" in str(response.json["message"])

@@ -4,16 +4,17 @@ import numpy as np
 import pandas as pd
 import timely_beliefs as tb
 from timely_beliefs import BeliefsDataFrame, utils as tb_utils
+from timely_beliefs.beliefs.utils import (
+    _drop_unchanged_beliefs_compared_to as _drop_unchanged_beliefs_compared_to_db,
+)
 import pytest
 from sqlalchemy.exc import IntegrityError
 
 from flexmeasures.data.utils import save_to_db
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.time_series import TimedBelief
-from flexmeasures.data.services.time_series import (
-    _drop_unchanged_beliefs_compared_to_db,
-    drop_unchanged_beliefs,
-)
+from flexmeasures.data.models.forecasting.utils import data_to_bdf
+from flexmeasures.data.services.time_series import drop_unchanged_beliefs
 from flexmeasures.tests.utils import get_test_sensor
 
 
@@ -324,12 +325,12 @@ def test_drop_unchanged_beliefs_preserves_index_names_with_mixed_groups(
     # This call must not raise KeyError: 'Level source not found'
     result = drop_unchanged_beliefs(bdf_candidate)
 
-    # The result must have all four named index levels
+    # The result must have all four named index levels, in the order given
     assert result.index.names == [
         "event_start",
         "belief_time",
-        "source",
         "cumulative_probability",
+        "source",
     ], f"Index level names were corrupted: {result.index.names}"
 
     # The unchanged belief for T1 must have been dropped; the new T2 belief must remain
@@ -517,6 +518,63 @@ def test_drop_unchanged_compared_to_db_mixed_timezone_and_resolution():
     assert [r[4] for r in _rows(result)] == [3.0]
 
 
+@pytest.mark.parametrize(
+    "stored_belief_time, candidate_belief_time",
+    [
+        # Events in the repeated hour, believed days before.
+        ("2025-10-24 08:00", "2025-10-24 10:00"),
+        # Belief times in it too: each event believed one hour ahead, by both frames.
+        (timedelta(hours=1), timedelta(hours=1)),
+    ],
+    ids=["event-starts", "event-starts-and-belief-times"],
+)
+def test_drop_unchanged_compared_to_db_over_the_repeated_hour_of_a_clock_change(
+    stored_belief_time: str | timedelta, candidate_belief_time: str | timedelta
+):
+    """Stored beliefs in UTC and candidates in local time can meet in the hour that a clock change repeats.
+
+    On 26 October 2025, Amsterdam passes 02:00-03:00 twice.
+    A time in the second pass equals its UTC instant but hashes like the first pass's (PEP 495 leaves fold out of the hash),
+    so a column mixing both time zones could hold the same instant twice as far as hashing goes,
+    which made the comparison's sort fail with "Categorical categories must be unique".
+    Whether the hash table trips on it depends on its size, so the frames are two days of quarter-hours, as in the save that failed.
+    Event starts and belief times are both keys, so the second case also puts belief times in the repeated hour, one per event, as a forecast at a fixed horizon does.
+    """
+    sensor = tb.Sensor("quarter-hourly", event_resolution=timedelta(minutes=15))
+    starts = pd.date_range(
+        "2025-10-25 00:00", "2025-10-27 00:00", freq="15min", tz="UTC", inclusive="left"
+    )
+    changed = pd.Timestamp("2025-10-26 01:15", tz="UTC")  # 02:15 local, second pass
+
+    def beliefs(belief_time: str | timedelta, tz: str, bump: bool) -> BeliefsDataFrame:
+        belief_times = (
+            starts - belief_time
+            if isinstance(belief_time, timedelta)
+            else pd.Timestamp(belief_time, tz="UTC")
+        )
+        return BeliefsDataFrame(
+            pd.DataFrame(
+                {
+                    "event_start": starts.tz_convert(tz),
+                    "belief_time": belief_times.tz_convert(tz),
+                    "source": A,
+                    "cumulative_probability": 0.5,
+                    "event_value": [
+                        2.0 if bump and start == changed else 1.0 for start in starts
+                    ],
+                }
+            ),
+            sensor=sensor,
+        )
+
+    stored = beliefs(stored_belief_time, "UTC", bump=False)
+    candidates = beliefs(candidate_belief_time, "Europe/Amsterdam", bump=True)
+
+    result = _drop_unchanged_beliefs_compared_to_db(candidates, bdf_db=stored)
+
+    assert [(r[0], r[4]) for r in _rows(result)] == [(changed, 2.0)]
+
+
 def test_drop_unchanged_compared_to_db_matches_reference():
     """The vectorised comparison agrees with the straightforward reference on random cases."""
     rng = np.random.default_rng(0)
@@ -539,7 +597,10 @@ def test_drop_unchanged_compared_to_db_matches_reference():
         stored = random_beliefs(sources, cps)
         candidates = random_beliefs(sources, cps)
         expected = _drop_unchanged_beliefs_compared_to_db_reference(candidates, stored)
-        result = _drop_unchanged_beliefs_compared_to_db(candidates, bdf_db=stored)
+        # The kept rows come back in the candidates' row order, the reference's sorted
+        result = _drop_unchanged_beliefs_compared_to_db(
+            candidates, bdf_db=stored
+        ).sort_index()
         assert result.index.names == expected.index.names
         assert list(result.index) == list(expected.index)
         np.testing.assert_array_equal(
@@ -717,3 +778,38 @@ The tests themselves seem to rely on earlier tests in this module.
 Add new tests in this module above the tests that roll back the session.
 If added below, they may pass in isolation, but fail if the whole module is ran.
 """
+
+
+def test_each_forecast_gets_the_value_of_its_horizon(app):
+    """A row holds the forecasts made at one time, with a column for each horizon."""
+    sensor = tb.Sensor("power", event_resolution=timedelta(hours=1))
+    sensor.id = 1
+    made_at = pd.date_range("2026-01-01", periods=2, freq="h")
+    forecasts = pd.DataFrame(
+        [[0.0, 11.0, 12.0, 13.0], [0.0, 21.0, 22.0, 23.0]],
+        columns=["power (ID: 1)", "1h", "2h", "3h"],
+        index=pd.MultiIndex.from_arrays(
+            [made_at, made_at], names=["event_start", "belief_time"]
+        ),
+    )
+    bdf = data_to_bdf(
+        data=forecasts,
+        horizon=3,
+        probabilistic=False,
+        target_sensor=sensor,
+        sensor_to_save=sensor,
+        data_source=DataSource(id=1, name="forecaster", type="forecaster"),
+        refresh_source=False,
+    )
+    values = {
+        (belief_time.hour, event_start.hour): value
+        for (event_start, belief_time, *_), value in bdf["event_value"].items()
+    }
+    assert values == {
+        (0, 1): 11,
+        (0, 2): 12,
+        (0, 3): 13,
+        (1, 2): 21,
+        (1, 3): 22,
+        (1, 4): 23,
+    }

@@ -4,6 +4,7 @@ import os
 
 from datetime import timedelta
 from isodate.duration import Duration
+from timely_beliefs import NominalDuration
 
 from marshmallow import (
     fields,
@@ -33,6 +34,11 @@ from flexmeasures.data.schemas.times import (
     AwareDateTimeOrDateField,
     DurationField,
     PlanningDurationField,
+)
+from flexmeasures.data.models.forecasting.custom_models import (
+    DEFAULT_MODEL,
+    MODEL_REGISTRY,
+    unknown_model_message,
 )
 from flexmeasures.data.models.forecasting.utils import floor_to_resolution
 from flexmeasures.utils.bound_utils import bound_validation_errors
@@ -106,9 +112,100 @@ class AnnotationRegressorSchema(Schema):
             raise ValidationError("Specify exactly one of account, asset, or sensor.")
 
 
+# The model-params keys that may be set from the API (forecast trigger and forecast automations),
+# with the range each value has to be in. Model params are handed on to Darts and LightGBM as keyword arguments,
+# which also take resource settings (e.g. threads), network settings for distributed training and file paths,
+# so only these bounded tuning knobs are passed on from the API. The CLI may still set any parameter.
+API_MODEL_PARAM_BOUNDS: dict[str, tuple[type, float, float]] = {
+    "max_depth": (int, 1, 8),
+    "min_child_samples": (int, 1, 10_000),
+    "min_data_per_group": (int, 1, 10_000),
+    "num_leaves": (int, 2, 64),
+    "n_estimators": (int, 1, 300),
+    "learning_rate": (float, 0.001, 1),
+    "min_split_gain": (float, 0, 1_000),
+    "reg_alpha": (float, 0, 1_000),
+    "reg_lambda": (float, 0, 1_000),
+    "subsample": (float, 0.01, 1),
+    "colsample_bytree": (float, 0.01, 1),
+}
+
+
+# How many tree leaves the model params from the API may add up to, at most:
+# n_estimators × min(num_leaves, 2 ** max_depth), which bounds the training work per model.
+# That is ten times what the forecaster's defaults give (100 trees × min(31 leaves, 2 ** 3) = 800).
+API_MODEL_PARAM_MAX_LEAVES = 8_000
+# The values the forecaster (CustomLGBM) uses for the keys above when they are not set:
+# its own max_depth, and LightGBM's n_estimators and num_leaves.
+MODEL_PARAM_DEFAULTS = {"n_estimators": 100, "num_leaves": 31, "max_depth": 3}
+
+
+def _refuse_too_many_leaves(model_params: dict) -> list[str]:
+    """Bound n_estimators × min(num_leaves, 2 ** max_depth), with unset values at their defaults."""
+    values = {**MODEL_PARAM_DEFAULTS, **model_params}
+    leaves = values["n_estimators"] * min(
+        values["num_leaves"], 2 ** values["max_depth"]
+    )
+    if leaves <= API_MODEL_PARAM_MAX_LEAVES:
+        return []
+    return [
+        f"n_estimators × min(num_leaves, 2 ** max_depth) must be at most {API_MODEL_PARAM_MAX_LEAVES},"
+        f" but is {values['n_estimators']} × min({values['num_leaves']}, 2 ** {values['max_depth']}) = {leaves}"
+        f" (unset values count at their defaults:"
+        f" {', '.join(f'{key} {value}' for key, value in MODEL_PARAM_DEFAULTS.items())})."
+    ]
+
+
+def validate_model_name(name: str) -> None:
+    """Refuse a model that is not registered.
+
+    The registry is read when validating rather than when the schema is defined, so that models registered later (e.g. by plugins) count.
+    """
+    if name not in MODEL_REGISTRY:
+        raise ValidationError(unknown_model_message(name))
+
+
+def validate_model_params_from_api(model_params) -> None:
+    """Refuse model params from the API other than bounded numeric tuning knobs (see API_MODEL_PARAM_BOUNDS).
+
+    :raises ValidationError: under the "model-params" key.
+    """
+    if model_params is None:
+        return
+    if not isinstance(model_params, dict):
+        raise ValidationError({"model-params": ["Must be an object."]})
+    errors = []
+    for key, value in model_params.items():
+        if key not in API_MODEL_PARAM_BOUNDS:
+            errors.append(
+                f"'{key}' cannot be set through the API. Allowed keys: {', '.join(sorted(API_MODEL_PARAM_BOUNDS))}."
+            )
+            continue
+        value_type, lower, upper = API_MODEL_PARAM_BOUNDS[key]
+        is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if (
+            not is_number
+            or (value_type is int and not float(value).is_integer())
+            or not lower <= value <= upper
+        ):
+            kind = "an integer" if value_type is int else "a number"
+            errors.append(f"'{key}' must be {kind} from {lower} to {upper}.")
+    if not errors:
+        errors = _refuse_too_many_leaves(model_params)
+    if errors:
+        raise ValidationError({"model-params": errors})
+
+
 class TrainPredictPipelineConfigSchema(Schema):
 
-    model = fields.String(load_default="CustomLGBM")
+    model = fields.String(
+        load_default=DEFAULT_MODEL,
+        validate=validate_model_name,
+        metadata={
+            "description": "Which model to train and forecast with. Defaults to 'CustomLGBM' (LightGBM).",
+            "example": "CustomLGBM",
+        },
+    )
     future_regressors = fields.List(
         ForecastInputField(),
         data_key="future-regressors",
@@ -528,7 +625,8 @@ class ForecasterParametersSchema(Schema):
         data_key="prior",
         metadata={
             "description": "The forecaster is only allowed to take into account sensor data that has been recorded prior to this [belief time](https://flexmeasures.readthedocs.io/latest/concepts/time-series-and-beliefs.html#beliefs-and-their-recording-time). "
-            "By default, the most recent sensor data is used. This field is especially useful for running simulations.",
+            "By default, the most recent sensor data is used. This field is especially useful for running simulations. "
+            "With forecasts from multiple viewpoints (see forecast-frequency), it applies to the first one, and moves along with each later one.",
             "example": "2026-01-15T10:00+01:00",
             "cli": {
                 "option": "--prior",
@@ -619,6 +717,12 @@ class ForecasterParametersSchema(Schema):
         max_forecast_horizon = data.get("max_forecast_horizon")
         forecast_frequency = data.get("forecast_frequency")
         sensor = data.get("sensor")
+
+        if sensor is not None and isinstance(sensor.event_resolution, NominalDuration):
+            raise ValidationError(
+                f"Forecasting is not supported for sensors that record values per calendar day, month or year, such as this one with a resolution of {sensor.event_resolution}.",
+                field_name="sensor",
+            )
 
         # todo: consider moving this to the run method in train_predict.py
         # if train_start is not None and end is not None and train_start >= end_date:
@@ -735,7 +839,7 @@ class ForecasterParametersSchema(Schema):
                 predict_period,
             )
 
-        predict_period_in_hours = int(predict_period.total_seconds() / 3600)
+        predict_period_in_hours = predict_period / timedelta(hours=1)
 
         if data.get("sensor_to_save") is None:
             # Forecasts are recorded on a sensor, never on a source-filtered view of one,
@@ -777,10 +881,19 @@ class ForecasterParametersSchema(Schema):
         return result
 
 
+class ApiTrainPredictPipelineConfigSchema(TrainPredictPipelineConfigSchema):
+    """The forecasting config as accepted from the API, which allows only some model params."""
+
+    @validates_schema(pass_original=True)
+    def refuse_unsafe_model_params(self, data: dict, original_data, **kwargs):
+        if isinstance(original_data, dict):
+            validate_model_params_from_api(original_data.get("model-params"))
+
+
 class ForecastingTriggerSchema(ForecasterParametersSchema):
 
     config = fields.Nested(
-        TrainPredictPipelineConfigSchema(),
+        ApiTrainPredictPipelineConfigSchema(),
         required=False,
         load_default={},
         metadata={

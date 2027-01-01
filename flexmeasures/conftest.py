@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import os
 import sys
 import builtins
 import warnings
 import pytest
+import pytz
 from random import random, seed
 from datetime import datetime, timedelta
 from sqlalchemy import Integer, delete, func, or_, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 from isodate import parse_duration
 import pandas as pd
@@ -41,6 +44,7 @@ from flexmeasures.data.models.planning.utils import initialize_index
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.data.models.user import User, Role, Account, AccountRole
 
+from flexmeasures.utils.config_defaults import TestingConfig
 from flexmeasures.utils.time_utils import as_server_time, server_now
 
 from flexmeasures import Asset
@@ -51,6 +55,7 @@ Useful things for all tests.
 # App
 
 One application is made per test session.
+With pytest-xdist (`pytest -n 4 --dist loadfile`), each worker is a session of its own, with a database of its own (see use_worker_database).
 
 # Database
 
@@ -84,9 +89,31 @@ class CustomFlaskCliRunner(FlaskCliRunner):
         return super().invoke(*args, **kwargs)
 
 
+def use_worker_database():
+    """Give each pytest-xdist worker a database of its own, as tests empty the tables they share.
+
+    The worker's name is added to the name of the test database, for instance flexmeasures_test_gw0.
+    These databases need to exist (see the testing section of the developer docs).
+    Without pytest-xdist, this does nothing.
+    """
+    worker = os.getenv("PYTEST_XDIST_WORKER")
+    if worker is None:
+        return
+    uri = (
+        os.getenv("SQLALCHEMY_TEST_DATABASE_URI")
+        or TestingConfig.SQLALCHEMY_DATABASE_URI
+    )
+    worker_uri = make_url(uri)
+    worker_uri = worker_uri.set(database=f"{worker_uri.database}_{worker}")
+    os.environ["SQLALCHEMY_TEST_DATABASE_URI"] = worker_uri.render_as_string(
+        hide_password=False
+    )
+
+
 @pytest.fixture(scope="session")
 def app():
     print("APP FIXTURE")
+    use_worker_database()
     test_app = create_app(env="testing")
     test_app.test_cli_runner_class = CustomFlaskCliRunner
 
@@ -146,14 +173,25 @@ def get_test_schema(app: Flask, request: pytest.FixtureRequest) -> SQLAlchemy:
 
 @pytest.fixture(scope="module")
 def db(app, request):
-    """Empty test db per module."""
+    """Empty test db (and Redis) per module."""
+    empty_test_redis(app)
     return truncate_test_db(get_test_schema(app, request))
 
 
 @pytest.fixture(scope="function")
 def fresh_db(app, request):
-    """Empty test db per function."""
+    """Empty test db (and Redis) per function."""
+    empty_test_redis(app)
     return truncate_test_db(get_test_schema(app, request))
+
+
+def empty_test_redis(app: Flask):
+    """Forget the jobs of earlier tests, whenever the test database starts from blank.
+
+    Emptying the database restarts its ids, so jobs indexed under, say, an earlier sensor 1 would otherwise show up as jobs of the new sensor 1.
+    The Redis of a testing app is a fake one, which lives in the memory of the test process.
+    """
+    app.redis_connection.flushdb()
 
 
 def truncate_test_db(_db: SQLAlchemy) -> SQLAlchemy:
@@ -878,7 +916,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-01").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-02").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     seed(42)  # ensure same results over different test runs
     add_beliefs(
@@ -905,7 +943,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-02").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     add_beliefs(
         db=db,
@@ -919,7 +957,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2015-01-03").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2015-01-04").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
 
     # consumption prices
@@ -944,7 +982,7 @@ def add_market_prices_common(
     time_slots = initialize_index(
         start=pd.Timestamp("2016-01-01").tz_localize("Europe/Amsterdam"),
         end=pd.Timestamp("2016-01-03").tz_localize("Europe/Amsterdam"),
-        resolution="1H",
+        resolution="1h",
     )
     values_today = [
         random() * (1 + np.sin(x * 2 * np.pi / 24)) for x in range(len(time_slots))
@@ -2263,3 +2301,223 @@ def freeze_server_now():
                 setattr(module, "server_now", original_server_now)
             except Exception:
                 pass
+
+
+@pytest.fixture
+def charge_hub_fresh_db(fresh_db, setup_accounts_fresh_db) -> dict[str, Sensor]:
+    """A site with a charge point, owned by the Prosumer organisation, whose dashboard has the graphs a site with charge points gets.
+
+    One belief per sensor (on 1 January 2015), so chart data shows which sensors were loaded.
+    The departure sensor is also in a graph of its own,
+    to check that the default chart keeps a session sensor it draws elsewhere.
+    The Prices graph also holds a price sensor of another organisation's (non-public) asset,
+    which the site's dashboard may not show, so its data should never be loaded or drawn.
+
+    :returns: the site's sensors, by name (without the other organisation's sensor).
+    """
+    from flexmeasures.data.models.charts.chart_types import (
+        CHARGE_POINT_ASSET_TYPE_NAME,
+    )
+
+    site_type = GenericAssetType(name="test_site_type_for_chart_sensors")
+    charge_point_type = fresh_db.session.scalar(
+        select(GenericAssetType).filter_by(name=CHARGE_POINT_ASSET_TYPE_NAME)
+    ) or GenericAssetType(name=CHARGE_POINT_ASSET_TYPE_NAME)
+    fresh_db.session.add_all([site_type, charge_point_type])
+    site = GenericAsset(
+        name="Test charge hub (chart sensors)",
+        generic_asset_type=site_type,
+        owner=setup_accounts_fresh_db["Prosumer"],
+    )
+    fresh_db.session.add(site)
+    fresh_db.session.add(
+        GenericAsset(
+            name="Test charge point (chart sensors)",
+            generic_asset_type=charge_point_type,
+            parent_asset=site,
+            owner=setup_accounts_fresh_db["Prosumer"],
+        )
+    )
+    other_site = GenericAsset(
+        name="Another organisation's site (chart sensors)",
+        generic_asset_type=site_type,
+        owner=setup_accounts_fresh_db["Supplier"],
+    )
+    fresh_db.session.add(other_site)
+    fresh_db.session.flush()
+
+    units = {
+        "charge points power": "kW",
+        "building power": "kW",
+        "consumption price": "EUR/MWh",
+        "temperature": "°C",
+        "arrival": "s",
+        "departure": "s",
+        "plug in": "s",
+    }
+    sensors = {
+        name: Sensor(
+            name=name,
+            unit=unit,
+            event_resolution=timedelta(minutes=15),
+            generic_asset=site,
+        )
+        for name, unit in units.items()
+    }
+    other_price = Sensor(
+        name="other organisation's price",
+        unit="EUR/MWh",
+        event_resolution=timedelta(minutes=15),
+        generic_asset=other_site,
+    )
+    fresh_db.session.add_all([*sensors.values(), other_price])
+    fresh_db.session.flush()
+
+    site.sensors_to_show = [
+        {
+            "title": "Power flow by type",
+            "sensors": [
+                sensors["charge points power"].id,
+                sensors["building power"].id,
+            ],
+        },
+        {
+            "title": "Prices",
+            "sensors": [sensors["consumption price"].id, other_price.id],
+        },
+        {"title": "Weather", "sensors": [sensors["temperature"].id]},
+        {"title": "Departures", "sensors": [sensors["departure"].id]},
+        {
+            "title": "Charge Point sessions",
+            "sensors": [
+                sensors["arrival"].id,
+                sensors["departure"].id,
+                sensors["plug in"].id,
+            ],
+        },
+    ]
+
+    source = DataSource(name="test script", type="demo script")
+    fresh_db.session.add(source)
+    fresh_db.session.flush()
+    for sensor in [*sensors.values(), other_price]:
+        fresh_db.session.add(
+            TimedBelief(
+                sensor=sensor,
+                event_start=datetime(2015, 1, 1, tzinfo=pytz.utc),
+                event_value=1.0,
+                belief_horizon=timedelta(0),
+                source=source,
+            )
+        )
+    fresh_db.session.commit()
+    return sensors
+
+
+@pytest.fixture
+def plugin_asset_chart_type(app):
+    """An asset chart type registered after the app was created, as a plugin would register one.
+
+    It draws the default chart, and applies to assets with charge points, so the picker offers it on a site with charge points only.
+    The registry is restored afterwards.
+    """
+    from flexmeasures.data.models.charts.belief_charts import (
+        chart_for_multiple_sensors,
+    )
+    from flexmeasures.data.models.charts.chart_types import (
+        ASSET_CHART_TYPES,
+        LEGACY_ASSET_CHART_TYPE_NAMES,
+        AssetChartType,
+        default_layout,
+        has_charge_points,
+        register_asset_chart_type,
+    )
+
+    chart_type = register_asset_chart_type(
+        AssetChartType(
+            name="test-plugin-chart",
+            label="Test plugin chart",
+            description="the default chart, registered by a test plugin",
+            applies_to=has_charge_points,
+            layout=default_layout,
+            builder=chart_for_multiple_sensors,
+            legacy_name="test_plugin_chart",
+        )
+    )
+    try:
+        yield chart_type
+    finally:
+        ASSET_CHART_TYPES.pop(chart_type.name, None)
+        LEGACY_ASSET_CHART_TYPE_NAMES.pop(chart_type.legacy_name, None)
+
+
+@pytest.fixture
+def plugin_sensor_chart_type(app):
+    """A sensor chart type registered after the app was created, as a plugin would register one.
+
+    It draws a bar chart, and applies to sensors named "power" only, so the sensor page offers it on those sensors only.
+    The registry is restored afterwards.
+    """
+    from flexmeasures.data.models.charts.belief_charts import bar_chart
+    from flexmeasures.data.models.charts.chart_types import (
+        LEGACY_SENSOR_CHART_TYPE_NAMES,
+        SENSOR_CHART_TYPES,
+        SensorChartType,
+        register_sensor_chart_type,
+    )
+
+    chart_type = register_sensor_chart_type(
+        SensorChartType(
+            name="test-plugin-sensor-chart",
+            label="Test plugin sensor chart",
+            description="a bar chart, registered by a test plugin",
+            applies_to=lambda sensor: sensor.name == "power",
+            builder=bar_chart,
+            legacy_name="test_plugin_sensor_chart",
+        )
+    )
+    try:
+        yield chart_type
+    finally:
+        SENSOR_CHART_TYPES.pop(chart_type.name, None)
+        LEGACY_SENSOR_CHART_TYPE_NAMES.pop(chart_type.legacy_name, None)
+
+
+@pytest.fixture
+def fake_connector_admin(requests_mock):
+    """A fake connector daemon implementing the admin API contract, reachable through ``requests`` at its ``base_url``."""
+    from flexmeasures.tests.fake_connector_admin import FakeConnectorAdmin
+
+    return FakeConnectorAdmin(requests_mock)
+
+
+@pytest.fixture
+def connector_link_server(app, monkeypatch):
+    """The test app served on a free local port in a thread, with FLEXMEASURES_CONNECTOR_LINK_ORIGIN pointing at it, so a connector can check in, which it does often.
+
+    A thread rather than pytest-flask's live server (a process), so that both share the fake Redis and the database.
+    Data the server should see must be committed.
+    The API rate limiter is switched off: it is one object per process, and a test which creates an app of its own (test_job_utils) rebinds it to a real Redis,
+    on which the server's requests would then hang.
+    """
+    import threading
+
+    from werkzeug.serving import make_server
+
+    from flexmeasures.api.common.rate_limiting import limiter
+
+    monkeypatch.setattr(limiter, "enabled", False)
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    origin = f"http://127.0.0.1:{server.server_port}"
+    previous = app.config.get("FLEXMEASURES_CONNECTOR_LINK_ORIGIN")
+    app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = origin
+    monkeypatch.setitem(
+        app.config, "FLEXMEASURES_CONNECTOR_CHECK_IN_INTERVAL", timedelta(seconds=0.1)
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield origin
+    server.shutdown()
+    thread.join(5)
+    app.config["FLEXMEASURES_CONNECTOR_LINK_ORIGIN"] = previous

@@ -124,6 +124,8 @@ and changes only the fields you pass:
 
     $ flexmeasures edit plan --id 2 --trigger-rate-limit "120 per 5 minutes"
 
+A lowered rate limit applies to new requests immediately, whether it comes from a plan or from the server-wide settings.
+
 To have accounts on a plan fall back on the server-wide setting again, clear the field rather than setting it:
 
 .. code-block:: bash
@@ -157,11 +159,33 @@ Which plan an account is on decides what it may ask of the server, so only platf
 Quotas
 -------
 
-Plans also carry quotas (``max_users``, ``max_assets`` and ``max_clients``, the latter capping the number of client
-accounts a consultancy account may manage). These are not enforced yet, which is why ``flexmeasures show plans``
-leaves them out for now.
+Set quotas with ``flexmeasures add plan`` or ``flexmeasures edit plan``.
+Use ``--max-users`` for active users, ``--max-assets`` for assets including sub-assets, and ``--max-clients`` for client organisations.
+An unset quota is unlimited. To clear a quota, use ``--clear`` with its option name, for example ``--clear max-assets``.
+Deactivating a user frees a seat. Creating or reactivating an active user requires a free seat.
+New assets and client organisations are refused when their organisation has reached its quota.
+If an organisation has three assets and its quota drops to two, it keeps all three.
+It can add another asset once it owns fewer than two.
 
-.. note:: Changing an account's limit (by editing its plan, or moving it to another plan) orphans the counters it has in Redis,
+The API returns HTTP 422 when an operation exceeds a quota.
+Plugins and connectors that write through the ORM can get ``flexmeasures.data.services.plan_quotas.PlanQuotaExceeded`` when the session flushes.
+A worker job can catch this exception, roll back the transaction and report the quota error to the operator.
+
+Platform administrators are subject to quotas too. They can raise a quota or assign the organisation a plan with a higher limit.
+
+.. warning:: Assigning a more restrictive plan to an existing organisation, or lowering quotas on its current plan,
+             can leave its usage at or above the new limits.
+             Existing active users, assets (including sub-assets) and client links stay in place.
+             Adding or transferring assets or clients, and adding or reactivating users,
+             can then be refused until usage falls below the relevant limit or the plan changes.
+             The plan tooltip on the organisation's page shows its current usage against each quota.
+
+             Creating a plan does not assign it to any organisation.
+             Editing an existing plan applies its new limits immediately to **every** organisation on that plan.
+             Plan assignments through the organisation UI or API appear in its audit log.
+             Editing a shared plan records the changes in the audit log of each organisation on that plan.
+
+.. note:: Changing an organisation's rate limit (by editing its plan, or moving it to another plan) orphans the counters it has in Redis,
           because the limit's amount is part of their key (the old keys simply expire).
-          So the account may get a fresh budget for the remainder of the current window.
+          So the organisation may get a fresh budget for the remainder of the current window.
           Harmless, but worth knowing when you wonder why a plan change handed someone a clean slate.

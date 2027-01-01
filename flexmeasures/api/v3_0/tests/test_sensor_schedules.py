@@ -122,6 +122,51 @@ def test_trigger_schedule_with_invalid_flexmodel(
             )
 
 
+@pytest.mark.parametrize(
+    ["flex_model", "field", "err_msg"],
+    [
+        (
+            {
+                "operation-modes": [
+                    {
+                        "production-range": ["0 kW", "1 kW"],
+                        "charging-efficiency": "90%",
+                    }
+                ]
+            },
+            "charging-efficiency",
+            "together with a consumption-range",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_schedule_refuses_mode_efficiencies_it_cannot_use(
+    app,
+    add_battery_assets,
+    keep_scheduling_queue_empty,
+    flex_model,
+    field,
+    err_msg,
+    requesting_user,
+):
+    """A mode's charging efficiency needs a consumption range."""
+    sensor = add_battery_assets["Test battery"].sensors[0]
+    message = message_for_trigger_schedule()
+    message["flex-model"].update(flex_model)
+    with app.test_client() as client:
+        trigger_schedule_response = client.post(
+            url_for("SensorAPI:trigger_schedule", id=sensor.id),
+            json=message,
+        )
+    print("Server responded with:\n%s" % trigger_schedule_response.json)
+    assert trigger_schedule_response.status_code == 422
+    errors = str(trigger_schedule_response.json["message"]["json"])
+    assert field in errors
+    assert err_msg in errors
+
+
 @pytest.mark.parametrize("config", ["flex-model", "flex-context"])
 @pytest.mark.parametrize(
     "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
@@ -805,10 +850,13 @@ def test_get_schedule_custom_scheduler_fallback(
     )
 
     # Let a failing custom scheduler with a successful fallback scheduler handle this sensor.
-    charging_station.attributes["custom-scheduler"] = {
-        "module": "flexmeasures.data.tests.test_scheduling_jobs",
-        "class": "FailingScheduler2",
-    }
+    # Attributes may only name a registered scheduler.
+    from flexmeasures.data.tests.test_scheduling_jobs import FailingScheduler2
+
+    monkeypatch.setitem(
+        app.data_generators["scheduler"], "FailingScheduler2", FailingScheduler2
+    )
+    charging_station.attributes["custom-scheduler"] = "FailingScheduler2"
 
     message = {
         "start": start,

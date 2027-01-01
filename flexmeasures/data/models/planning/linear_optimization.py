@@ -14,10 +14,12 @@ from flexmeasures.data.models.planning import (
     FlowCommitment,
     StockCommitment,
 )
+from flexmeasures.data.models.planning.exceptions import SolverTimeLimitException
 from flexmeasures.data.models.planning.utils import (
     solver_output_kept_off_our_log_handlers,
 )
 from flexmeasures.data.models.planning.scheduling_problem import (  # noqa F401
+    PowerBand,
     aggregate_commodity_costs,
     aggregate_subcommitment_costs,
     convert_commitments_to_subcommitments,
@@ -25,6 +27,7 @@ from flexmeasures.data.models.planning.scheduling_problem import (  # noqa F401
     loss_coefficients,
     planned_power_per_device,
     prepare_scheduling_problem,
+    solve_under_commitment_big_ms,
     solver_options,
     validate_highs_options,
 )
@@ -131,7 +134,10 @@ def device_scheduler(  # noqa C901
     coupling_groups: dict[str, list[tuple[int, float]]] | None = None,
     balance_groups: dict[str, list[int]] | None = None,
     ems_constraint_groups: list[list[int]] | None = None,
-    device_power_bands: list[list[tuple[float, float]] | None] | None = None,
+    device_power_bands: (
+        list[list[PowerBand | tuple[float, float]] | None] | None
+    ) = None,
+    ems_constraint_shares: list[dict[int, float] | None] | None = None,
 ) -> tuple[list[pd.Series], float, SolverResults, ConcreteModel]:
     """This generic device scheduler is able to handle an EMS with multiple devices,
     with various types of constraints on the EMS level and on the device level,
@@ -151,6 +157,7 @@ def device_scheduler(  # noqa C901
                                     derivative down efficiency: conversion efficiency of flow out of a device (flow out : stock decrease)
                                     derivative up efficiency: conversion efficiency of flow into a device (stock increase : flow in)
                                     stock delta: predefined stock delta to apply to the storage device. Positive values cause an increase and negative values a decrease
+                                    stock delta breach price: price per MWh for leaving part of the stock delta unapplied (see below)
     :param ems_constraints:     EMS constraints are on an EMS level. Handled constraints (listed by column name):
                                     derivative max: maximum flow
                                     derivative min: minimum flow
@@ -161,6 +168,9 @@ def device_scheduler(  # noqa C901
     :param ems_constraint_groups: For each EMS constraint DataFrame, the list of device indices it applies to. When omitted,
                                 each EMS constraint is applied to the summed flow of all devices (legacy behaviour). A device
                                 may appear in more than one group.
+    :param ems_constraint_shares: For each EMS constraint DataFrame, the share of each device's flow that counts, by device index,
+                                such as ``{0: 1/3, 1: 1}`` for a three-phase and a single-phase device on one phase of a connection.
+                                A device left out counts in full, as does every device where the shares are None (the default).
     :param commitments:         Commitments are on an EMS level by default. Handled parameters (listed by column name):
                                     quantity:                   for example, 5.5
                                     downwards deviation price:  10.1
@@ -183,6 +193,9 @@ def device_scheduler(  # noqa C901
                                 one of its bands at every time step (see S2 operation modes); this introduces
                                 binary variables (one per device per band per time step). Use None (per device
                                 or for the whole argument) for devices without band restrictions.
+                                A band may also be a :class:`~flexmeasures.data.models.planning.scheduling_problem.PowerBand`,
+                                with an up and/or down efficiency that applies instead of the device's own while the device runs in that band.
+                                A device with such a band gets a power variable per band, direction and time step, too.
 
     :param balance_groups:      Flow-balance constraints for internal commodity nodes (e.g. a heat or steam network without a grid connection).
                                 Each entry maps a node name to a list of device indices whose commodity-side flows must balance at every time step:
@@ -193,6 +206,12 @@ def device_scheduler(  # noqa C901
                                 and do not enter this commodity-side balance.
                                 To add storage to a node, include a storage device in the group:
                                 its flow absorbs the imbalance, and its stock is bounded by its own device constraints.
+
+    Stock delta slack:          A device with a "stock delta breach price" may leave part of its stock delta unapplied, at that price per MWh left out.
+                                The slack moves the stock delta towards zero, but never past it,
+                                so it can leave forecast usage unserved or forecast gain unabsorbed, but it can never create energy.
+                                This keeps a stock delta that outruns what the device can deliver from making the problem infeasible.
+                                The slack per device and time step is returned in ``model.stock_delta_slack``, in the units of the stock delta.
 
     Potentially deprecated arguments:
     - commitment_quantities: amounts of flow specified in commitments (both previously ordered and newly requested)
@@ -262,6 +281,7 @@ def device_scheduler(  # noqa C901
         device_power_bands=device_power_bands,
         coupling_groups=coupling_groups,
         balance_groups=balance_groups,
+        ems_constraint_shares=ems_constraint_shares,
     )
 
     # Local aliases,
@@ -277,11 +297,13 @@ def device_scheduler(  # noqa C901
     device_group_lookup = problem.device_group_lookup
     convex_cost_curve = problem.convex_cost_curve
     merged_constituents = problem.merged_constituents
-    Md, Mc = problem.Md, problem.Mc
+    Md = problem.Md
     band_lookup = problem.band_lookup
+    converting_bands = problem.converting_bands
     _initial_stock_of = problem.initial_stock_of
     coupling_device_specs = problem.coupling_device_specs
     balance_group_specs = problem.balance_group_specs
+    stock_delta_slack_specs = problem.stock_delta_slack_specs
 
     # Add indices for devices (d), datetimes (j) and commitments (c)
     model.d = RangeSet(0, len(device_constraints) - 1, doc="Set of devices")
@@ -308,6 +330,21 @@ def device_scheduler(  # noqa C901
 
     model.cjg = Set(dimen=3, initialize=commitment_time_device_groups_init)
 
+    # The model below is built one value at a time, so look values up in arrays:
+    # reading a single value from a frame takes far longer, let alone filtering a frame to find it.
+    device_values = [
+        {column: df[column].to_numpy() for column in df.columns}
+        for df in device_constraints
+    ]
+    ems_values = [
+        {column: df[column].to_numpy() for column in df.columns}
+        for df in ems_constraints_list
+    ]
+    quantity_by_time_step = [
+        dict(zip(df["j"].tolist(), df["quantity"].tolist())) for df in commitments
+    ]
+    is_stock_commitment = [(df["class"] == StockCommitment).all() for df in commitments]
+
     # Add parameters
     def price_down_select(m, c):
         return deviation_price(commitments[c], "downwards deviation price")
@@ -316,15 +353,15 @@ def device_scheduler(  # noqa C901
         return deviation_price(commitments[c], "upwards deviation price")
 
     def commitment_quantity_select(m, c, j):
-        quantity = commitments[c][commitments[c]["j"] == j]["quantity"].values[0]
+        quantity = quantity_by_time_step[c][j]
         if np.isnan(quantity):
             return -infinity
         return quantity
 
     def device_max_select(m, d, j):
-        min_v = device_constraints[d]["min"].iloc[j]
-        max_v = device_constraints[d]["max"].iloc[j]
-        equal_v = device_constraints[d]["equals"].iloc[j]
+        min_v = device_values[d]["min"][j]
+        max_v = device_values[d]["max"][j]
+        equal_v = device_values[d]["equals"][j]
         if np.isnan(max_v) and np.isnan(equal_v):
             return infinity
         else:
@@ -335,9 +372,9 @@ def device_scheduler(  # noqa C901
             return np.nanmin([max_v, equal_v])
 
     def device_min_select(m, d, j):
-        min_v = device_constraints[d]["min"].iloc[j]
-        max_v = device_constraints[d]["max"].iloc[j]
-        equal_v = device_constraints[d]["equals"].iloc[j]
+        min_v = device_values[d]["min"][j]
+        max_v = device_values[d]["max"][j]
+        equal_v = device_values[d]["equals"][j]
         if np.isnan(min_v) and np.isnan(equal_v):
             return -infinity
         else:
@@ -348,30 +385,30 @@ def device_scheduler(  # noqa C901
             return np.nanmax([min_v, equal_v])
 
     def device_derivative_max_select(m, d, j):
-        max_v = device_constraints[d]["derivative max"].iloc[j]
-        equal_v = device_constraints[d]["derivative equals"].iloc[j]
+        max_v = device_values[d]["derivative max"][j]
+        equal_v = device_values[d]["derivative equals"][j]
         if np.isnan(max_v) and np.isnan(equal_v):
             return infinity
         else:
             return np.nanmin([max_v, equal_v])
 
     def device_derivative_min_select(m, d, j):
-        min_v = device_constraints[d]["derivative min"].iloc[j]
-        equal_v = device_constraints[d]["derivative equals"].iloc[j]
+        min_v = device_values[d]["derivative min"][j]
+        equal_v = device_values[d]["derivative equals"][j]
         if np.isnan(min_v) and np.isnan(equal_v):
             return -infinity
         else:
             return np.nanmax([min_v, equal_v])
 
     def ems_derivative_max_select(m, g, j):
-        v = ems_constraints_list[g]["derivative max"].iloc[j]
+        v = ems_values[g]["derivative max"][j]
         if np.isnan(v):
             return infinity
         else:
             return v
 
     def ems_derivative_min_select(m, g, j):
-        v = ems_constraints_list[g]["derivative min"].iloc[j]
+        v = ems_values[g]["derivative min"][j]
         if np.isnan(v):
             return -infinity
         else:
@@ -380,7 +417,7 @@ def device_scheduler(  # noqa C901
     def device_efficiency(m, d, j):
         """Assume perfect efficiency if no efficiency information is available."""
         try:
-            eff = device_constraints[d]["efficiency"].iloc[j]
+            eff = device_values[d]["efficiency"][j]
         except KeyError:
             return 1
         if np.isnan(eff):
@@ -390,7 +427,7 @@ def device_scheduler(  # noqa C901
     def device_derivative_down_efficiency(m, d, j):
         """Assume perfect efficiency if no efficiency information is available."""
         try:
-            eff = device_constraints[d]["derivative down efficiency"].iloc[j]
+            eff = device_values[d]["derivative down efficiency"][j]
         except KeyError:
             return 1
         if np.isnan(eff):
@@ -400,7 +437,7 @@ def device_scheduler(  # noqa C901
     def device_derivative_up_efficiency(m, d, j):
         """Assume perfect efficiency if no efficiency information is available."""
         try:
-            eff = device_constraints[d]["derivative up efficiency"].iloc[j]
+            eff = device_values[d]["derivative up efficiency"][j]
         except KeyError:
             return 1
         if np.isnan(eff):
@@ -408,7 +445,7 @@ def device_scheduler(  # noqa C901
         return eff
 
     def device_stock_delta(m, d, j):
-        return device_constraints[d]["stock delta"].iloc[j]
+        return device_values[d]["stock delta"][j]
 
     def grouped_commitment_equalities(m, c, j, g):
         """
@@ -433,10 +470,13 @@ def device_scheduler(  # noqa C901
             + m.commitment_upwards_deviation[c]
         )
 
-        if commitments[c]["class"].apply(lambda cl: cl == StockCommitment).all():
+        if is_stock_commitment[c]:
             center -= sum(_get_stock_change(m, d, j) for d in devices_in_group)
         else:
-            center -= sum(m.ems_power[d, j] for d in devices_in_group)
+            center -= sum(
+                problem.commitment_share(c, d) * m.ems_power[d, j]
+                for d in devices_in_group
+            )
 
         return (
             0 if "upwards deviation price" in commitments[c].columns else None,
@@ -475,6 +515,12 @@ def device_scheduler(  # noqa C901
     )
     model.stock_delta = Param(model.d, model.j, initialize=device_stock_delta)
 
+    # Devices whose stock delta may be left partly unapplied, at a price (see the docstring).
+    model.sd = Set(
+        initialize=sorted(stock_delta_slack_specs),
+        doc="Set of devices with a stock delta slack",
+    )
+
     # Add variables
     model.ems_power = Var(model.d, model.j, domain=Reals, initialize=0)
     model.device_power_down = Var(
@@ -503,12 +549,64 @@ def device_scheduler(  # noqa C901
     )
     model.commitment_sign = Var(model.c, domain=Binary, initialize=0)
 
+    def stock_delta_slack_bounds(m, d, j):
+        spec = stock_delta_slack_specs[d]
+        return spec.lower[j], spec.upper[j]
+
+    model.stock_delta_slack = Var(
+        model.sd, model.j, domain=Reals, bounds=stock_delta_slack_bounds, initialize=0
+    )
+
+    # Power per band and direction, for the devices whose bands convert at their own efficiency.
+    # A band gets a variable only for the direction(s) it can flow in.
+    model.dbu = Set(
+        dimen=2,
+        initialize=[
+            (d, b)
+            for d, bands in converting_bands.items()
+            for b, band in enumerate(bands)
+            if band.max > 0
+        ],
+        doc="Set of (device, band) pairs that can flow upwards at an efficiency of their own",
+    )
+    model.dbd = Set(
+        dimen=2,
+        initialize=[
+            (d, b)
+            for d, bands in converting_bands.items()
+            for b, band in enumerate(bands)
+            if band.min < 0
+        ],
+        doc="Set of (device, band) pairs that can flow downwards at an efficiency of their own",
+    )
+    model.band_power_up = Var(model.dbu, model.j, domain=NonNegativeReals, initialize=0)
+    model.band_power_down = Var(
+        model.dbd, model.j, domain=NonPositiveReals, initialize=0
+    )
+
+    def _converted_flow_at(m, d, j):
+        """Stock change of device d during time step j that comes from its own flow."""
+        if d in converting_bands:
+            return sum(
+                m.band_power_down[d, b, j] / float(band.down_efficiency[j])
+                for b, band in enumerate(converting_bands[d])
+                if band.min < 0
+            ) + sum(
+                m.band_power_up[d, b, j] * float(band.up_efficiency[j])
+                for b, band in enumerate(converting_bands[d])
+                if band.max > 0
+            )
+        return (
+            m.device_power_down[d, j] / m.device_derivative_down_efficiency[d, j]
+            + m.device_power_up[d, j] * m.device_derivative_up_efficiency[d, j]
+        )
+
     def _stock_change_at(m, g, j):
         """Stock change of stock group g during time step j (before losses)."""
         return sum(
-            m.device_power_down[dev, j] / m.device_derivative_down_efficiency[dev, j]
-            + m.device_power_up[dev, j] * m.device_derivative_up_efficiency[dev, j]
+            _converted_flow_at(m, dev, j)
             + m.stock_delta[dev, j]
+            + (m.stock_delta_slack[dev, j] if dev in stock_delta_slack_specs else 0)
             for dev in group_to_devices[g]
         )
 
@@ -590,17 +688,25 @@ def device_scheduler(  # noqa C901
             return Constraint.Skip
         return (
             m.ems_derivative_min[g, j],
-            sum(m.ems_power[d, j] for d in devices),
+            sum(
+                share * m.ems_power[d, j]
+                for d, share in zip(devices, problem.ems_shares(g))
+            ),
             m.ems_derivative_max[g, j],
         )
 
     def commitment_up_derivative_sign(m, c):
         """Up deviation active only if sign points up."""
-        return m.commitment_upwards_deviation[c] <= Mc * m.commitment_sign[c]
+        return (
+            m.commitment_upwards_deviation[c]
+            <= m.commitment_big_m[c] * m.commitment_sign[c]
+        )
 
     def commitment_down_derivative_sign(m, c):
         """Down deviation active only if sign points down."""
-        return -m.commitment_downwards_deviation[c] <= Mc * (1 - m.commitment_sign[c])
+        return -m.commitment_downwards_deviation[c] <= m.commitment_big_m[c] * (
+            1 - m.commitment_sign[c]
+        )
 
     def ems_flow_commitment_equalities(m, c, j):
         """Couple EMS flow commitments to device flows, optionally filtered by commodity."""
@@ -668,6 +774,11 @@ def device_scheduler(  # noqa C901
     )
     model.ems_power_bounds = Constraint(model.eg, model.j, rule=ems_derivative_bounds)
     if not convex_cost_curve:
+        # Mc, per commitment: derived from the model's own bounds (see SchedulingProblem.Mc).
+        # Mutable, so that the model can be solved again under the loose Mc (see solve_under_commitment_big_ms).
+        model.commitment_big_m = Param(
+            model.c, initialize=dict(enumerate(problem.Mc.tolist())), mutable=True
+        )
         model.commitment_up_derivative_sign_con = Constraint(
             model.c, rule=commitment_up_derivative_sign
         )
@@ -769,12 +880,79 @@ def device_scheduler(  # noqa C901
             for b in range(len(band_lookup[d]))
         )
 
+    # The device-level bounds follow from the bounds per band, for devices with power variables per band.
+    model.bd_shared = Set(
+        initialize=sorted(set(band_lookup) - set(converting_bands)),
+        doc="Set of devices whose power bands all convert at the device's own efficiency",
+    )
     model.device_band_choice = Constraint(model.bd, model.j, rule=device_band_choice)
     model.device_band_power_lower = Constraint(
-        model.bd, model.j, rule=device_band_power_lower
+        model.bd_shared, model.j, rule=device_band_power_lower
     )
     model.device_band_power_upper = Constraint(
-        model.bd, model.j, rule=device_band_power_upper
+        model.bd_shared, model.j, rule=device_band_power_upper
+    )
+
+    # Power per band: zero unless the device runs in the band, and then within the band.
+    # A band through zero needs no lower limit on either direction;
+    # the device's sign constraints keep it from flowing in both directions at once.
+    def band_power_up_lower(m, d, b, j):
+        lowest = converting_bands[d][b].min
+        if lowest <= 0:
+            return Constraint.Skip
+        return m.band_power_up[d, b, j] >= lowest * m.device_band[d, b, j]
+
+    def band_power_up_upper(m, d, b, j):
+        return (
+            m.band_power_up[d, b, j]
+            <= converting_bands[d][b].max * m.device_band[d, b, j]
+        )
+
+    def band_power_down_lower(m, d, b, j):
+        return (
+            m.band_power_down[d, b, j]
+            >= converting_bands[d][b].min * m.device_band[d, b, j]
+        )
+
+    def band_power_down_upper(m, d, b, j):
+        highest = converting_bands[d][b].max
+        if highest >= 0:
+            return Constraint.Skip
+        return m.band_power_down[d, b, j] <= highest * m.device_band[d, b, j]
+
+    def band_power_up_sum(m, d, j):
+        """The upwards power of a device is that of the band it runs in."""
+        return m.device_power_up[d, j] == sum(
+            m.band_power_up[d, b, j]
+            for b, band in enumerate(converting_bands[d])
+            if band.max > 0
+        )
+
+    def band_power_down_sum(m, d, j):
+        """The downwards power of a device is that of the band it runs in."""
+        return m.device_power_down[d, j] == sum(
+            m.band_power_down[d, b, j]
+            for b, band in enumerate(converting_bands[d])
+            if band.min < 0
+        )
+
+    model.bd_converting = Set(
+        initialize=sorted(converting_bands),
+        doc="Set of devices with a power band that converts at an efficiency of its own",
+    )
+    model.band_power_up_lower = Constraint(model.dbu, model.j, rule=band_power_up_lower)
+    model.band_power_up_upper = Constraint(model.dbu, model.j, rule=band_power_up_upper)
+    model.band_power_down_lower = Constraint(
+        model.dbd, model.j, rule=band_power_down_lower
+    )
+    model.band_power_down_upper = Constraint(
+        model.dbd, model.j, rule=band_power_down_upper
+    )
+    model.band_power_up_sum = Constraint(
+        model.bd_converting, model.j, rule=band_power_up_sum
+    )
+    model.band_power_down_sum = Constraint(
+        model.bd_converting, model.j, rule=band_power_down_sum
     )
 
     # Add objective
@@ -787,6 +965,9 @@ def device_scheduler(  # noqa C901
         }
         for c in m.c:
             costs += m.commitment_costs[c]
+        for d in m.sd:
+            cost = stock_delta_slack_specs[d].cost
+            costs += sum(cost[j] * m.stock_delta_slack[d, j] for j in m.j)
         return costs
 
     model.costs = Objective(rule=cost_function, sense=minimize)
@@ -809,13 +990,37 @@ def device_scheduler(  # noqa C901
     for option_name, option_value in solver_options(solver_name).items():
         solver.options[option_name] = option_value
 
-    # load_solutions=False to avoid a RuntimeError exception in appsi solvers when solving an infeasible problem.
-    with solver_output_kept_off_our_log_handlers(solver):
-        results = solver.solve(model, load_solutions=False)
+    def solve(Mc):
+        """Solve the model under these commitment big-Ms (see solve_under_commitment_big_ms)."""
+        if Mc is not None:
+            for c in model.c:
+                model.commitment_big_m[c] = float(Mc[c])
 
-    # load the results only if a feasible solution has been found
-    if len(results.solution) > 0:
-        model.solutions.load_from(results)
+        # A second solve (under the loose Mc) gets only what is left of the job's time, too (see solver_time_limit).
+        time_limit = solver_options(solver_name).get("time_limit")
+        if time_limit is not None:
+            solver.options["time_limit"] = time_limit
+
+        # load_solutions=False to avoid a RuntimeError exception in appsi solvers when solving an infeasible problem.
+        with solver_output_kept_off_our_log_handlers(solver):
+            results = solver.solve(model, load_solutions=False)
+
+        # Load the results only if a feasible solution has been found.
+        if len(results.solution) > 0:
+            model.solutions.load_from(results)
+        elif str(results.solver.termination_condition) == "maxTimeLimit":
+            raise SolverTimeLimitException(
+                f"{solver_name} reached its time limit before it found any feasible schedule."
+            )
+
+        return (
+            results.solver.termination_condition,
+            [value(model.commitment_upwards_deviation[c]) for c in model.c],
+            [value(model.commitment_downwards_deviation[c]) for c in model.c],
+            results,
+        )
+
+    results = solve_under_commitment_big_ms(problem, solve)[-1]
 
     planned_costs = value(model.costs)
     subcommitment_costs = {g: value(cost) for g, cost in model.commitment_costs.items()}

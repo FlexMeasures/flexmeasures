@@ -5,6 +5,7 @@ Logic around scheduling (jobs)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 import os
 import sys
 import importlib.util
@@ -12,19 +13,20 @@ from importlib.abc import Loader
 from typing import Callable, Type
 import inspect
 from copy import deepcopy
-from traceback import print_tb
+from traceback import StackSummary, print_tb
+from types import TracebackType
 
 
 import click
 from flask import current_app
-from isodate import duration_isoformat
 from marshmallow import ValidationError
 from rq import get_current_job, Callback
-from rq.exceptions import InvalidJobOperation
-from rq.job import Job
+from rq.exceptions import InvalidJobOperation, NoSuchJobError
+from rq.job import Job, JobStatus
 import timely_beliefs as tb
 import pandas as pd
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from flexmeasures.data import db
 from flexmeasures.data.models.planning import Scheduler, SchedulerOutputType
@@ -33,11 +35,22 @@ from flexmeasures.data.models.planning.storage import (
     SCHEDULING_RESULT_KEY,
 )
 from flexmeasures.data.models.planning.devices import INFLEXIBLE_DEVICE_KEYS
-from flexmeasures.data.models.planning.exceptions import InfeasibleProblemException
+from flexmeasures.data.models.planning.exceptions import (
+    InfeasibleProblemException,
+    UpstreamSchedulingFailure,
+)
 from flexmeasures.data.models.planning.process import ProcessScheduler
 from flexmeasures.data.services.scheduling_result import SchedulingJobResult
-from flexmeasures.data.services.automations import record_outcome_on_automation_run
-from flexmeasures.data.models.time_series import Sensor, TimedBelief
+from flexmeasures.data.services.forecast_refresh import (
+    FORECAST_REFRESH_KEY,
+    let_scheduler_read_nowcasts,
+    settle_nowcasts,
+)
+from flexmeasures.data.services.automations import (
+    record_automation_job_failed_without_running,
+    record_outcome_on_automation_run,
+)
+from flexmeasures.data.models.time_series import Sensor
 from flexmeasures.data.models.generic_assets import GenericAsset as Asset
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.schemas.scheduling import MultiSensorFlexModelSchema
@@ -47,14 +60,38 @@ from flexmeasures.data.services.generator_results import (
     outputs_of_job_result,
     save_generator_results,
 )
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import (
+    duration_isoformat,
+    server_now,
+    to_scheduling_resolution,
+)
 from flexmeasures.data.services.utils import (
+    failed_job_reason,
     job_cache,
     get_asset_or_sensor_ref,
     get_asset_or_sensor_from_ref,
     get_scheduler_instance,
     store_job_exception,
 )
+
+
+def _member_references(members: list, shares: list[float]) -> list[dict]:
+    """Reference the members of a group by their power sensors, each with the share of its power that counts towards the group.
+
+    A member that counts in full comes without a share, so a client that knows no shares reads it as before.
+    A member without a power sensor is left out.
+    """
+    return [
+        {"sensor": sensor.id, **({"share": float(share)} if share != 1 else {})}
+        for sensor, share in zip(members, shares)
+        if sensor is not None
+    ]
+
+
+def _group_reference(label: str) -> dict:
+    """A group's label, such as ``"asset:8"``, as the flex-model's ``group`` field references it: ``{"asset": 8}``."""
+    kind, _, group_id = label.partition(":")
+    return {kind: int(group_id)} if group_id.isdigit() else {kind: group_id}
 
 
 def load_custom_scheduler(scheduler_specs: dict | str) -> type:
@@ -142,79 +179,221 @@ def success_callback(job, connection, result, *args, **kwargs):
         queue.deferred_job_registry.requeue(dependent_job_ids)
 
 
+# Meta flag marking a job that should still run when a job it depends on failed,
+# so it can report on that failure.
+# We deliberately do not use RQ's Dependency(allow_failure=True) for this.
+# RQ enqueues such a job the moment its dependency fails,
+# which would let a wrap-up job run while the failed subjob's fallback job is still pending,
+# and report the chain as failed just before the fallback schedules the device after all.
+RUNS_ON_CHAIN_FAILURE = "runs_on_chain_failure"
+
+
+def _describe_scheduled_device(asset_or_sensor_ref: dict | None) -> str:
+    """Describe the device that a scheduling job was scheduling, for use in a failure message.
+
+    Naming the device costs a database look-up, which is not something we can count on while handling a failure:
+    a job that failed on a database error leaves the session needing a rollback, and every query on it raises.
+    We therefore fall back to naming the device by its bare reference, so that a failure is still reported.
+
+    :param asset_or_sensor_ref: Serialized reference to an Asset or Sensor, as stored in a job's meta data.
+    """
+    if not asset_or_sensor_ref:
+        return "an unknown device"
+    kind = asset_or_sensor_ref["class"].lower()
+    try:
+        asset_or_sensor = get_asset_or_sensor_from_ref(asset_or_sensor_ref)
+    except SQLAlchemyError as e:
+        current_app.logger.warning(
+            f"Could not look up {kind} {asset_or_sensor_ref['id']} to name it in a scheduling failure message: {e}"
+        )
+        return f"{kind} {asset_or_sensor_ref['id']}"
+    if asset_or_sensor is None:
+        return f"{kind} {asset_or_sensor_ref['id']}"
+    if isinstance(asset_or_sensor, Sensor):
+        return f"{kind} {asset_or_sensor.id} ({asset_or_sensor.generic_asset.name} - {asset_or_sensor.name})"
+    return f"{kind} {asset_or_sensor.id} ({asset_or_sensor.name})"
+
+
 def trigger_optional_fallback(job, connection, type, value, traceback):
-    """Create a fallback schedule job when the error is of type InfeasibleProblemException"""
+    """Handle a failed scheduling job.
+
+    A fallback schedule job is created when the error is of type InfeasibleProblemException,
+    and the scheduler that failed defines a fallback scheduler.
+
+    Schedulers are not required to define a fallback, though. Without one, the failure is cascaded to the jobs that depend on the failed job,
+    so that a client polling one of them reaches a terminal state with a reason, rather than waiting on a job that stays deferred forever.
+    One such job is the wrap-up job of a sequential schedule, whose id is what the trigger endpoint returns.
+    """
 
     store_job_exception(job, type, value)
 
-    if type is InfeasibleProblemException:
-        asset_or_sensor = get_asset_or_sensor_from_ref(job.meta.get("asset_or_sensor"))
+    if type is InfeasibleProblemException and _trigger_fallback_job(job):
+        return
 
-        scheduler_kwargs = job.meta["scheduler_kwargs"]
-
-        # Deserialize start, end, resolution and belief_time
-        # Workaround for https://github.com/Parallels/rq-dashboard/issues/510
-        timezone = "UTC"
-        if hasattr(asset_or_sensor, "timezone"):
-            timezone = asset_or_sensor.timezone
-        scheduler_kwargs["start"] = pd.Timestamp(scheduler_kwargs["start"]).tz_convert(
-            timezone
-        )
-        scheduler_kwargs["end"] = pd.Timestamp(scheduler_kwargs["end"]).tz_convert(
-            timezone
-        )
-        if isinstance(scheduler_kwargs.get("belief_time"), str):
-            scheduler_kwargs["belief_time"] = pd.Timestamp(
-                scheduler_kwargs["belief_time"]
-            ).tz_convert(timezone)
-        if isinstance(scheduler_kwargs.get("resolution"), str):
-            scheduler_kwargs["resolution"] = pd.Timedelta(
-                scheduler_kwargs["resolution"]
+    # A failing fallback job leaves the dependents of the original job deferred, so cascade from that job instead.
+    job_with_dependents = job
+    original_job_id = job.meta.get("original_job_id")
+    if original_job_id is not None:
+        try:
+            job_with_dependents = Job.fetch(original_job_id, connection=connection)
+        except NoSuchJobError:
+            current_app.logger.error(
+                f"Original job with ID={original_job_id} (fallback Job ID={job.id}) not found, so its dependents cannot be failed."
             )
+            return
 
-        if ("scheduler_specs" in job.kwargs) and (
-            job.kwargs["scheduler_specs"] is not None
+    if not job_with_dependents.dependent_ids:
+        return
+    device = _describe_scheduled_device(job.meta.get("asset_or_sensor"))
+    _cascade_failure_to_dependents(
+        job_with_dependents,
+        connection,
+        reason=f"Scheduling {device} failed with {type.__name__}: {value}, so this schedule could not be computed either.",
+    )
+
+
+def _trigger_fallback_job(job) -> bool:
+    """Create and enqueue a fallback schedule job for a failed scheduling job, if its scheduler defines a fallback.
+
+    :param job: The failed scheduling job.
+    :returns:   True if a fallback job was created, and False if the scheduler has no fallback.
+    """
+    asset_or_sensor = get_asset_or_sensor_from_ref(job.meta.get("asset_or_sensor"))
+
+    scheduler_kwargs = job.meta["scheduler_kwargs"]
+
+    # Deserialize start, end, resolution and belief_time
+    # Workaround for https://github.com/Parallels/rq-dashboard/issues/510
+    timezone = "UTC"
+    if hasattr(asset_or_sensor, "timezone"):
+        timezone = asset_or_sensor.timezone
+    scheduler_kwargs["start"] = pd.Timestamp(scheduler_kwargs["start"]).tz_convert(
+        timezone
+    )
+    scheduler_kwargs["end"] = pd.Timestamp(scheduler_kwargs["end"]).tz_convert(timezone)
+    if isinstance(scheduler_kwargs.get("belief_time"), str):
+        scheduler_kwargs["belief_time"] = pd.Timestamp(
+            scheduler_kwargs["belief_time"]
+        ).tz_convert(timezone)
+    if isinstance(scheduler_kwargs.get("resolution"), str):
+        scheduler_kwargs["resolution"] = pd.Timedelta(scheduler_kwargs["resolution"])
+
+    if ("scheduler_specs" in job.kwargs) and (
+        job.kwargs["scheduler_specs"] is not None
+    ):
+        scheduler_class: Type[Scheduler] = load_custom_scheduler(
+            job.kwargs["scheduler_specs"]
+        )
+    else:
+        scheduler_class: Type[Scheduler] = find_scheduler_class(asset_or_sensor)
+
+    # Only schedule a fallback schedule job if the original job has a fallback mechanism
+    if scheduler_class.fallback_scheduler_class is None:
+        return False
+
+    scheduler_class = scheduler_class.fallback_scheduler_class
+    scheduler_specs = {
+        "class": scheduler_class.__name__,
+        "module": inspect.getmodule(scheduler_class).__name__,
+    }
+
+    fallback_job = create_scheduling_job(
+        asset_or_sensor,
+        force_new_job_creation=True,
+        enqueue=False,
+        scheduler_specs=scheduler_specs,
+        success_callback=Callback(success_callback),
+        trigger=job.meta.get("trigger"),
+        **scheduler_kwargs,
+    )
+
+    # keep track of the id of the original (non-fallback) job
+    fallback_job.meta["original_job_id"] = job.meta.get("original_job_id", job.id)
+    fallback_job.save_meta()
+
+    job.meta["fallback_job_id"] = fallback_job.id
+    job.save_meta()
+    current_app.queues["scheduling"].enqueue_job(fallback_job)
+    asset_or_sensor_ref = get_asset_or_sensor_ref(asset_or_sensor)
+    current_app.job_map.add(
+        asset_or_sensor_ref["id"],
+        fallback_job.id,
+        queue="scheduling",
+        asset_or_sensor_type=asset_or_sensor_ref["class"].lower(),
+    )
+    return True
+
+
+def _cascade_failure_to_dependents(job: Job, connection, reason: str) -> None:
+    """Put the jobs that depend on a failed scheduling job into a terminal state, too.
+
+    RQ only enqueues the dependents of a job that succeeded, so a failed job without a fallback would otherwise leave its dependents deferred forever,
+    which leaves a client polling such a job (in particular the wrap-up job of a sequential schedule) without a terminal state or a reason.
+
+    Jobs marked with RUNS_ON_CHAIN_FAILURE are queued rather than failed, so they can run and report on the failure.
+
+    :param job:         The failed job whose dependents should be dealt with.
+    :param connection:  Redis connection.
+    :param reason:      Why the schedule could not be computed, naming the device that failed to be scheduled.
+    """
+    queue = current_app.queues["scheduling"]
+    dependent_ids = list(job.dependent_ids)
+    if not dependent_ids:
+        return
+    jobs_that_report_on_the_failure = []
+    for dependent in Job.fetch_many(dependent_ids, connection=connection):
+        if dependent is None:
+            continue
+        if dependent.get_status(refresh=True) != JobStatus.DEFERRED:
+            continue
+        if dependent.allow_dependency_failures:
+            continue  # RQ enqueues a job that tolerates a failing dependency by itself
+        if dependent.meta.get(RUNS_ON_CHAIN_FAILURE):
+            jobs_that_report_on_the_failure.append(dependent)
+            continue
+        _fail_deferred_job(dependent, reason)
+        _cascade_failure_to_dependents(dependent, connection, reason)
+
+    # Only once the rest of the chain has reached a terminal state, let the reporting jobs run,
+    # so that they see every subjob they report on in its final state.
+    for dependent in jobs_that_report_on_the_failure:
+        queue.deferred_job_registry.requeue(dependent.id)
+
+
+def _fail_deferred_job(job: Job, reason: str) -> None:
+    """Move a deferred job that will never run to a terminal failed state, recording why.
+
+    :param job:     The deferred job.
+    :param reason:  Why the schedule could not be computed, naming the device that failed to be scheduled.
+    """
+    queue = current_app.queues["scheduling"]
+    store_job_exception(
+        job, UpstreamSchedulingFailure, UpstreamSchedulingFailure(reason)
+    )
+    job.set_status(JobStatus.FAILED)
+    queue.deferred_job_registry.remove(job)
+    queue.failed_job_registry.add(job, ttl=job.failure_ttl, exc_string=reason)
+    record_automation_job_failed_without_running(
+        job, UpstreamSchedulingFailure.__name__, reason
+    )
+
+
+def _refuse_to_schedule_per_month(
+    asset_or_sensor: Asset | Sensor, flex_model: dict | list[dict] | None
+):
+    """Refuse to save a schedule on a sensor that records per calendar month or year.
+
+    A schedule usually covers a few days, whose average would be recorded as that of the whole month.
+    """
+    device_models = flex_model if isinstance(flex_model, list) else [flex_model or {}]
+    for sensor in [asset_or_sensor, *(model.get("sensor") for model in device_models)]:
+        if (
+            isinstance(sensor, Sensor)
+            and isinstance(sensor.event_resolution, tb.NominalDuration)
+            and sensor.event_resolution.months
         ):
-            scheduler_class: Type[Scheduler] = load_custom_scheduler(
-                job.kwargs["scheduler_specs"]
-            )
-        else:
-            scheduler_class: Type[Scheduler] = find_scheduler_class(asset_or_sensor)
-
-        # only schedule a fallback schedule job if the original job has a fallback
-        # mechanism
-        if scheduler_class.fallback_scheduler_class is not None:
-            scheduler_class = scheduler_class.fallback_scheduler_class
-            scheduler_specs = {
-                "class": scheduler_class.__name__,
-                "module": inspect.getmodule(scheduler_class).__name__,
-            }
-
-            fallback_job = create_scheduling_job(
-                asset_or_sensor,
-                force_new_job_creation=True,
-                enqueue=False,
-                scheduler_specs=scheduler_specs,
-                success_callback=Callback(success_callback),
-                trigger=job.meta.get("trigger"),
-                **scheduler_kwargs,
-            )
-
-            # keep track of the id of the original (non-fallback) job
-            fallback_job.meta["original_job_id"] = job.meta.get(
-                "original_job_id", job.id
-            )
-            fallback_job.save_meta()
-
-            job.meta["fallback_job_id"] = fallback_job.id
-            job.save_meta()
-            current_app.queues["scheduling"].enqueue_job(fallback_job)
-            asset_or_sensor_ref = get_asset_or_sensor_ref(asset_or_sensor)
-            current_app.job_map.add(
-                asset_or_sensor_ref["id"],
-                fallback_job.id,
-                queue="scheduling",
-                asset_or_sensor_type=asset_or_sensor_ref["class"].lower(),
+            raise ValueError(
+                f"Scheduling is not supported for sensors that record values per calendar month or year, such as sensor {sensor.id} with a resolution of {sensor.event_resolution}."
             )
 
 
@@ -284,6 +463,7 @@ def create_scheduling_job(
     scheduler_kwargs["flex_context"] = scheduler.flex_context
     scheduler_kwargs["flex_model"] = scheduler.flex_model
     scheduler.deserialize_config()
+    _refuse_to_schedule_per_month(asset_or_sensor, scheduler.flex_model)
 
     # Set consumption_is_positive on output sensors now (at trigger time) so that any
     # attribute conflict raises an error immediately, before the job is enqueued.
@@ -336,7 +516,7 @@ def create_scheduling_job(
 
     if job.meta["scheduler_kwargs"].get("resolution") is not None:
         job.meta["scheduler_kwargs"]["resolution"] = duration_isoformat(
-            job.meta["scheduler_kwargs"]["resolution"]
+            to_scheduling_resolution(job.meta["scheduler_kwargs"]["resolution"])
         )
 
     job.save_meta()
@@ -362,11 +542,139 @@ def create_scheduling_job(
 
 @record_outcome_on_automation_run
 def cb_done_sequential_scheduling_job(jobs_ids: list[str]):
-    """
+    """Wrap up a chain of sequential scheduling (sub)jobs.
+
+    This job also runs when one of the subjobs failed without being rescued by a fallback (see RUNS_ON_CHAIN_FAILURE),
+    in which case it fails, too, naming the devices that could not be scheduled.
+    Its id is what the trigger endpoint hands to the client, so this is what gives that client a terminal state and a reason.
+
     TODO: maybe check if any of the subjobs used a fallback scheduler or accrued a relaxation penalty.
+
+    :param jobs_ids:                    Ids of the scheduling subjobs in the chain.
+    :raises UpstreamSchedulingFailure:  When any of the subjobs did not produce a schedule.
     """
-    current_app.logger.info("Sequential scheduling job finished its chain of subjobs.")
-    # jobs = [Job.fetch(job_id) for job_id in jobs_ids]
+    connection = current_app.queues["scheduling"].connection
+    failed_devices, skipped_devices, succeeded_job_ids = [], [], []
+    for job_id in jobs_ids:
+        if _scheduling_job_succeeded(job_id, connection):
+            succeeded_job_ids.append(job_id)
+            continue
+        try:
+            job = Job.fetch(job_id, connection=connection)
+        except NoSuchJobError:
+            failed_devices.append(
+                f"an unknown device (scheduling job {job_id} is no longer available)"
+            )
+            continue
+        device = _describe_scheduled_device(job.meta.get("asset_or_sensor"))
+        if _failed_upstream(job):
+            # This device was never scheduled, because a device earlier in the chain failed.
+            skipped_devices.append(device)
+        else:
+            reason = failed_job_reason(job) or f"job status is {job.get_status()}"
+            failed_devices.append(f"{device}: {reason}")
+
+    if not failed_devices and not skipped_devices:
+        current_app.logger.info(
+            "Sequential scheduling job finished its chain of subjobs."
+        )
+        # The first subjob is the one that refreshed any forecasts, so pass on what it said about them.
+        forecast_refresh = [
+            entry
+            for job_id in succeeded_job_ids
+            for entry in Job.fetch(job_id, connection=connection).meta.get(
+                FORECAST_REFRESH_KEY, []
+            )
+        ]
+        return {FORECAST_REFRESH_KEY: forecast_refresh} if forecast_refresh else None
+
+    complaints = []
+    if failed_devices:
+        complaints.append(
+            f"Sequential scheduling failed for {'; '.join(failed_devices)}."
+        )
+    if skipped_devices:
+        complaints.append(
+            f"As a result, no schedule was computed for {', '.join(skipped_devices)}."
+        )
+    # Tell the client which schedules it can use all the same
+    scheduled_devices = [
+        _describe_scheduled_device(
+            Job.fetch(job_id, connection=connection).meta.get("asset_or_sensor")
+        )
+        for job_id in succeeded_job_ids
+    ]
+    if scheduled_devices:
+        complaints.append(
+            f"Schedules were computed for {', '.join(scheduled_devices)}."
+        )
+    raise UpstreamSchedulingFailure(" ".join(complaints))
+
+
+def _failed_upstream(job: Job) -> bool:
+    """Tell whether a scheduling job was failed without running, because a job earlier in its chain failed (see `_fail_deferred_job`).
+
+    The failure is recognised by the type in its summary (see `store_job_exception`), as a job's meta holds no exception objects.
+    """
+    exception = job.meta.get("exception")
+    return (
+        isinstance(exception, dict)
+        and exception.get("type") == UpstreamSchedulingFailure.__name__
+    )
+
+
+def is_sequential_wrap_up_job(job: Job) -> bool:
+    """Tell whether a job wraps up a sequential schedule's chain of device jobs (see create_sequential_scheduling_job)."""
+    return job.func_name.endswith(cb_done_sequential_scheduling_job.__name__)
+
+
+def find_sequential_subjob(wrap_up_job: Job, sensor: Sensor) -> Job | None:
+    """Find the job in a sequential schedule's chain that computed the schedule for the given sensor.
+
+    That is the job of the device with this sensor, or else of the device whose flex-model refers to it (for instance, as its state-of-charge sensor).
+    Otherwise, it is the chain's first job that is still available:
+    all device jobs of one request record their schedules under one data source and share the schedule's start (see create_sequential_scheduling_job).
+    A fallback job records its schedule under a data source of its own, though, so the device's own job is to be preferred.
+
+    :param wrap_up_job: The job wrapping up the chain, whose only argument is the list of its device jobs' ids.
+    :param sensor:      The sensor whose schedule is asked for.
+    :returns:           The device job, or None if none of the chain's jobs is still available.
+    """
+    subjob_ids = wrap_up_job.args[0] if wrap_up_job.args else []
+    subjobs = [
+        subjob
+        for subjob in Job.fetch_many(subjob_ids, connection=wrap_up_job.connection)
+        if subjob is not None
+    ]
+    sensor_ref = get_asset_or_sensor_ref(sensor)
+    for subjob in subjobs:
+        if subjob.meta.get("asset_or_sensor") == sensor_ref:
+            return subjob
+    for subjob in subjobs:
+        if any(
+            isinstance(value, dict) and value.get("sensor") == sensor.id
+            for value in (subjob.kwargs.get("flex_model") or {}).values()
+        ):
+            return subjob
+    return subjobs[0] if subjobs else None
+
+
+def _scheduling_job_succeeded(job_id: str, connection) -> bool:
+    """Tell whether a scheduling job produced a schedule, either by itself or through its fallback job.
+
+    :param job_id:      Id of the scheduling job.
+    :param connection:  Redis connection.
+    """
+    try:
+        job = Job.fetch(job_id, connection=connection)
+    except NoSuchJobError:
+        return False
+    if job.get_status(refresh=True) == JobStatus.FINISHED:
+        return True
+    fallback_job_id = job.meta.get("fallback_job_id")
+    if fallback_job_id is None:
+        return False
+    return _scheduling_job_succeeded(fallback_job_id, connection)
 
 
 def _add_inflexible_devices(flex_context: dict, sensors: list[Sensor]) -> None:
@@ -539,7 +847,9 @@ def create_sequential_scheduling_job(
             current_scheduler_kwargs["flex_context"], previous_sensors
         )
         if "resolution" not in current_scheduler_kwargs:
-            current_scheduler_kwargs["resolution"] = sensor.event_resolution
+            current_scheduler_kwargs["resolution"] = to_scheduling_resolution(
+                sensor.event_resolution
+            )
         current_scheduler_kwargs["asset_or_sensor"] = sensor
 
         job = create_scheduling_job(
@@ -587,6 +897,9 @@ def create_sequential_scheduling_job(
         connection=current_app.queues["scheduling"].connection,
     )
     job.meta["asset_or_sensor"] = get_asset_or_sensor_ref(asset)
+    # This job should also run when a subjob failed (see _cascade_failure_to_dependents),
+    # so it can report which devices could not be scheduled, instead of staying deferred forever.
+    job.meta[RUNS_ON_CHAIN_FAILURE] = True
     if trigger:
         job.meta["trigger"] = trigger
     job.save_meta()
@@ -982,13 +1295,19 @@ def make_schedule(  # noqa: C901
     In that case, it will probably run on a different FlexMeasures node than where the job is created.
     In any case, this function expects flex_model and flex_context to not have been deserialized yet.
 
+    If the job depends on a nowcast job (see `queue_nowcast_job`), the schedule reads the nowcasts it recorded,
+    and the dict reports on each of its sensors under ``forecast-refresh``.
+
     This is what this function does:
+    - Settle the nowcasts the job waited for, if any
     - Find out which scheduler should be used & compute the schedule
     - Turn scheduled values into beliefs
     - Save the beliefs to the database, unless dry_run is False
     """
     # https://docs.sqlalchemy.org/en/13/faq/connections.html#how-do-i-use-engines-connections-sessions-with-python-multiprocessing-or-os-fork
     db.engine.dispose()
+
+    resolution = to_scheduling_resolution(resolution)
 
     if sensor_id is not None:
         current_app.logger.warning(
@@ -1034,6 +1353,14 @@ def make_schedule(  # noqa: C901
 
     if flex_config_has_been_deserialized:
         scheduler.config_deserialized = True
+
+    # A job that waited for nowcasts says how they went, and has the scheduler read them.
+    forecast_refresh, nowcast_sources = settle_nowcasts(rq_job)
+    if nowcast_sources and not let_scheduler_read_nowcasts(scheduler, nowcast_sources):
+        current_app.logger.warning(
+            f"{scheduler_class.__name__} lists no inflexible devices to point at the nowcasts,"
+            " so it reads them only where no source filter hides them."
+        )
 
     # we get the default scheduler info in case it fails in the compute step
     if rq_job:
@@ -1104,6 +1431,7 @@ def make_schedule(  # noqa: C901
     to_save = []
     # On a dry run, nothing is saved, so the outputs say what was computed, and that none of it was saved.
     dry_run_outputs = []
+    reaction_rules: dict = {}
     for result in consumption_schedule:
         if result.get("name") == SCHEDULING_RESULT_KEY:
             scheduling_result_dict = result["data"].to_dict()
@@ -1119,6 +1447,73 @@ def make_schedule(  # noqa: C901
             rq_job.meta["scheduler_info"]["commodity_costs"] = result["data"]
             rq_job.save_meta()
             continue
+        if result.get("name") == "stock_values":
+            if rq_job:
+                rq_job.meta["scheduler_info"]["stock-values"] = result["data"]
+                rq_job.save_meta()
+            continue
+        if result.get("name") == "reaction_rule":
+            # Reaction rules are not stored as sensor data;
+            # they are kept in the job meta, so the schedule-serving API can include them in its response.
+            df = result["data"]
+            reaction_rules[result["sensor"].id] = {
+                "start": df.index[0].isoformat(),
+                "resolution": duration_isoformat(pd.to_timedelta(df.index.freq)),
+                "unit": result.get("unit", "MW"),
+                "retrigger-on-band-exit": result.get("retrigger_on_band_exit", True),
+                "reference": df["reference"].tolist(),
+                # The response curve per slot, as [deviation, setpoint] pairs, or None where the device does not react.
+                "curve": (
+                    [
+                        (
+                            None
+                            if curve is None
+                            else [
+                                [float(deviation), float(setpoint)]
+                                for deviation, setpoint in zip(*curve)
+                            ]
+                        )
+                        for curve in df["curve"]
+                    ]
+                    if "curve" in df
+                    else None
+                ),
+                # The groups of devices the device belongs to, per slot: each referenced as in the flex-model's `group` field, with its members as sensor references,
+                # its reference (its planned flow), and the range its flow may deviate within, a side without a limit being None (JSON null).
+                # A group with a breach-priced limit also gets a curve of how far its flow pays to deviate past that range, never past its hard power capacity.
+                "groups": (
+                    [
+                        [
+                            {
+                                "group": _group_reference(group["group"]),
+                                "members": _member_references(
+                                    group["members"], group["shares"]
+                                ),
+                                "reference": float(group["reference"]),
+                                "range": [
+                                    float(side) if math.isfinite(side) else None
+                                    for side in group["range"]
+                                ],
+                                **(
+                                    {
+                                        "curve": [
+                                            [float(x), float(y)]
+                                            for x, y in group["curve"]
+                                        ],
+                                    }
+                                    if group.get("curve")
+                                    else {}
+                                ),
+                            }
+                            for group in (groups or [])
+                        ]
+                        for groups in df["groups"]
+                    ]
+                    if "groups" in df
+                    else None
+                ),
+            }
+            continue
         if "sensor" not in result:
             continue
 
@@ -1130,17 +1525,20 @@ def make_schedule(  # noqa: C901
 
         sign = _resolve_schedule_output_sign(result, asset_or_sensor)
 
-        ts_value_schedule = [
-            TimedBelief(
-                event_start=dt,
-                belief_time=belief_time,
-                event_value=sign * value,
-                sensor=result["sensor"],
-                source=data_source,
-            )
-            for dt, value in result["data"].items()
-        ]  # For consumption schedules, positive values denote consumption. For the db, consumption is negative
-        bdf = tb.BeliefsDataFrame(ts_value_schedule)
+        # For consumption schedules, positive values denote consumption. For the db, consumption is negative.
+        # The beliefs are built from the schedule as a whole, so that pandas works out the belief horizons, in absolute time.
+        # One TimedBelief per value works them out on the wall clock where the schedule is indexed in a region's timezone,
+        # which recorded belief times an hour off for the events on the other side of a DST transition.
+        # They are indexed in the timezone of the sensor, whose calendar decides when a day starts, for a sensor recording per day.
+        bdf = tb.BeliefsDataFrame(
+            (sign * result["data"])
+            .tz_convert(result["sensor"].timezone)
+            .rename("event_value")
+            .rename_axis("event_start"),
+            belief_time=belief_time,
+            sensor=result["sensor"],
+            source=data_source,
+        )
 
         # Set the correct event resolution
         if resolution is not None and bdf.event_resolution != timedelta(0):
@@ -1179,6 +1577,13 @@ def make_schedule(  # noqa: C901
         output["num-computed-beliefs"] for output in outputs
     )
 
+    if forecast_refresh is not None:
+        scheduling_result_dict[FORECAST_REFRESH_KEY] = forecast_refresh
+
+    if rq_job and reaction_rules:
+        rq_job.meta["reaction_rules"] = reaction_rules
+        rq_job.save_meta()
+
     if not dry_run:
         scheduler.persist_flex_model()
         db.session.commit()
@@ -1196,9 +1601,14 @@ def find_scheduler_class(asset_or_sensor: Asset | Sensor) -> type:
     # Choose which algorithm to use  TODO: unify loading this into a func store concept
     # first try to look if there's a "custom-scheduler" defined
     if "custom-scheduler" in asset_or_sensor.attributes:
-        scheduler_specs = asset_or_sensor.attributes.get("custom-scheduler")
-        scheduler_class = load_custom_scheduler(scheduler_specs)
-        return scheduler_class
+        scheduler_name = asset_or_sensor.attributes.get("custom-scheduler")
+        # Attributes are editable by account members, so they may only name a registered scheduler (e.g. from a plugin).
+        # The module/class form would import or execute a module or file of their choosing.
+        if not isinstance(scheduler_name, str):
+            raise ValueError(
+                "The custom-scheduler attribute must be the name of a registered scheduler."
+            )
+        return load_custom_scheduler(scheduler_name)
 
     if isinstance(asset_or_sensor, Sensor):
         asset = asset_or_sensor.generic_asset
@@ -1213,7 +1623,9 @@ def find_scheduler_class(asset_or_sensor: Asset | Sensor) -> type:
     return scheduler_class
 
 
-def handle_scheduling_exception(job, exc_type, exc_value, traceback):
+def handle_scheduling_exception(
+    job, exc_type, exc_value, traceback: TracebackType | StackSummary | None
+):
     """
     Store exception as job meta data.
     """
@@ -1221,7 +1633,8 @@ def handle_scheduling_exception(job, exc_type, exc_value, traceback):
         "HANDLING RQ SCHEDULING WORKER EXCEPTION: %s:%s\n" % (exc_type, exc_value)
     )
 
-    print_tb(traceback)
+    if isinstance(traceback, TracebackType):
+        print_tb(traceback)
     store_job_exception(job, exc_type, exc_value)
 
 

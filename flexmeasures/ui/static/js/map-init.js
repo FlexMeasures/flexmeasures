@@ -1,6 +1,12 @@
 
 // Useful functions for our asset-specific Leaflet code
 
+// The Mapbox style that suits the theme (see theme.js).
+function mapboxStyle() {
+    return document.documentElement.getAttribute('data-bs-theme') === 'dark' ? 'mapbox/dark-v11' : 'mapbox/streets-v11';
+}
+
+
 function addTileLayer(leafletMap, mapboxAccessToken) {
     /*
     Add the tile layer for FlexMeasures.
@@ -11,10 +17,14 @@ function addTileLayer(leafletMap, mapboxAccessToken) {
         tileSize: 512,
         maxZoom: 18,
         zoomOffset: -1,
-        id: 'mapbox/streets-v11',
+        id: mapboxStyle(),
         accessToken: mapboxAccessToken
     });
     tileLayer.addTo(leafletMap);
+    document.addEventListener('flexmeasures:theme-changed', () => {
+        tileLayer.options.id = mapboxStyle();
+        tileLayer.redraw();
+    });
     // add link for Mapbox logo (logo added via CSS)
     $("#" + leafletMap._container.id).append(
         '<a href="https://mapbox.com/about/maps" class="mapbox-logo" target="_blank">Mapbox</a>'
@@ -29,6 +39,104 @@ function clickPan(e, data) {
     targetPoint = assetMap.project(targetLatLng, targetZoom).subtract([0, 50]),
     targetLatLng = assetMap.unproject(targetPoint, targetZoom);
     assetMap.setView(targetLatLng, targetZoom);
+}
+
+
+/**
+ * Changes which markers are on the map, fading out the old ones while the new ones fade in.
+ *
+ * Leaflet removes markers at once, so what fades out is a copy.
+ *
+ * @param {L.Map} map - The map with the markers.
+ * @param {function(): void} change - Changes the markers.
+ * @param {number} [duration=250] - How long the fade takes, in milliseconds.
+ */
+function fadeMarkers(map, change, duration = 250) {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        change();
+        return;
+    }
+    // The markers, and the lines between those of an opened cluster
+    const panes = ['markerPane', 'overlayPane'].map(name => map.getPane(name));
+    const copies = panes.map(pane => {
+        const copy = pane.cloneNode(true);
+        copy.inert = true;
+        pane.after(copy);
+        return copy;
+    });
+    change();
+    panes.forEach(pane => pane.animate({ opacity: [0, 1] }, duration));
+    copies.forEach(copy => { copy.animate({ opacity: [1, 0] }, duration).onfinish = () => copy.remove(); });
+}
+
+
+/**
+ * Lets the user pick on the map which groups of assets to show, starting with all of them.
+ *
+ * An asset can be in several groups (such as that of its organisation and that of its consultancy),
+ * so its marker is shown as long as any of its groups is picked.
+ *
+ * @param {L.Map} map - The map to add the control to.
+ * @param {L.MarkerClusterGroup} cluster - The cluster group on the map that holds the markers.
+ * @param {Map<number, L.Marker>} markersByAssetId - The marker of each asset that has a location.
+ * @param {Array<{label: string, assetIds: Array<number>}>} groups - The groups, with their labels as HTML.
+ * @param {function(Set<number>): void} [onShow] - Gets the IDs of all assets in the groups shown, also those without a location.
+ * @returns {L.Control.Layers} The control, whose remove() makes way for another set of groups,
+ *     and whose preview(i) shows only the i-th group, whatever is picked, until preview(null) goes back to the picked groups.
+ */
+function showAssetGroups(map, cluster, markersByAssetId, groups, onShow = () => {}) {
+    // An empty layer per group, which only tells whether the group is picked
+    const picks = groups.map(() => L.layerGroup().addTo(map));
+    let previewed = null;
+    const isShown = i => previewed === null ? map.hasLayer(picks[i]) : i === previewed;
+    const showMarkers = () => {
+        const assetIds = new Set(groups.filter((_, i) => isShown(i)).flatMap(group => group.assetIds));
+        cluster.clearLayers();
+        cluster.addLayers([...assetIds].filter(id => markersByAssetId.has(id)).map(id => markersByAssetId.get(id)));
+        onShow(assetIds);
+    };
+    const control = L.control.layers(null, null, { collapsed: true });
+    groups.forEach((group, i) => control.addOverlay(picks[i], group.label));
+    control.onRemove = function () {
+        L.Control.Layers.prototype.onRemove.call(this);
+        map.off('overlayadd overlayremove', showMarkers);
+        picks.forEach(pick => pick.remove());
+    };
+    control.preview = i => {
+        if (i === previewed) return;
+        previewed = i;
+        fadeMarkers(map, showMarkers);
+    };
+    control.addTo(map);
+    map.on('overlayadd overlayremove', showMarkers);
+    showMarkers();
+    return control;
+}
+
+
+/**
+ * Shows only the assets of the group whose tile the mouse (or the keyboard focus) is on.
+ *
+ * A short delay keeps the map still while the mouse merely crosses the tiles, or the gaps between them.
+ *
+ * @param {Iterable<HTMLElement>} tiles - The tiles, with the index of their group as data-group-index.
+ * @param {function(number|null): void} preview - Shows only the group with this index, or the picked groups again if null.
+ * @param {number} [delay=120] - How long to wait, in milliseconds.
+ */
+function previewAssetGroupsOnHover(tiles, preview, delay = 120) {
+    let timer;
+    const previewSoon = i => {
+        clearTimeout(timer);
+        timer = setTimeout(() => preview(i), delay);
+    };
+    for (const tile of tiles) {
+        const index = Number(tile.dataset.groupIndex);
+        // A touch would leave the preview on, as it has no way to hover off the tile
+        tile.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') previewSoon(index); });
+        tile.addEventListener('pointerleave', () => previewSoon(null));
+        tile.addEventListener('focusin', event => { if (event.target.matches(':focus-visible')) previewSoon(index); });
+        tile.addEventListener('focusout', () => previewSoon(null));
+    }
 }
 
 

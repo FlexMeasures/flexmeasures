@@ -20,6 +20,9 @@ from flexmeasures.data.models.forecasting.utils import (
 from flexmeasures.data.models.forecasting.pipelines.base import BasePipeline
 from flexmeasures.data.schemas.sensors import SensorReference
 
+# The quantiles a probabilistic forecast reports when none are asked for, matching what CustomLGBM trains for.
+DEFAULT_QUANTILES = (0.1, 0.5, 0.9)
+
 
 class PredictPipeline(BasePipeline):
     def __init__(
@@ -39,6 +42,7 @@ class PredictPipeline(BasePipeline):
         event_ends_before: datetime | None = None,
         save_belief_time: datetime | None = None,
         beliefs_before: datetime | None = None,
+        regressors_known_until: datetime | None = None,
         predict_start: datetime | None = None,
         predict_end: datetime | None = None,
         data_source: Source = None,
@@ -47,6 +51,7 @@ class PredictPipeline(BasePipeline):
         post_processing_config: dict | None = None,
         dry_run: bool = False,
         model: BaseModel | None = None,
+        fill_target_gaps: bool = True,
     ) -> None:
         """
         Initialize the PredictPipeline.
@@ -67,12 +72,14 @@ class PredictPipeline(BasePipeline):
         :param predict_end: Only save events ending before this time.
         :param forecast_frequency: Create a forecast every Nth interval.
         :param data_source: Data source to attribute the forecasts to.
+        :param regressors_known_until: Up to when the first viewpoint may read beliefs about its regressors. Defaults to where its target's history ends.
         :param probabilistic: Whether to use a probabilistic model.
         :param sensor_to_save: Sensor to which the predictions will be attributed.
         :param missing_threshold: Max fraction of missing data allowed before failure. Missing data under the threshold will be filled with our interpolation methods.
         :param post_processing_config: Optional clipping and snapping configuration for forecast values.
         :param dry_run: If True, compute the forecast but do not save it to the database.
         :param model: The trained model, handed over in memory, so that no file needs to be read.
+        :param fill_target_gaps: Whether to fill gaps in the target's history, or to leave them as NaN for a model that reads missing values itself.
         """
         super().__init__(
             future_regressors=future_regressors,
@@ -88,7 +95,9 @@ class PredictPipeline(BasePipeline):
             missing_threshold=missing_threshold,
             save_belief_time=save_belief_time,
             beliefs_before=beliefs_before,
+            regressors_known_until=regressors_known_until,
             annotation_regressors=annotation_regressors,
+            fill_target_gaps=fill_target_gaps,
         )
         self.model_path = model_path
         self.model = model
@@ -141,8 +150,16 @@ class PredictPipeline(BasePipeline):
         logging.debug(f"Preparing DataFrame for viewpoint {viewpoint}.")
 
         if self.probabilistic:
-            q_kwargs = dict(quantiles=self.quantiles) if self.quantiles else dict()
-            y_pred_df = y_pred.quantiles_df(**q_kwargs).T
+            # One row per quantile, named so that `data_to_bdf` can read the quantile off the end of the name.
+            # Darts dropped `TimeSeries.quantiles_df`, so each quantile is taken from the samples on its own.
+            y_pred_df = pd.DataFrame(
+                {
+                    f"{self.target}_{q}": y_pred.quantile(q).values()[:, 0]
+                    for q in self.quantiles or DEFAULT_QUANTILES
+                },
+                index=y_pred.time_index,
+            ).T
+            y_pred_df.index.name = "component"
         else:
             try:
                 y_pred_df = y_pred.pd_dataframe().T
@@ -150,7 +167,7 @@ class PredictPipeline(BasePipeline):
                 y_pred_df = y_pred.to_dataframe().T
 
         y_pred_df.columns = [f"{h}h" for h in range(1, self.max_forecast_horizon + 1)]
-        y_pred_df.reset_index(inplace=True)
+        y_pred_df = y_pred_df.reset_index()
         # Insert forecasts event_start timestamps
         y_pred_df.insert(0, "event_start", belief_horizon)
 
@@ -159,15 +176,12 @@ class PredictPipeline(BasePipeline):
 
         # Insert the target sensor name and value at belief time forecasts are made
         y_pred_df.insert(2, self.target, value_at_belief_horizon)
-        if self.quantiles:
-            y_pred_df.set_index(
-                ["event_start", "belief_time", self.target, "component"],
-                inplace=True,
+        if self.probabilistic:
+            y_pred_df = y_pred_df.set_index(
+                ["event_start", "belief_time", self.target, "component"]
             )
         else:
-            y_pred_df.set_index(
-                ["event_start", "belief_time", self.target], inplace=True
-            )
+            y_pred_df = y_pred_df.set_index(["event_start", "belief_time", self.target])
 
         logging.debug(f"DataFrame prepared for viewpoint {viewpoint}.")
         return y_pred_df

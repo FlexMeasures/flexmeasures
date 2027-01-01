@@ -20,7 +20,7 @@ from flexmeasures.data.schemas.generic_assets import GenericAssetIdField
 from flexmeasures.data.schemas.units import QuantityField
 from flexmeasures.data.schemas.scheduling import metadata
 from flexmeasures.data.schemas.scheduling.groups import (
-    GroupReferenceSchema,
+    GroupMembershipField,
     validate_group_sensor_is_power_sensor,
 )
 from flexmeasures.data.schemas.sensors import (
@@ -79,6 +79,15 @@ def _validate_coupling_name(coupling: str | None):
         raise ValidationError(
             "The `coupling` field, when provided, must be a non-empty (non-whitespace) name.",
             field_name="coupling",
+        )
+
+
+def _validate_priority_name(priority: str | None):
+    """Reject blank priority names, which would be easy to mistype and hard to spot."""
+    if priority is not None and not priority.strip():
+        raise ValidationError(
+            "The `priority` field, when provided, must be a non-empty (non-whitespace) name.",
+            field_name="priority",
         )
 
 
@@ -204,6 +213,9 @@ class OperationModeSchema(Schema):
     883.7 W of consumption declares:
 
         [{"consumption-range": ["0 W", "0 W"]}, {"consumption-range": ["883.7 W", "883.7 W"]}]
+
+    A mode may also state the ``charging-efficiency`` and ``discharging-efficiency`` the device converts at while it runs in that mode,
+    which replace the ones of the device.
     """
 
     consumption_range = fields.List(
@@ -226,6 +238,32 @@ class OperationModeSchema(Schema):
             description="Production power range [min, max] of this operation mode "
             "(non-negative; positive is production). Negative (production) values "
             "of an S2 power-range map to this field, with their sign flipped.",
+        ),
+    )
+    charging_efficiency = VariableQuantityField(
+        "%",
+        data_key="charging-efficiency",
+        required=False,
+        value_validator=validate.Range(min=0),
+        metadata=dict(
+            description="Efficiency from the commodity (e.g. electricity) to the storage's state of charge "
+            "while the device runs in this operation mode. "
+            "Replaces the charging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. "
+            "Requires a consumption-range.",
+            example="350%",
+        ),
+    )
+    discharging_efficiency = VariableQuantityField(
+        "%",
+        data_key="discharging-efficiency",
+        required=False,
+        value_validator=validate.Range(min=0, min_inclusive=False),
+        metadata=dict(
+            description="Efficiency from the storage's state of charge to the commodity (e.g. electricity) "
+            "while the device runs in this operation mode. "
+            "Replaces the discharging-efficiency (or roundtrip-efficiency) of the device, and accepts the same formats. "
+            "Requires a production-range.",
+            example="90%",
         ),
     )
 
@@ -307,6 +345,31 @@ class OperationModeSchema(Schema):
                 "both must start at 0 (so they form one contiguous band through zero)."
             )
 
+    @validates_schema
+    def check_efficiencies_have_a_range(self, data: dict, **kwargs):
+        """An efficiency only makes sense in a mode that can run in its direction."""
+        for efficiency, power_range in (
+            ("charging_efficiency", "consumption_range"),
+            ("discharging_efficiency", "production_range"),
+        ):
+            if efficiency in data and data.get(power_range) is None:
+                raise ValidationError(
+                    f"An operation mode can only state a {self.fields[efficiency].data_key} together with a {self.fields[power_range].data_key}.",
+                    field_name=self.fields[efficiency].data_key,
+                )
+
+
+#: The ways a device can move its power away from its plan, as signed power moves (positive is consumption):
+#: consumption-up and production-down move the power up, consumption-down and production-up move it down,
+#: each within the half-axis its name refers to.
+#: Read by the scheduler from the internal flex-model key ``reaction_directions``, which is not yet exposed through the public schema.
+REACTION_DIRECTIONS = (
+    "consumption-up",
+    "consumption-down",
+    "production-up",
+    "production-down",
+)
+
 
 class StorageFlexModelSchema(Schema):
     """
@@ -387,8 +450,7 @@ class StorageFlexModelSchema(Schema):
         validate=validate.Length(min=1),
         metadata=metadata.OPERATION_MODES.to_dict(),
     )
-    group = fields.Nested(
-        GroupReferenceSchema,
+    group = GroupMembershipField(
         data_key="group",
         required=False,
         metadata=metadata.GROUP.to_dict(),
@@ -420,6 +482,12 @@ class StorageFlexModelSchema(Schema):
         data_key="prefer-charging-sooner",
         load_default=True,
         metadata=metadata.PREFER_CHARGING_SOONER.to_dict(),
+    )
+
+    react = fields.Bool(
+        data_key="react",
+        load_default=False,
+        metadata=metadata.REACT.to_dict(),
     )
 
     # Timezone placeholders for the soc_maxima, soc_minima and soc_targets fields are overridden in __init__
@@ -520,6 +588,12 @@ class StorageFlexModelSchema(Schema):
         validate=validate.Range(min=0, min_inclusive=False),
         metadata=metadata.COUPLING_COEFFICIENT.to_dict(),
     )
+    priority = fields.Str(
+        data_key="priority",
+        required=False,
+        load_default=None,
+        metadata=metadata.PRIORITY.to_dict(),
+    )
 
     def __init__(
         self,
@@ -592,7 +666,7 @@ class StorageFlexModelSchema(Schema):
             )
 
     @validates("group")
-    def validate_group(self, group: dict, **kwargs):
+    def validate_group(self, group: dict | list[dict], **kwargs):
         validate_group_sensor_is_power_sensor(group)
 
     @validates_schema(pass_original=True)
@@ -655,6 +729,10 @@ class StorageFlexModelSchema(Schema):
     @validates("coupling")
     def validate_coupling(self, coupling: str | None, **kwargs):
         _validate_coupling_name(coupling)
+
+    @validates("priority")
+    def validate_priority(self, priority: str | None, **kwargs):
+        _validate_priority_name(priority)
 
     @validates_schema
     def validate_coupling_direction_is_unambiguous(self, data: dict, **kwargs):
@@ -731,8 +809,7 @@ class DBStorageFlexModelSchema(Schema):
     consumption = fields.Nested(OutputSensorReferenceSchema)
     production = fields.Nested(OutputSensorReferenceSchema)
 
-    group = fields.Nested(
-        GroupReferenceSchema,
+    group = GroupMembershipField(
         data_key="group",
         required=False,
         metadata=metadata.GROUP.to_dict(),
@@ -847,6 +924,8 @@ class DBStorageFlexModelSchema(Schema):
         data_key="prefer-curtailing-later", load_default=True
     )
 
+    react = fields.Bool(data_key="react", load_default=False)
+
     power_capacity = VariableQuantityField(
         to_unit="MW",
         data_key="power-capacity",
@@ -892,6 +971,12 @@ class DBStorageFlexModelSchema(Schema):
         validate=validate.Range(min=0, min_inclusive=False),
         metadata=metadata.COUPLING_COEFFICIENT.to_dict(),
     )
+    priority = fields.Str(
+        data_key="priority",
+        required=False,
+        load_default=None,
+        metadata=metadata.PRIORITY.to_dict(),
+    )
 
     mapped_schema_keys: dict
 
@@ -906,7 +991,7 @@ class DBStorageFlexModelSchema(Schema):
         }
 
     @validates("group")
-    def validate_group(self, group: dict, **kwargs):
+    def validate_group(self, group: dict | list[dict], **kwargs):
         validate_group_sensor_is_power_sensor(group)
 
     @validates_schema(pass_original=True)
@@ -920,6 +1005,10 @@ class DBStorageFlexModelSchema(Schema):
     @validates("coupling")
     def validate_coupling(self, coupling: str | None, **kwargs):
         _validate_coupling_name(coupling)
+
+    @validates("priority")
+    def validate_priority(self, priority: str | None, **kwargs):
+        _validate_priority_name(priority)
 
     @validates_schema
     def forbid_time_series_specs(self, data: dict, **kwargs):

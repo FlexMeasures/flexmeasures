@@ -1,15 +1,18 @@
 from datetime import timedelta
+import math
+
 from flask import url_for
 import pytest
 from isodate import parse_datetime, parse_duration
 
 import pandas as pd
+from timely_beliefs import NominalDuration
 from rq.job import Job
 from unittest.mock import patch
 
 from flexmeasures.api.v3_0.tests.utils import message_for_trigger_schedule
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.planning.utils import get_power_values
+from flexmeasures.data.models.planning.utils import evaluate_curve, get_power_values
 from flexmeasures.data.models.time_series import Sensor, TimedBelief
 from flexmeasures.utils.job_utils import work_on_rq
 from flexmeasures.data.services.scheduling import (
@@ -880,6 +883,13 @@ def test_get_schedule_sign_convention_json_flex_model(
         )
         assert get_response.status_code == 200
         values = get_response.json["values"]
+        # The response states the convention it serves, a wysiwyg request resolved by how the output sensor stores its values.
+        expected_convention = (
+            sign_convention
+            if sign_convention != ScheduleSignConvention.WYSIWYG
+            else f"{output_type}-positive"
+        )
+        assert get_response.json["sign-convention"] == expected_convention
 
     assert len(values) > 0
     assert any(v != 0 for v in values), "Schedule should have non-zero values"
@@ -892,6 +902,8 @@ def test_get_schedule_sign_convention_json_flex_model(
         )
         assert main_response.status_code == 200
         main_values = main_response.json["values"]
+        # Also where the request left it at the default.
+        assert main_response.json["sign-convention"] == "consumption-positive"
 
     _assert_schedule_sign_convention(output_type, sign_convention, main_values, values)
 
@@ -1186,3 +1198,232 @@ def test_trigger_schedule_inflexible_conflicts(
         print("Server responded with:\n%s" % trigger_schedule_response.json)
         assert trigger_schedule_response.status_code == 422
         assert expected_error in str(trigger_schedule_response.json)
+
+
+@pytest.mark.parametrize(
+    "operation_modes",
+    [
+        None,
+        [
+            {
+                "consumption-range": ["0 MW", "1 MW"],
+                "production-range": ["0 MW", "2 MW"],
+                "charging-efficiency": "80%",
+            },
+            {"consumption-range": ["1 MW", "2 MW"], "charging-efficiency": "95%"},
+        ],
+    ],
+    ids=["no modes", "modes with their own efficiency"],
+)
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_and_get_schedule_with_reaction(
+    app,
+    add_market_prices_fresh_db,
+    add_battery_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+    operation_modes,
+):
+    """The GET schedule payload gains per-slot "reaction" objects when the flex-model sets ``react``,
+    and is exactly today's payload otherwise.
+
+    The reaction objects give the device's setpoint per deviation ``m_uncontrolled - reference``, as a curve of ``[deviation, setpoint]`` pairs,
+    in the same unit and sign convention as the schedule values.
+    """
+    price_sensor_id = add_market_prices_fresh_db["epex_da"].id
+    sensor = (
+        Sensor.query.filter(Sensor.name == "power")
+        .join(GenericAsset, GenericAsset.id == Sensor.generic_asset_id)
+        .filter(GenericAsset.name == "Test battery")
+        .one_or_none()
+    )
+
+    job_ids = {}
+
+    def trigger_and_get_schedule(opt_in: bool) -> dict:
+        message = message_for_trigger_schedule(resolution="PT1H")
+        message["force_new_job_creation"] = True
+        message["flex-context"] = {
+            "consumption-price": {"sensor": price_sensor_id},
+            "production-price": {"sensor": price_sensor_id},
+            "site-power-capacity": "1 TW",  # big enough to avoid infeasibilities
+        }
+        if operation_modes:
+            message["flex-model"]["operation-modes"] = operation_modes
+        if opt_in:
+            message["flex-model"]["react"] = True
+        with app.test_client() as client:
+            trigger_schedule_response = client.post(
+                url_for("SensorAPI:trigger_schedule", id=sensor.id),
+                json=message,
+            )
+            assert (
+                trigger_schedule_response.status_code == 202
+            ), trigger_schedule_response.json
+            job_id = trigger_schedule_response.json["schedule"]
+            job_ids[opt_in] = job_id
+        work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+        assert (
+            Job.fetch(
+                job_id, connection=app.queues["scheduling"].connection
+            ).is_finished
+            is True
+        )
+        with app.test_client() as client:
+            get_schedule_response = client.get(
+                url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_id),
+            )
+        assert get_schedule_response.status_code == 200, get_schedule_response.json
+        return get_schedule_response.json
+
+    # Without the opt-in, the payload is today's payload.
+    schedule_without = trigger_and_get_schedule(opt_in=False)
+    assert "reaction" not in schedule_without
+
+    # With the opt-in, one reaction object accompanies each schedule value, and nothing else changes.
+    schedule = trigger_and_get_schedule(opt_in=True)
+    response_objects = schedule.pop("reaction")
+    assert set(schedule.keys()) == set(schedule_without.keys())
+    assert schedule["values"] == schedule_without["values"]
+    assert len(response_objects) == len(schedule["values"])
+    for value, response_object in zip(schedule["values"], response_objects):
+        # Only the curve and its reference: the react and band of the release candidates are no longer served.
+        assert set(response_object.keys()) == {"reference", "curve"}
+        curve = response_object["curve"]
+        assert [d for d, _ in curve] == sorted(d for d, _ in curve)
+        for deviation, setpoint in curve:
+            # The curve is bounded by the device's power capacity, so every point is a pair of finite numbers.
+            assert isinstance(deviation, float) and isinstance(setpoint, float)
+            assert math.isfinite(deviation) and math.isfinite(setpoint)
+        # At zero deviation, the curve gives the plan.
+        assert evaluate_curve(curve, 0.0) == pytest.approx(value, abs=1e-6)
+        # Nothing uncontrolled is scheduled alongside the battery, so the reference is 0 (not null).
+        assert response_object["reference"] == 0
+
+    # The job meta keeps only the curve and its reference too.
+    job = Job.fetch(job_ids[True], connection=app.queues["scheduling"].connection)
+    stored = job.meta["reaction_rules"][sensor.id]
+    assert "curve" in stored
+    assert "react" not in stored and "band" not in stored
+
+    # Rules stored without a curve, as by a custom scheduler that computes none, are refused with a clear message, rather than served without a curve.
+    del stored["curve"]
+    stored["react"] = [0.0] * len(stored["reference"])
+    job.save_meta()
+    with app.test_client() as client:
+        get_schedule_response = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_ids[True]),
+        )
+    assert get_schedule_response.status_code == 400, get_schedule_response.json
+    assert get_schedule_response.json["status"] == "UNKNOWN_SCHEDULE"
+    assert "Trigger a new schedule" in get_schedule_response.json["message"]
+    assert "have no curve" in get_schedule_response.json["message"]
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_and_get_schedule_for_a_daily_sensor(
+    app,
+    client,
+    add_market_prices_fresh_db,
+    add_battery_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+):
+    """The schedule is computed per hour, and recorded per calendar day of the sensor."""
+    sensor = add_battery_assets_fresh_db["Test battery"].sensors[0]
+    sensor.event_resolution = NominalDuration(days=1)
+    sensor.timezone = "Europe/Amsterdam"
+
+    def trigger(**kwargs):
+        message = message_for_trigger_schedule()
+        message["duration"] = "PT48H"
+        message["flex-context"] = {
+            "consumption-price": {"sensor": add_market_prices_fresh_db["epex_da"].id},
+            "production-price": {"sensor": add_market_prices_fresh_db["epex_da"].id},
+            "site-power-capacity": "1 TW",
+        }
+        message.update(kwargs)
+        return client.post(
+            url_for("SensorAPI:trigger_schedule", id=sensor.id), json=message
+        )
+
+    response = trigger(resolution="P1D")
+    assert response.status_code == 422
+    assert "fixed duration, such as PT1H or PT24H" in str(response.json)
+    response = trigger(resolution="PT7H")
+    assert response.status_code == 422
+    assert "PT7H is incompatible with" in str(response.json)
+
+    response = trigger()
+    assert response.status_code == 202, response.json
+    job_id = response.json["schedule"]
+    work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+    job = Job.fetch(job_id, connection=app.queues["scheduling"].connection)
+    assert job.is_finished
+    assert job.kwargs["resolution"] == timedelta(hours=1)
+
+    response = client.get(
+        url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_id),
+        query_string={"duration": "PT48H"},
+    )
+    assert response.status_code == 200, response.json
+    assert response.json["start"] == "2015-01-01T00:00:00+01:00"
+    assert response.json["duration"] == "PT48H"
+    assert len(response.json["values"]) == 2
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_trigger_and_get_schedule_with_stored_flex_model_below(
+    app,
+    client,
+    fresh_db,
+    add_market_prices_fresh_db,
+    add_battery_assets_fresh_db,
+    keep_scheduling_queue_empty,
+    requesting_user,
+):
+    """A stored flex-model on an asset below the battery, without a sensor to record a schedule on, does not change the battery's schedule."""
+    battery = add_battery_assets_fresh_db["Test battery"]
+    sensor = battery.sensors[0]
+    price_sensor_id = add_market_prices_fresh_db["epex_da"].id
+
+    def trigger_and_get_schedule() -> list[float]:
+        message = message_for_trigger_schedule(resolution="PT1H")
+        message["force_new_job_creation"] = True
+        message["flex-context"] = {
+            "consumption-price": {"sensor": price_sensor_id},
+            "production-price": {"sensor": price_sensor_id},
+            "site-power-capacity": "1 TW",  # big enough to avoid infeasibilities
+        }
+        response = client.post(
+            url_for("SensorAPI:trigger_schedule", id=sensor.id), json=message
+        )
+        assert response.status_code == 202, response.json
+        job_id = response.json["schedule"]
+        work_on_rq(app.queues["scheduling"], exc_handler=handle_scheduling_exception)
+        response = client.get(
+            url_for("SensorAPI:get_schedule", id=sensor.id, uuid=job_id)
+        )
+        assert response.status_code == 200, response.json
+        return response.json["values"]
+
+    values = trigger_and_get_schedule()
+    assert any(values)
+
+    fresh_db.session.add(
+        GenericAsset(
+            name="Test battery module",
+            generic_asset_type=battery.generic_asset_type,
+            owner=battery.owner,
+            parent_asset=battery,
+            flex_model={"power-capacity": "11 kW"},
+        )
+    )
+    fresh_db.session.commit()
+    assert trigger_and_get_schedule() == pytest.approx(values)

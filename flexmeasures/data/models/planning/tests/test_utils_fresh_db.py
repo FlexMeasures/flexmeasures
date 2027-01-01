@@ -561,6 +561,49 @@ def test_get_power_values_applies_reference_bounds(fresh_db):
     assert list(values) == pytest.approx([0.0, 0.02])
 
 
+def test_get_power_values_prefers_overriding_sources_over_its_filters(fresh_db):
+    """Beliefs of an overriding source replace what the filters select, where they hold a value, though they do not pass the filters."""
+    from flexmeasures.data.models.planning.utils import get_power_values
+
+    start = pd.Timestamp("2025-06-01 08:00:00+02:00")
+    sensor = _sensor_with_readings(
+        fresh_db, "test-sensor-gpv-overriding", start, [10.0, 10.0]
+    )
+    nowcaster = DataSource(name="test-nowcaster-gpv", type="forecaster")
+    fresh_db.session.add(nowcaster)
+    fresh_db.session.flush()
+    # An older belief than the readings, so that it only wins by overriding.
+    fresh_db.session.add(
+        TimedBelief(
+            event_start=start,
+            belief_horizon=timedelta(hours=1),
+            event_value=30.0,
+            source=nowcaster,
+            sensor=sensor,
+        )
+    )
+    fresh_db.session.commit()
+
+    def values(reference):
+        return list(
+            get_power_values(
+                query_window=(start, start + timedelta(minutes=30)),
+                resolution=sensor.event_resolution,
+                beliefs_before=None,
+                sensor=reference,
+                consumption_is_positive=True,
+            )
+        )
+
+    reference = SensorReference(
+        sensor=sensor, source_types=["demo script"], upper="25 kW"
+    )
+    assert values(reference) == pytest.approx([0.01, 0.01])
+    reference.overriding_sources = [nowcaster]
+    # The overriding belief is cleaned by the reference's bounds, too.
+    assert values(reference) == pytest.approx([0.025, 0.01])
+
+
 def test_soc_at_start_applies_reference_bounds(fresh_db):
     """A state-of-charge reading outside the reference's bounds is clipped before it becomes the starting state of charge."""
     start = pd.Timestamp("2025-06-01 08:00:00+02:00")
@@ -650,3 +693,65 @@ def test_collect_flex_config_resolves_references_whose_sensor_was_deleted(fresh_
     )
     with pytest.raises(ValidationError, match="has no sensor"):
         scheduler.collect_flex_config()
+
+
+@pytest.mark.parametrize("child_has_sensor", [False, True])
+def test_schedule_on_sensor_with_stored_flex_model_below(fresh_db, child_has_sensor):
+    """A schedule triggered on a sensor is recorded on it, also if an asset below the sensor's asset has a stored flex-model.
+
+    The asset below is scheduled along if its flex-model names a sensor to record its schedule on.
+    """
+    asset_type = GenericAssetType(name="test-asset-type-stored-below")
+    battery = GenericAsset(name="test-battery", generic_asset_type=asset_type)
+    child = GenericAsset(
+        name="test-child", generic_asset_type=asset_type, parent_asset=battery
+    )
+    power, child_power = [
+        Sensor(
+            name="power",
+            generic_asset=asset,
+            unit="kW",
+            event_resolution=timedelta(hours=1),
+        )
+        for asset in (battery, child)
+    ]
+    fresh_db.session.add_all([asset_type, battery, child, power, child_power])
+    fresh_db.session.flush()
+    child.flex_model = {"power-capacity": "11 kW"}
+    if child_has_sensor:
+        child.flex_model["consumption"] = {"sensor": child_power.id}
+    fresh_db.session.commit()
+
+    flex_model = {
+        "soc-at-start": "4 kWh",
+        "soc-min": "0 kWh",
+        "soc-max": "8 kWh",
+        "power-capacity": "2 kW",
+    }
+    start = datetime(2023, 1, 1, tzinfo=ZoneInfo("UTC"))
+    scheduler = StorageScheduler(
+        asset_or_sensor=power,
+        start=start,
+        end=start + timedelta(hours=2),
+        resolution=timedelta(hours=1),
+        flex_model=flex_model,
+        flex_context={
+            "consumption-price": [
+                {
+                    "start": (start + timedelta(hours=h)).isoformat(),
+                    "duration": "PT1H",
+                    "value": price,
+                }
+                for h, price in enumerate(["10 EUR/MWh", "20 EUR/MWh"])
+            ],
+            "site-power-capacity": "30 kW",
+        },
+        return_multiple=True,
+    )
+    results = scheduler.compute()
+
+    assert "sensor" not in flex_model, "the passed flex-model is left as it was"
+    schedules = {r["sensor"]: r["data"] for r in results if "sensor" in r}
+    assert set(schedules) == ({power, child_power} if child_has_sensor else {power})
+    # Charge in the cheap hour, discharge in the expensive one
+    assert schedules[power].tolist() == pytest.approx([2, -2])

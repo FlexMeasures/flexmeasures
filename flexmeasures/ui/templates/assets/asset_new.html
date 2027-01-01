@@ -6,6 +6,8 @@
 
 {% block divs %}
 
+{% block breadcrumbs %} {{ super() }} {% endblock %}
+
 <div class="container-fluid">
 
     <h3>Creating a new asset {% if parent_asset_name %} under asset <a href="/assets/{{parent_asset_id}}">{{ parent_asset_name }}</a> {% endif %}</h3>
@@ -75,7 +77,7 @@
                                     var accountID = document.querySelector("select[name='account_id']");
                                     accountID.value = "{{ account.id }}";
                                     accountID.style.pointerEvents = "none";
-                                    accountID.style.backgroundColor = "#f0f0f0";
+                                    accountID.style.backgroundColor = "var(--bs-secondary-bg)";
                                 });
                             </script>
                             {% endif %}
@@ -257,7 +259,7 @@ import { getAccount, reportSkippedAutomations, SKIPPED_AUTOMATIONS_TOAST_DELAY }
 
 (function () {
     const perPage = 15;
-    let parentAssetId = "{{ parent_asset_id }}";
+    let parentAssetId = {{ (parent_asset_id or "") | string | tojson }};
     let currentPage = 1;
     let isLoading = false;
     let hasInitializedCopyTab = false;

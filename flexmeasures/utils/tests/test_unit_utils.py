@@ -14,6 +14,7 @@ from flexmeasures.utils.unit_utils import (
     units_are_convertible,
     is_energy_unit,
     is_power_unit,
+    unit_fits,
     ur,
 )
 
@@ -312,3 +313,51 @@ def test_is_power_unit(unit: str, power_unit: bool):
 )
 def test_is_energy_unit(unit: str, energy_unit: bool):
     assert is_energy_unit(unit) is energy_unit
+
+
+@pytest.mark.parametrize(
+    "unit, compatible_unit, dimension, fits",
+    [
+        ("MW", "kW", None, True),
+        (
+            "kWh",
+            "kW",
+            None,
+            True,
+        ),  # a stock converts to its flow, knowing the resolution
+        ("EUR", "kW", None, False),
+        ("", "dimensionless", None, True),  # a sensor without a unit is dimensionless
+        ("%", "dimensionless", None, True),
+        ("kW", "dimensionless", None, False),
+        ("KRW/kWh", None, "energy price", True),
+        ("EUR/kW", None, "energy price", False),
+        ("EUR/MWh", "EUR/kWh", "energy price", True),
+        ("EUR/MWh", "kW", "energy price", False),  # both are checked
+        ("not-a-unit", None, "power", False),
+    ],
+)
+def test_unit_fits(
+    unit: str, compatible_unit: str | None, dimension: str | None, fits: bool
+):
+    assert unit_fits(unit, compatible_unit=compatible_unit, dimension=dimension) is fits
+
+
+def test_convert_units_by_the_length_of_each_day():
+    """A constant 1 kW is 23 kWh on the day the clocks go forward, 25 kWh on the day they go back, and always 24 kWh per 24 hours."""
+    power = pd.Series(
+        1.0,
+        index=pd.DatetimeIndex(["2026-03-28", "2026-03-29", "2026-10-25"]).tz_localize(
+            "Europe/Amsterdam"
+        ),
+    )
+    day = tb.NominalDuration(days=1)
+    energy = convert_units(power, "kW", "kWh", event_resolution=day)
+    assert energy.tolist() == pytest.approx([24, 23, 25])
+    assert convert_units(energy, "kWh", "kW", event_resolution=day).tolist() == (
+        pytest.approx([1, 1, 1])
+    )
+    fixed = convert_units(power, "kW", "kWh", event_resolution=timedelta(days=1))
+    assert fixed.tolist() == pytest.approx([24, 24, 24])
+    # Without knowing which days, there is no telling
+    with pytest.raises(ValueError, match="when each of the events starts"):
+        convert_units([1.0], "kW", "kWh", event_resolution=day)

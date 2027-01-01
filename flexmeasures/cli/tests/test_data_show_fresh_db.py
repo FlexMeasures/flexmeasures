@@ -1,3 +1,8 @@
+from datetime import datetime, timedelta, timezone
+import time
+
+import pytest
+
 from flexmeasures.cli.tests.utils import check_command_ran_without_error
 
 
@@ -23,9 +28,9 @@ def test_list_plans(app, fresh_db):
     assert "All plans on this" in result.output
     for expected in ("Pro", "60 per 5 minutes"):
         assert expected in result.output
-    # Quotas are not enforced yet, so we do not list them
-    for not_expected in ("Max assets", "200"):
-        assert not_expected not in result.output
+    assert "Max active users" in result.output
+    assert "Max assets" in result.output
+    assert "200" in result.output
 
 
 def test_list_plans_without_any_plan(app, fresh_db):
@@ -61,3 +66,32 @@ def test_show_accounts(app, fresh_db, setup_accounts_fresh_db):
     )
     assert result.output.index("Plan:") < result.output.index("No users in account")
     check_command_ran_without_error(result)
+
+
+@pytest.mark.parametrize("system_timezone", ["UTC", "America/New_York", "Asia/Seoul"])
+def test_show_account_logins_ignore_the_system_timezone(
+    app, fresh_db, setup_roles_users_fresh_db, monkeypatch, system_timezone
+):
+    """How long ago users logged in does not depend on the timezone of the operating system."""
+    from flexmeasures.cli.data_show import show_account
+    from flexmeasures.data.models.user import User
+
+    user = fresh_db.session.get(User, setup_roles_users_fresh_db["Test Prosumer User"])
+    user.last_login_at = datetime.now(timezone.utc) - timedelta(hours=2, minutes=5)
+    user.last_seen_at = datetime.now(timezone.utc) - timedelta(minutes=65)
+    fresh_db.session.commit()
+
+    monkeypatch.setenv("TZ", system_timezone)
+    time.tzset()
+    try:
+        result = app.test_cli_runner().invoke(
+            show_account, ["--id", str(user.account_id)]
+        )
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+    check_command_ran_without_error(result)
+    [row] = [line for line in result.output.splitlines() if user.email in line]
+    assert "2 hours ago" in row
+    assert "an hour ago" in row

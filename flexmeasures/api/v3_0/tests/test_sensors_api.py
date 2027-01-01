@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from datetime import timedelta
 import pytest
 import math
 import io
 import json
 import pandas as pd
+from timely_beliefs import NominalDuration
 
 from flask import current_app, url_for
 from sqlalchemy import select, func
@@ -20,7 +22,7 @@ from flexmeasures.data.schemas.sensors import SensorSchema
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.tests.utils import QueryCounter
 from flexmeasures.utils.time_utils import server_now
-from flexmeasures.utils.unit_utils import is_valid_unit
+from flexmeasures.utils.unit_utils import is_valid_unit, unit_fits
 
 sensor_schema = SensorSchema()
 
@@ -225,6 +227,50 @@ def test_fetch_sensors(
 
 
 @pytest.mark.parametrize(
+    "requesting_user, unit_filter",
+    [
+        ("test_prosumer_user@seita.nl", {"compatible-unit": "kW"}),
+        ("test_prosumer_user@seita.nl", {"unit-dimension": "energy price"}),
+        ("test_supplier_user_4@seita.nl", {"unit-dimension": "temperature"}),
+    ],
+    indirect=["requesting_user"],
+)
+def test_fetch_sensors_in_a_fitting_unit(
+    client, setup_api_test_data, add_battery_assets, requesting_user, unit_filter
+):
+    """Narrowing the sensors to a compatible unit or a unit dimension returns exactly the sensors whose unit fits, from those listed without it."""
+    all_sensors = client.get(url_for("SensorAPI:index")).json
+    response = client.get(url_for("SensorAPI:index"), query_string=unit_filter)
+    assert response.status_code == 200, response.json
+
+    expected = [
+        sensor["id"]
+        for sensor in all_sensors
+        if unit_fits(
+            sensor["unit"],
+            compatible_unit=unit_filter.get("compatible-unit"),
+            dimension=unit_filter.get("unit-dimension"),
+        )
+    ]
+    assert [sensor["id"] for sensor in response.json] == expected
+    assert (
+        0 < len(expected) < len(all_sensors)
+    ), "the filter is meant to leave some sensors out, and keep others"
+
+
+@pytest.mark.parametrize(
+    "requesting_user", ["test_prosumer_user@seita.nl"], indirect=True
+)
+def test_fetch_sensors_refuses_an_unknown_compatible_unit(
+    client, setup_api_test_data, requesting_user
+):
+    response = client.get(
+        url_for("SensorAPI:index"), query_string={"compatible-unit": "not a unit"}
+    )
+    assert response.status_code == 422, response.json
+
+
+@pytest.mark.parametrize(
     "requesting_user", ["test_supplier_user_4@seita.nl"], indirect=True
 )
 def test_fetch_one_sensor(
@@ -322,6 +368,60 @@ def test_post_a_sensor(client, setup_api_test_data, requesting_user, db):
         user=requesting_user,
         asset=sensor.generic_asset,
     )
+
+
+@pytest.mark.parametrize(
+    "event_resolution, expected",
+    [
+        ("P1D", NominalDuration(days=1)),
+        ("PT24H", timedelta(hours=24)),
+        ("P1W", NominalDuration(days=7)),
+        ("P1M", NominalDuration(months=1)),
+        ("P1Y", NominalDuration(months=12)),
+        ("PT0M", timedelta(0)),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_post_a_sensor_keeps_its_resolution(
+    client, setup_api_test_data, requesting_user, db, event_resolution, expected
+):
+    """A calendar day is not stored, nor shown, as 24 hours, or the other way around."""
+    post_data = get_sensor_post_data()
+    post_data["name"] = f"energy per {event_resolution}"
+    post_data["event_resolution"] = event_resolution
+    del post_data["attributes"]
+    response = client.post(url_for("SensorAPI:post"), json=post_data)
+    print("Server responded with:\n%s" % response.json)
+    assert response.status_code == 201
+    sensor_id = response.json["id"]
+    db.session.expire_all()  # load it from the database again
+    sensor = db.session.get(Sensor, sensor_id)
+    assert sensor.event_resolution == expected
+    response = client.get(url_for("SensorAPI:fetch_one", id=sensor_id))
+    shown = {"P1W": "P7D", "PT0M": "P0D"}.get(event_resolution, event_resolution)
+    assert response.json["event_resolution"] == shown
+
+
+@pytest.mark.parametrize(
+    "event_resolution, message",
+    [
+        ("-PT1H", "negative resolution"),
+        ("P0.5D", "whole, positive number of days"),
+        ("P1DT12H", "either calendar units (such as P1D) or time (such as PT36H)"),
+        ("PT30S", "multiples of 1 minute"),
+        ("1 day", "Cannot parse"),
+    ],
+)
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_post_a_sensor_with_unusable_resolution(
+    client, setup_api_test_data, requesting_user, event_resolution, message
+):
+    post_data = get_sensor_post_data()
+    post_data["name"] = "unusable"
+    post_data["event_resolution"] = event_resolution
+    response = client.post(url_for("SensorAPI:post"), json=post_data)
+    assert response.status_code == 422
+    assert message in response.json["message"]["json"]["event_resolution"][0]
 
 
 @pytest.mark.parametrize(
@@ -589,7 +689,7 @@ def test_upload_csv_file_measured_instantly_with_resampling(
 
 
 @pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
-def test_upload_excel_file(client, requesting_user):
+def test_upload_excel_file(client, setup_api_test_data, requesting_user):
     import openpyxl
 
     auth_token = get_auth_token(client, "test_admin_user@seita.nl", "testtest")
@@ -673,10 +773,13 @@ def test_patch_sensor(client, setup_api_test_data, requesting_user, db):
 
     check_audit_log_event(
         db=db,
-        event=(
-            f"Updated sensor 'some gas sensor': {sensor.id}. Updated fields: Field name: name, Old value: some gas sensor, New value: Changed name; Field name: attributes, "
-            + "Old value: {}, New value: {'test_attribute': 'test_attribute_value'}"
-        ),
+        event=f"Updated sensor 'some gas sensor': {sensor.id}. Updated fields: Field name: name, Old value: some gas sensor, New value: Changed name",
+        user=requesting_user,
+        asset=sensor.generic_asset,
+    )
+    check_audit_log_event(
+        db=db,
+        event=f"Updated sensor 'some gas sensor': {sensor.id}. Updated attributes.test_attribute, From: None, To: test_attribute_value",
         user=requesting_user,
         asset=sensor.generic_asset,
     )
@@ -1103,3 +1206,26 @@ def test_sensor_status_reports_relation_to_the_given_asset(
         other.json["sensors_data"][0]["relation"]
         == f"sensor belongs to asset '{sensor.generic_asset.name}'"
     )
+
+
+@pytest.mark.parametrize("attributes", [[1, 2], 5, "[1, 2]", '"text"'])
+@pytest.mark.parametrize("method", ["post", "patch"])
+@pytest.mark.parametrize("requesting_user", ["test_admin_user@seita.nl"], indirect=True)
+def test_sensor_attributes_must_be_a_json_object(
+    client, setup_api_test_data, requesting_user, db, method, attributes
+):
+    """Attributes that are not a JSON object are refused with a 422 that says so, rather than a 500."""
+    if method == "post":
+        post_data = get_sensor_post_data()
+        post_data["attributes"] = attributes
+        response = client.post(url_for("SensorAPI:post"), json=post_data)
+    else:
+        sensor = db.session.execute(
+            select(Sensor).order_by(Sensor.id).limit(1)
+        ).scalar_one()
+        response = client.patch(
+            url_for("SensorAPI:patch", id=sensor.id), json={"attributes": attributes}
+        )
+    print(f"Response: {response.json}")
+    assert response.status_code == 422
+    assert "Must be a JSON object" in response.json["message"]["json"]["attributes"][0]

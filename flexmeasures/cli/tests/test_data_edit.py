@@ -335,14 +335,20 @@ def test_edit_secret_help_includes_examples(app):
 
 
 @pytest.mark.parametrize(
-    "event_starts_after, event_ends_before",
+    "event_starts_after, event_ends_before, event_resolution",
     (
-        ["", ""],
-        ["2021-03-28 15:00:00+00:00", "2021-03-28 16:00:00+00:00"],
+        ["", "", "PT30M"],
+        # An integer is a number of minutes
+        ["2021-03-28 15:00:00+00:00", "2021-03-28 16:00:00+00:00", "30"],
     ),
 )
 def test_resample_sensor_data(
-    app, db, setup_beliefs, event_starts_after: str, event_ends_before: str
+    app,
+    db,
+    setup_beliefs,
+    event_starts_after: str,
+    event_ends_before: str,
+    event_resolution: str,
 ):
     """Check resampling market data from hourly to 30 minute resolution and back."""
 
@@ -375,7 +381,7 @@ def test_resample_sensor_data(
 
     cli_input = {
         "sensor": sensor.id,
-        "event-resolution": sensor.event_resolution.seconds / 60 / 2,
+        "event-resolution": event_resolution,
     }
     runner = app.test_cli_runner()
     result = runner.invoke(
@@ -397,17 +403,17 @@ def test_resample_sensor_data(
     # Checksum
     assert beliefs_after["event_value"].sum() == 2 * beliefs_before["event_value"].sum()
 
-    assert db.session.execute(
+    assert db.session.scalars(
         select(AssetAuditLog).filter_by(
             affected_asset_id=sensor.generic_asset_id,
-            event=f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to 0:30:00 from 1:00:00",
+            event=f"Resampled sensor data for sensor '{sensor.name}': {sensor.id} to PT30M from PT1H",
             active_user_id=None,
             active_user_name=None,
         )
-    ).scalar_one_or_none()
+    ).all()
 
     # Resample back to original resolution (on behalf of the next test case)
-    cli_input["event-resolution"] = sensor.event_resolution.seconds / 60
+    cli_input["event-resolution"] = "PT1H"
     result = runner.invoke(
         resample_sensor_data, to_flags(cli_input) + ["--skip-integrity-check"]
     )
@@ -467,3 +473,156 @@ def test_transfer_ownership(app, db, add_asset_with_children, add_alternative_ac
                 active_user_name=None,
             )
         ).scalar_one_or_none()
+
+
+def _flat(output: str) -> str:
+    """The CLI output with line breaks (from wrapping) turned into spaces."""
+    return " ".join(output.split())
+
+
+@pytest.mark.usefixtures("undo_new_rows")
+@pytest.mark.parametrize(
+    "child_account, parent_account, warns",
+    [
+        ("Supplier", "Prosumer", True),
+        (None, "Prosumer", True),
+        ("Prosumer", "Prosumer", False),
+    ],
+)
+def test_transfer_parenthood_warns_about_a_parent_in_another_organisation(
+    app,
+    db,
+    setup_accounts,
+    setup_generic_asset_types,
+    child_account,
+    parent_account,
+    warns,
+):
+    """Moving an asset under a parent of another organisation works from the CLI, with a warning."""
+    from flexmeasures.cli.data_edit import transfer_parenthood
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    asset_type = setup_generic_asset_types["battery"]
+    parent = GenericAsset(
+        name="new parent",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts[parent_account].id,
+    )
+    child = GenericAsset(
+        name="moving child",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts[child_account].id if child_account else None,
+    )
+    db.session.add_all([parent, child])
+    db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        transfer_parenthood,
+        to_flags({"asset": child.id, "new_parent": parent.id}),
+        input="y\n",  # the existing confirmation of a move between accounts
+    )
+    check_command_ran_without_error(result)
+    assert child.parent_asset_id == parent.id
+    warning = (
+        f"gets parent 'new parent' (id {parent.id})"
+        f" from {'another organisation, ' if child_account else 'organisation '}'Test Prosumer Account'"
+    )
+    assert (warning in _flat(result.output)) is warns
+    assert ("Warning:" in result.output) is warns
+
+
+@pytest.mark.usefixtures("undo_new_rows")
+@pytest.mark.parametrize(
+    "option, moving, new_parent",
+    [
+        ("asset", "site", "device"),
+        ("asset", "site", "site"),
+        ("old_parent", "site", "device"),  # moves the building below its own device
+    ],
+)
+def test_transfer_parenthood_refuses_a_cycle(
+    app, db, setup_generic_asset_types, option, moving, new_parent
+):
+    """An asset cannot get itself or one of its descendants as its parent, as the API refuses, too."""
+    from flexmeasures.cli.data_edit import transfer_parenthood
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    assets: dict[str, GenericAsset] = {}
+    parent = None
+    for name in ("site", "building", "device"):
+        assets[name] = GenericAsset(
+            name=f"cycle {name}",
+            generic_asset_type_id=setup_generic_asset_types["battery"].id,
+            parent_asset=parent,
+        )
+        db.session.add(assets[name])
+        parent = assets[name]
+    db.session.commit()
+
+    result = app.test_cli_runner().invoke(
+        transfer_parenthood,
+        to_flags({option: assets[moving].id, "new_parent": assets[new_parent].id}),
+        input="y\n",
+    )
+    assert result.exit_code == 1
+    assert "itself or one of its descendants" in _flat(result.output)
+    assert [a.parent_asset for a in assets.values()] == [
+        None,
+        assets["site"],
+        assets["building"],
+    ]
+
+
+@pytest.mark.usefixtures("undo_new_rows")
+@pytest.mark.parametrize(
+    "parent_account, new_owner, warns",
+    [("Prosumer", "Supplier", True), ("Prosumer", "Prosumer", False)],
+)
+def test_transfer_ownership_warns_about_a_parent_left_in_another_organisation(
+    app, db, setup_accounts, setup_generic_asset_types, parent_account, new_owner, warns
+):
+    """Transferring an asset (and its children) away from its parent's organisation warns about the parent left behind."""
+    from flexmeasures.cli.data_edit import transfer_ownership
+    from flexmeasures.data.models.generic_assets import GenericAsset
+
+    asset_type = setup_generic_asset_types["battery"]
+    parent = GenericAsset(
+        name="staying parent",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts[parent_account].id,
+    )
+    db.session.add(parent)
+    db.session.flush()
+    child = GenericAsset(
+        name="moving child",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts["Dummy"].id,
+        parent_asset_id=parent.id,
+    )
+    db.session.add(child)
+    db.session.flush()
+    grandchild = GenericAsset(
+        name="moving grandchild",
+        generic_asset_type_id=asset_type.id,
+        account_id=setup_accounts["Dummy"].id,
+        parent_asset_id=child.id,
+    )
+    db.session.add(grandchild)
+    db.session.commit()
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(
+        transfer_ownership,
+        to_flags({"asset": child.id, "new_owner": setup_accounts[new_owner].id}),
+    )
+    check_command_ran_without_error(result)
+    assert child.account_id == grandchild.account_id == setup_accounts[new_owner].id
+    warning = (
+        f"Warning: asset 'moving child' (id {child.id}) of organisation 'Test Supplier Account'"
+        f" (id {setup_accounts['Supplier'].id}) gets parent 'staying parent' (id {parent.id})"
+        f" from another organisation, 'Test Prosumer Account' (id {setup_accounts['Prosumer'].id})."
+    )
+    assert (warning in _flat(result.output)) is warns
+    # only the asset itself gets a warning, not the grandchild, whose parent moves along
+    assert result.output.count("Warning:") == (1 if warns else 0)

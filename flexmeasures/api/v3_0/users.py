@@ -8,24 +8,35 @@ from webargs.flaskparser import use_kwargs, use_args
 from flask_security import current_user, auth_required
 from flask_security.recoverable import send_reset_password_instructions
 from flask_json import as_json
-from werkzeug.exceptions import Forbidden
-from flexmeasures.auth.policy import can_modify_role, check_access
+from werkzeug.exceptions import Forbidden, UnprocessableEntity
+from flexmeasures.auth.policy import (
+    can_manage_user_with_roles,
+    can_modify_role,
+    check_access,
+)
 
-from flexmeasures.data.models.audit_log import AuditLog, truncate_string
+from flexmeasures.data.models.audit_log import AuditLog
 from flexmeasures.data.models.user import User as UserModel, Account
 from flexmeasures.api.common.schemas.users import AccountIdField, UserIdField
 from flexmeasures.api.common.utils.api_utils import get_accessible_accounts
 from flexmeasures.data.queries.users import query_users_by_search_terms
 from flexmeasures.data.schemas.account import AccountSchema
 from flexmeasures.data.schemas.users import UserSchema
+from flexmeasures.data.services.automation_status import (
+    automations_run_by,
+    commit_refreshed_automation_statuses,
+)
 from flexmeasures.data.services.users import (
+    InvalidFlexMeasuresUser,
+    create_user_audit_log,
     reset_password,
     remove_cookie_and_token_access,
+    send_email_change_notice,
     set_random_password,
 )
 from flexmeasures.auth.decorators import permission_required_for_context
 from flexmeasures.data import db
-from flexmeasures.utils.time_utils import server_now
+from flexmeasures.utils.time_utils import as_user_time_isoformat
 from flexmeasures.api.common.schemas.generic_schemas import PaginationSchema
 
 """
@@ -42,6 +53,15 @@ account_schema = AccountSchema()
 
 
 class AuthRequestSchema(Schema):
+    include_refresh_token = fields.Bool(
+        data_key="include-refresh-token",
+        attribute="include-refresh-token",
+        load_default=False,
+        metadata={
+            "description": "Also issue a rotating refresh token and access-token expires-in (seconds).",
+            "example": True,
+        },
+    )
     email = fields.Str(
         required=True, metadata={"description": "The user's email address."}
     )
@@ -69,7 +89,7 @@ class UserAPIQuerySchema(PaginationSchema):
     sort_by = fields.Str(
         data_key="sort-by",
         required=False,
-        validate=validate.OneOf(["username", "email", "lastLogin", "lastSeen"]),
+        validate=validate.OneOf(["id", "username", "email", "lastLogin", "lastSeen"]),
     )
     account = AccountIdField(data_key="account", required=False)
     include_inactive = fields.Bool(load_default=False)
@@ -142,8 +162,8 @@ class UserAPI(FlaskView):
                           id: 1
                           timezone: Europe/Amsterdam
                           username: Test Prosumer User
-                          last_login_at: "2022-05-09T10:47:13.410321"
-                          last_seen_at: "2022-05-09T10:47:13.410321"
+                          last_login_at: "2022-05-09T12:47:13.410321+02:00"
+                          last_seen_at: "2022-05-09T12:47:13.410321+02:00"
             400:
               description: INVALID_REQUEST
             401:
@@ -172,16 +192,20 @@ class UserAPI(FlaskView):
 
         if sort_by is not None and sort_dir is not None:
             valid_sort_columns = {
+                "id": UserModel.id,
                 "username": UserModel.username,
                 "email": UserModel.email,
                 "lastLogin": UserModel.last_login_at,
                 "lastSeen": UserModel.last_seen_at,
             }
-
+            sort_column = valid_sort_columns[sort_by]
+            # Users who never logged in (or were never seen) come last in either direction,
+            # and the user ID breaks ties, so pages neither repeat nor skip users.
             query = query.order_by(
-                valid_sort_columns[sort_by].asc()
-                if sort_dir == "asc"
-                else valid_sort_columns[sort_by].desc()
+                (
+                    sort_column.asc() if sort_dir == "asc" else sort_column.desc()
+                ).nulls_last(),
+                UserModel.id,
             )
 
         if page is not None:
@@ -199,16 +223,8 @@ class UserAPI(FlaskView):
                     "flexmeasures_roles": [
                         role.name for role in user.flexmeasures_roles
                     ],
-                    "last_login_at": (
-                        user.last_login_at.isoformat()
-                        if user.last_login_at is not None
-                        else None
-                    ),
-                    "last_seen_at": (
-                        user.last_seen_at.isoformat()
-                        if user.last_seen_at is not None
-                        else None
-                    ),
+                    "last_login_at": as_user_time_isoformat(user.last_login_at),
+                    "last_seen_at": as_user_time_isoformat(user.last_seen_at),
                 }
                 for user in paginated_users.items
             ]
@@ -226,16 +242,8 @@ class UserAPI(FlaskView):
                     "flexmeasures_roles": [
                         role.name for role in user.flexmeasures_roles
                     ],
-                    "last_login_at": (
-                        user.last_login_at.isoformat()
-                        if user.last_login_at is not None
-                        else None
-                    ),
-                    "last_seen_at": (
-                        user.last_seen_at.isoformat()
-                        if user.last_seen_at is not None
-                        else None
-                    ),
+                    "last_login_at": as_user_time_isoformat(user.last_login_at),
+                    "last_seen_at": as_user_time_isoformat(user.last_seen_at),
                 }
                 for user in users
             ]
@@ -317,12 +325,17 @@ class UserAPI(FlaskView):
         """
         from flexmeasures.data.services.users import create_user
 
-        created_user = create_user(
-            username=user_data["username"],
-            email=user_data["email"],
-            account_name=user_data["account"].name,
-            password=user_data["email"],  # This will be set to a random password below
-        )
+        try:
+            created_user = create_user(
+                username=user_data["username"],
+                email=user_data["email"],
+                account_name=user_data["account"].name,
+                # This will be set to a random password below
+                password=user_data["email"],
+            )
+        except InvalidFlexMeasuresUser as exc:
+            # For instance, an email address whose domain accepts no mail.
+            raise UnprocessableEntity(str(exc)) from exc
         set_random_password(created_user)
         send_reset_password_instructions(created_user)
         db.session.commit()
@@ -367,8 +380,8 @@ class UserAPI(FlaskView):
                           id: 1
                           timezone: Europe/Amsterdam
                           username: Test Prosumer User
-                          last_login_at: "2022-05-09T10:47:13.410321"
-                          last_seen_at: "2022-05-09T10:47:13.410321"
+                          last_login_at: "2022-05-09T12:47:13.410321+02:00"
+                          last_seen_at: "2022-05-09T12:47:13.410321+02:00"
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS
             401:
@@ -398,6 +411,8 @@ class UserAPI(FlaskView):
             Any subset of user fields can be sent.
             If the user is not an (account-)admin, they can only edit a few of their own fields.
             User role updates require explicit permission for every role being added or removed, generally by a user with a higher access level than the role being updated. Unsupported, unknown, or otherwise unresolved roles are denied.
+            Changing another user's email address or active status requires having (or being allowed to add and remove) each of their roles,
+            so an account-admin cannot change these fields of an admin. When the email address changes, the previous address is notified.
 
             The following fields are not allowed to be updated at all:
             - id
@@ -436,8 +451,8 @@ class UserAPI(FlaskView):
                           id: 1
                           timezone: Europe/Amsterdam
                           username: Test Prosumer User
-                          last_login_at: "2022-05-09T10:47:13.410321"
-                          last_seen_at: "2022-05-09T10:47:13.410321"
+                          last_login_at: "2022-05-09T12:47:13.410321+02:00"
+                          last_seen_at: "2022-05-09T12:47:13.410321+02:00"
             400:
               description: INVALID_REQUEST, REQUIRED_INFO_MISSING, UNEXPECTED_PARAMS
             401:
@@ -460,10 +475,20 @@ class UserAPI(FlaskView):
             "flexmeasures_roles",
         ]
         audit_event = ""  # we audit-log relevant changes
+        old_email = None
         for k, v in [(k, v) for k, v in user_data.items() if k in allowed_fields]:
             if current_user.id == user.id and k in ("active", "flexmeasures_roles"):
                 raise Forbidden(
                     "Users who edit themselves cannot edit security-sensitive fields."
+                )
+            if (
+                k in ("email", "active")
+                and getattr(user, k) != v
+                and current_user.id != user.id
+                and not can_manage_user_with_roles(current_user, user)
+            ):
+                raise Forbidden(
+                    f"You are not allowed to change the {k} of a user with roles you do not have."
                 )
             # if flexmeasures_roles is not empty, check if the user can modify the role
             if k == "flexmeasures_roles" and (v or len(v) == 0):
@@ -494,16 +519,30 @@ class UserAPI(FlaskView):
                 remove_cookie_and_token_access(user)
             if k == "active" and old_value != v:
                 audit_event += f"Active status changed from '{old_value}' to '{v}'. "
+            if k == "email" and old_value != v:
+                old_email = old_value
+                audit_event += f"Email changed from '{old_value}' to '{v}'. "
         if audit_event:
             user_audit_log = create_user_audit_log(audit_event, user)
             db.session.add(user_audit_log)
         db.session.add(user)
         try:
-            db.session.commit()
+            db.session.flush()
         except IntegrityError as ie:
+            db.session.rollback()
             return (
                 dict(message="Duplicate user already exists", detail=ie._message()),
                 400,
+            )
+        if old_email is not None:
+            # commit only if the previous address could be told about the change
+            send_email_change_notice(user, old_email)
+        db.session.commit()
+        if any(k in user_data for k in ("active", "flexmeasures_roles", "username")):
+            # Whether the automations that run as this user can run follows from their roles and whether they are active,
+            # and their status names them. This comes after the commit, as working it out may roll back the session.
+            commit_refreshed_automation_statuses(
+                automations_run_by([user.id]), after=f"user {user.id} was edited"
             )
         return user_schema.dump(user), 200
 
@@ -524,6 +563,7 @@ class UserAPI(FlaskView):
             and also sends an email for resetting the password to the user.
 
             Users can reset their own passwords. Only admins can use this endpoint to reset passwords of other users.
+            Resetting another user's password requires having (or being allowed to add and remove) each of their roles.
           parameters:
             - in: path
               name: id
@@ -544,6 +584,12 @@ class UserAPI(FlaskView):
           tags:
             - Users
         """
+        if current_user.id != user.id and not can_manage_user_with_roles(
+            current_user, user
+        ):
+            raise Forbidden(
+                "You are not allowed to reset the password of a user with roles you do not have."
+            )
         reset_password(user)
         # commit only if sending instructions worked, as well
         db.session.commit()
@@ -601,7 +647,7 @@ class UserAPI(FlaskView):
                       value:
                         data:
                           - event: 'User test user deleted'
-                            event_datetime: '2021-01-01T00:00:00'
+                            event_datetime: '2021-01-01T00:00:00+01:00'
                             active_user_name: 'Test user'
                         num-records: 1
                         filtered-records: 1
@@ -646,7 +692,7 @@ class UserAPI(FlaskView):
             response = [
                 {
                     "event": audit_log.event,
-                    "event_datetime": audit_log.event_datetime.isoformat(),
+                    "event_datetime": as_user_time_isoformat(audit_log.event_datetime),
                     "active_user_name": audit_log.active_user_name,
                     "active_user_id": audit_log.active_user_id,
                 }
@@ -664,7 +710,7 @@ class UserAPI(FlaskView):
             audit_logs_response = [
                 {
                     "event": audit_log.event,
-                    "event_datetime": audit_log.event_datetime.isoformat(),
+                    "event_datetime": as_user_time_isoformat(audit_log.event_datetime),
                     "active_user_name": audit_log.active_user_name,
                     "active_user_id": audit_log.active_user_id,
                 }
@@ -678,26 +724,3 @@ class UserAPI(FlaskView):
             }
 
         return response, 200
-
-
-def create_user_audit_log(audit_event: str, user: UserModel):
-    """
-    Create audit log entry for changes on the user
-    """
-    active_user_id, active_user_name = None, None
-    if hasattr(current_user, "id"):
-        active_user_id, active_user_name = (
-            current_user.id,
-            current_user.username,
-        )
-    return AuditLog(
-        event_datetime=server_now(),
-        event=truncate_string(
-            f"Updated user {user.username!r} (ID: {user.id}): {audit_event.strip()}",
-            500,
-        ),
-        active_user_id=active_user_id,
-        active_user_name=active_user_name,
-        affected_user_id=user.id,
-        affected_account_id=user.account_id,
-    )
