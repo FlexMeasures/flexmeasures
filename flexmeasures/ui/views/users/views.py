@@ -52,6 +52,7 @@ def render_user(user: User | None, msg: str | None = None):
         can_reset_password = False
 
     roles = {}
+    role_ids = {}
     role_descriptions = {}
     role_rank = {name: rank for rank, name in enumerate(ROLE_DISPLAY_ORDER)}
 
@@ -64,6 +65,8 @@ def render_user(user: User | None, msg: str | None = None):
     )
     for role in available_roles:
         role_descriptions[role.name] = role.description or ""
+        # Every role's ID is kept, so that a role the editor does not offer (like admin) keeps its ID when the form is submitted.
+        role_ids[role.name] = role.id
         if role.name != ADMIN_ROLE:
             roles[role.name] = role.id
 
@@ -82,6 +85,7 @@ def render_user(user: User | None, msg: str | None = None):
         user=user,
         user_roles=user_roles,
         roles=roles,
+        role_ids=role_ids,
         role_descriptions=role_descriptions,
         role_display_order=ROLE_DISPLAY_ORDER,
         asset_count=user.account.number_of_assets,

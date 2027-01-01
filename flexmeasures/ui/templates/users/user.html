@@ -145,6 +145,7 @@
   </div>
 </div>
 
+{% set own_profile = user.id == current_user.id %}
 <!-- Edit User Modal -->
 <div class="modal fade modal-xl" id="editUserModal" tabindex="-1" aria-labelledby="editUserModalLabel"
   aria-hidden="true">
@@ -173,24 +174,30 @@
           <div class="mb-3">
             <label for="tagsInput" class="form-label">Roles</label>
             <div class="input-group">
-              <select class="form-select" id="tagsInput" aria-label="Default select example">
+              <select class="form-select" id="tagsInput" aria-label="Default select example" {% if own_profile %}disabled{% endif %}>
                 <option selected>Select Role</option>
                 {% for role in roles %}
                 <option value="{{ role }}">{{ role }}{% if role_descriptions[role] %} — {{ role_descriptions[role] }}{% endif %}</option>
                 {% endfor %}
               </select>
-              <button class="btn btn-outline-secondary" type="button" id="addRoleBtn">Add</button>
+              <button class="btn btn-outline-secondary" type="button" id="addRoleBtn" {% if own_profile %}disabled{% endif %}>Add</button>
             </div>
             <div id="rolesContainer" class="mt-2 d-flex flex-wrap gap-2">
             </div>
-            <input type="hidden" name="roles" id="rolesHiddenInput">
+            <input type="hidden" name="roles" id="rolesHiddenInput" {% if own_profile %}disabled{% endif %}>
             <div class="form-text">Roles add permissions. Remove account-member when assigning account-reader or account-data-integrator access.</div>
+            {% if own_profile %}
+            <div class="form-text">You cannot change your own roles; ask someone who may manage users in your organisation.</div>
+            {% endif %}
           </div>
 
           <div class="mb-3 form-check">
             <input type="checkbox" class="form-check-input" id="active" name="active" {% if user.active %} checked {%
-              endif %}>
+              endif %} {% if own_profile %}disabled{% endif %}>
             <label class="form-check-label" for="active">Active</label>
+            {% if own_profile %}
+            <div class="form-text">You cannot change your own active status; ask someone who may manage users in your organisation.</div>
+            {% endif %}
           </div>
           <button type="submit" class="btn btn-primary create-button">Save changes</button>
         </form>
@@ -211,13 +218,19 @@
 {% endif %}
 {% endif %}
 
-<script>
+<script type="module">
+  import { roleIdsForRoleNames, userUpdatePayload } from "{{ url_for('flexmeasures_ui.static', filename='js/user-editor.js') }}?v={{ flexmeasures_version }}";
+  import { extractApiErrorMessage } from "{{ url_for('flexmeasures_ui.static', filename='js/ui-utils.js') }}?v={{ flexmeasures_version }}";
+
   const editUserModal = document.getElementById('editUserModal');
   const editUserForm = document.getElementById('editUserForm');
   const userRoles = JSON.parse('{{ user_roles | tojson }}');
-  const allRoles = JSON.parse('{{ roles | tojson }}');
+  const roleIds = JSON.parse('{{ role_ids | tojson }}');
+  const assignableRoles = JSON.parse('{{ roles | tojson }}');
   const roleDescriptions = {{ role_descriptions | tojson }};
   const roleRank = new Map({{ role_display_order | tojson }}.map((role, index) => [role, index]));
+  // The API forbids editing one's own roles and active status, and the form disables those inputs.
+  const canEditSecurityFields = {{ (not own_profile) | tojson }};
   let currentRoles = new Set(); // Use a Set to store unique roles easily
   const user = {
     id: {{ user.id | string | tojson }},
@@ -225,37 +238,23 @@
     email: {{ user.email | tojson }},
     timezone: {{ user.timezone | tojson }},
     active: '{{ user.active | tojson }}',
-    flexmeasures_roles: userRoles.map(role => allRoles[role]),
+    flexmeasures_roles: roleIdsForRoleNames(userRoles, roleIds),
   };
 
   // Handle form submission
   editUserForm.addEventListener('submit', async function (event) {
     event.preventDefault(); // Prevent the default form submission
 
-    const data = Object.fromEntries(new FormData(editUserForm).entries());
-    delete data.roles;
-    data.flexmeasures_roles = Array.from(currentRoles).map(role => allRoles[role]);
-    data.active = `${data.active === 'on'}`;
-
-    // remove unmodified fields
-    const modifiedFields = Object.keys(data).reduce((acc, key) => {
-      if (data[key] !== user[key]) {
-        if (Array.isArray(data[key])) {
-          // check if the arrays are equal
-          if (JSON.stringify(data[key]) !== JSON.stringify(user[key])) {
-            acc[key] = data[key];
-          }
-        } else {
-          acc[key] = data[key];
-        }
-
-      }
-      return acc;
-    }, {});
-
+    const payload = userUpdatePayload({
+      fields: Object.fromEntries(new FormData(editUserForm).entries()),
+      currentRoles,
+      roleIds,
+      user,
+      canEditSecurityFields,
+    });
 
     // Check if there are any modified fields
-    if (Object.keys(modifiedFields).length === 0) {
+    if (Object.keys(payload).length === 0) {
       showToast('No changes made to the user details.', 'info');
       return;
     }
@@ -265,7 +264,7 @@
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(modifiedFields)
+      body: JSON.stringify(payload)
     });
 
     if (response.ok) {
@@ -275,15 +274,9 @@
         window.location.reload();
       }, 1000);
     } else {
-      const errorData = await response.json();
-      let errorMessage;
-      if (typeof errorData.message === 'object') {
-        errorMessage = Object.entries(errorData.message.json).map(([key, value]) => value).join(', ');
-      } else {
-        errorMessage = errorData.message || 'An unknown error occurred.';
-      }
-
-      showToast('Error: ' + errorMessage, 'error');
+      // A validation error names its fields, nested ones included, rather than stringifying them as [object Object].
+      const errorData = await response.json().catch(() => null);
+      showToast('Error: ' + extractApiErrorMessage(errorData, response.statusText), 'error');
     }
   });
 
@@ -327,15 +320,18 @@
         tagName.textContent = role;
         tagSpan.appendChild(tagName);
 
-        const removeBtn = document.createElement('button');
-        removeBtn.type = 'button';
-        removeBtn.className = 'btn-close btn-close-white ms-2';
-        removeBtn.setAttribute('aria-label', `Remove ${role}`);
-        removeBtn.onclick = () => {
-          currentRoles.delete(role);
-          renderTags(); // Re-render to update the display
-        };
-        tagSpan.appendChild(removeBtn);
+        // One's own roles cannot be changed, so they are shown without a way to remove them.
+        if (canEditSecurityFields) {
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button';
+          removeBtn.className = 'btn-close btn-close-white ms-2';
+          removeBtn.setAttribute('aria-label', `Remove ${role}`);
+          removeBtn.onclick = () => {
+            currentRoles.delete(role);
+            renderTags(); // Re-render to update the display
+          };
+          tagSpan.appendChild(removeBtn);
+        }
         rolesContainer.appendChild(tagSpan);
         if (description) {
           new bootstrap.Tooltip(tagSpan, { container: 'body', customClass: 'user-role-tooltip' });
@@ -347,7 +343,7 @@
     function addRole() {
       const tagValue = tagsInput.value.trim();
       if (tagValue && !currentRoles.has(tagValue)) { // Check if not empty and not already added
-        const isValidTag = true ? allRoles[tagValue] : false
+        const isValidTag = Boolean(assignableRoles[tagValue]);
         if (!isValidTag) {
           showToast('Invalid role name. Please choose a valid role.', 'error');
           tagsInput.value = '';

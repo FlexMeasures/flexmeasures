@@ -97,6 +97,7 @@ Bugfixes
 * ``flexmeasures roles add`` and ``flexmeasures roles remove`` also work for inactive users, where adding a role used to report success without adding it [see `PR #3166 <https://www.github.com/FlexMeasures/flexmeasures/pull/3166>`_]
 * The audit log also records changes to a user that a host makes with the CLI: activating or deactivating the user, adding or removing a role, and resetting the user's access; password changes and resets now also show up in the audit log of the user's organisation [see `PR #3167 <https://www.github.com/FlexMeasures/flexmeasures/pull/3167>`_]
 
+* Editing a user with the ``admin`` role no longer sends a null role, which the API refused with a 422, and a refused edit now names the field the API objects to rather than showing ``[object Object]``; a user's own roles and active status are shown but cannot be edited, as the API already forbade [see `PR #3051 <https://www.github.com/FlexMeasures/flexmeasures/pull/3051>`_]
 
 v1.2.2 | December 29, 2026
 ============================
