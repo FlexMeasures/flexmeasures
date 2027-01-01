@@ -40,6 +40,38 @@ def ensure_local_timezone(
         return dt.tz_localize(tz_name)
 
 
+def ensure_absolute_arithmetic(dt: datetime | None) -> datetime | None:
+    """Make sure that adding a timedelta to the datetime moves it by that much actual time.
+
+    A plain datetime in a region's timezone from zoneinfo or dateutil is moved on the wall clock instead:
+    the result is an hour off across a daylight saving time (DST) transition,
+    and it loses its `fold`, so a time in the repeated hour moves to the first occurrence of that hour.
+    Subtracting or comparing two such datetimes goes by the wall clock, too.
+    With pandas 3, `pd.Timestamp.to_pydatetime` returns such a datetime for any timestamp in a region's timezone.
+
+    Only such a datetime is converted, to a pd.Timestamp of the same instant in the same timezone.
+    Anything else is returned as is: a pd.Timestamp, and a datetime that is naive, in UTC, at a fixed offset or in a pytz timezone.
+
+    >>> from zoneinfo import ZoneInfo
+    >>> dt = datetime(2026, 3, 29, 3, 30, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    >>> (dt - timedelta(hours=1)).astimezone(timezone.utc).isoformat()
+    '2026-03-29T01:30:00+00:00'
+    >>> (ensure_absolute_arithmetic(dt) - timedelta(hours=1)).astimezone(timezone.utc).isoformat()
+    '2026-03-29T00:30:00+00:00'
+    """
+    if (
+        dt is None
+        or isinstance(dt, pd.Timestamp)
+        or dt.tzinfo is None
+        # A pytz timezone holds one fixed offset per datetime, so its arithmetic is absolute already.
+        or isinstance(dt.tzinfo, pytz.tzinfo.BaseTzInfo)
+        # Without a datetime to go by, only a timezone with a fixed offset knows its offset.
+        or dt.tzinfo.utcoffset(None) is not None
+    ):
+        return dt
+    return pd.Timestamp(dt)
+
+
 def as_server_time(dt: datetime) -> datetime:
     """The datetime represented in the timezone of the FlexMeasures platform.
     If dt is naive, we assume it is UTC time.
