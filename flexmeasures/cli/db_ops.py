@@ -60,9 +60,12 @@ def dump():
     $ docker cp <container>:<your-dump-filename> .
 
     $ docker stop <container>; docker rm <container>
+
+    This refuses a database that stores its time series data with TimescaleDB, as restoring such a dump would not bring that data back.
     """
     db_uri = libpq_uri(app.config.get("SQLALCHEMY_DATABASE_URI"))
     db_host_and_db_name = db_uri.split("@")[-1]
+    _refuse_to_dump_hypertable()
     click.echo(f"Backing up {db_host_and_db_name} database")
     db_name = db_host_and_db_name.split("/")[-1]
     # time-code-ok: names a file for whoever makes the dump, by the clock of their own machine
@@ -137,6 +140,27 @@ def restore(file: str):
         _report_tool_did_not_run("pg_restore", e)
         click.secho("db restore unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
+
+
+def _refuse_to_dump_hypertable():
+    """Abort if the beliefs are in a TimescaleDB hypertable.
+
+    A dump with only data holds them in the tables of TimescaleDB's chunks, which a restore does not find,
+    so the dump would seem fine until someone needs it.
+    """
+    try:
+        if not timescaledb.is_hypertable(db.session):
+            return
+    except DBAPIError:
+        return  # pg_dump will say what is wrong with the database
+    click.secho(
+        "This database stores its time series data with TimescaleDB, and restoring a dump made by this command would not bring that data back."
+        " Use TimescaleDB's own procedure for backups instead, or first go back to a plain table with `flexmeasures db-ops disable-timescaledb`."
+        " See https://flexmeasures.readthedocs.io/latest/host/data.html#host-data-timescaledb",
+        **MsgStyle.ERROR,
+    )
+    click.secho("db dump unsuccessful", **MsgStyle.ERROR)
+    raise click.Abort()
 
 
 def _holds_structure(contents: str) -> bool:

@@ -616,6 +616,7 @@ def test_beliefs_are_restored_without_a_search_path(
     """Inserting beliefs works with an empty search path, as pg_restore sets it, and still records their sources.
 
     pg_restore itself may not be installed where the tests run, so this takes the step in which it used to fail.
+    CI runs the real thing in ci/check_dump_and_restore.sh.
     """
     session = fresh_db.session
     recorded = select(SensorDataSource.sensor_id, SensorDataSource.source_id)
@@ -637,6 +638,45 @@ def test_beliefs_are_restored_without_a_search_path(
     restored = session.execute(text("SELECT count(*) FROM timed_belief")).scalar_one()
     assert restored == beliefs
     assert set(session.execute(recorded).all()) == before
+
+
+@pytest.mark.parametrize("on_timescaledb", [True, False])
+def test_dump_refuses_beliefs_on_timescaledb(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+    monkeypatch,
+    on_timescaledb,
+):
+    """A dump with only data would not bring beliefs in a hypertable back, so we say so when the dump is made, not when someone needs it.
+
+    Having the extension is fine, as TimescaleDB's own Docker images install it into every new database.
+    """
+    from flexmeasures.cli import db_ops
+
+    timescaledb.ensure_extension(fresh_db.session)
+    if on_timescaledb:
+        timescaledb.convert_to_hypertable(fresh_db.session, "7 days")
+    fresh_db.session.commit()
+    commands = []
+
+    def fake_pg_dump(command, **kwargs):
+        commands.append(command[0])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(db_ops.subprocess, "run", fake_pg_dump)
+    result = app.test_cli_runner().invoke(db_ops.dump)
+
+    if on_timescaledb:
+        assert result.exit_code != 0
+        assert "disable-timescaledb" in result.output
+        assert "db dump unsuccessful" in result.output
+        assert commands == []
+    else:
+        check_command_ran_without_error(result)
+        assert commands == ["pg_dump"]
 
 
 DATA_ONLY_CONTENTS = """;
