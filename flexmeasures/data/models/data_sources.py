@@ -294,6 +294,8 @@ class DataGenerator:
 
         source_info["source_type"] = cls.__data_generator_base__
         source_info["model"] = cls.__name__
+        if hasattr(cls, "__version__"):
+            source_info["version"] = str(cls.__version__)
 
         return source_info
 
