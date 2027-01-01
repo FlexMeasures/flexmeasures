@@ -74,7 +74,7 @@ def test_a_nested_validation_error_names_its_fields(assert_js):
             "Unprocessable Entity",
         );
         eq("the error names the role's field", message,
-           "<b>flexmeasures_roles.1</b>: Field may not be null.");
+           "flexmeasures_roles.1: Field may not be null.");
         check("no part of it is stringified as an object", !message.includes("[object Object]"), message);
         """)
 
