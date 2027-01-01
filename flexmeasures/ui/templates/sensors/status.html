@@ -108,13 +108,6 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
   let jobsQueue = "";
 
   // Cells below are rendered as HTML and carry user-defined names, so escape what goes into them.
-  function escapeHtml(text) {
-    return String(text ?? "").replace(/[&<>"']/g, c => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-    }[c]));
-  }
-
-  // escape, as these cells are rendered as HTML and may contain user-defined names
   function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, c => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -136,13 +129,13 @@ Sensors shown on this page are the ones relevant for correct functioning of the 
     return {
       sensor_info: `${escapeHtml(sensor.name)} (<a href="/sensors/${sensor.id}">${sensor.id}</a>)
         <span class="fa fa-info" title="Resolution: ${escapeHtml(sensor.resolution)}, Relation: ${escapeHtml(sensor.relation)}" style="margin-left: 10px;"></span>`,
-      asset: `${escapeHtml(sensor["asset-name"])} (<a href="/assets/${sensor["asset-id"]}">${sensor["asset-id"]}</a>)`,
+      asset: `${escapeHtml(sensor["asset-name"])} (<a href="/assets/${escapeHtml(sensor["asset-id"])}">${escapeHtml(sensor["asset-id"])}</a>)`,
       "source-type": escapeHtml(sensor["source-type"] || "None"),
       "staleness-since": `
-        <span title="${sensor["staleness-since"] ? sensor["staleness-since"] : 'Never'}">
+        <span title="${escapeHtml(sensor["staleness-since"] || "Never")}">
           ${
             sensor["staleness-since"] ?
-              getHumanFriendlyDeltaOrTimeStr(sensor["staleness-since"]) :
+              escapeHtml(getHumanFriendlyDeltaOrTimeStr(sensor["staleness-since"])) :
               "Never"
           }
         </span>
