@@ -141,9 +141,14 @@ def test_toggling_active_status_is_recorded_in_audit_log(
 def test_deactivating_user_invalidates_sessions_and_tokens(
     app, fresh_db, setup_roles_users_fresh_db
 ):
-    """Sessions and tokens from before the deactivation stay invalid once the user is activated again."""
+    """Sessions and tokens from before the deactivation stay invalid once the user is activated again.
+
+    The user keeps their two-factor authentication setup, so they still need their second factor to log in.
+    """
     user = find_user_by_email(EMAIL)
     user_id = user.id
+    app.security.datastore.tf_set(user, "authenticator", totp_secret="a secret")
+    fresh_db.session.commit()
     headers = {"Authorization": user.get_auth_token()}
     session_client = app.test_client()
     with session_client.session_transaction() as session:
@@ -169,3 +174,7 @@ def test_deactivating_user_invalidates_sessions_and_tokens(
 
     assert run(app, "users", "activate", EMAIL)
     assert statuses() == [401, 401]
+
+    user = find_user_by_email(EMAIL)
+    assert user.tf_primary_method == "authenticator"
+    assert user.tf_totp_secret == "a secret"
