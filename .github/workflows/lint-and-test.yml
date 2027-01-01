@@ -108,6 +108,16 @@ jobs:
             createdb --template=flexmeasures_test "flexmeasures_test_gw$i"
           done
 
+      - name: Check that a dump can be restored
+        # With the real pg_dump and pg_restore, which the tests can't count on. Once is enough.
+        # pg_dump refuses a server that is newer than itself, and the runner's own version is older, so this takes the client from PostgreSQL's repository.
+        if: ${{ matrix.coverage == 'yes' }}
+        run: |
+          sudo apt-get -y --no-install-recommends install postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get -y --no-install-recommends install postgresql-client-17
+          PATH="/usr/lib/postgresql/17/bin:$PATH" ci/check_dump_and_restore.sh
+
       - name: Run all tests (and record coverage, on one Python version)
         # NB the --ignore and -k "not ..." statements are not used to ignore test modules,
         # but only to ignore some modules with doctests that do not (yet) pass (e.g. requiring app contexts)

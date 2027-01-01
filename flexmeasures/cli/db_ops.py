@@ -1,9 +1,13 @@
 """CLI commands for saving, resetting, etc of the database"""
 
 from datetime import datetime
+from pathlib import Path
+import re
 import subprocess
+import tempfile
 from typing import NoReturn
 
+from alembic.runtime.migration import MigrationContext
 from flask import current_app as app
 from flask.cli import with_appcontext
 import flask_migrate as migrate
@@ -18,7 +22,7 @@ from flexmeasures.data.services import timescaledb
 
 @click.group("db-ops", cls=LoggedClickExceptionGroup)
 def fm_db_ops():
-    """FlexMeasures: Reset, Dump/Restore or Save/Load the DB data."""
+    """FlexMeasures: Reset or Dump/Restore the DB data."""
 
 
 @fm_db_ops.command()
@@ -56,9 +60,12 @@ def dump():
     $ docker cp <container>:<your-dump-filename> .
 
     $ docker stop <container>; docker rm <container>
+
+    This refuses a database that stores its time series data with TimescaleDB, as restoring such a dump would not bring that data back.
     """
     db_uri = libpq_uri(app.config.get("SQLALCHEMY_DATABASE_URI"))
     db_host_and_db_name = db_uri.split("@")[-1]
+    _refuse_to_dump_hypertable()
     click.echo(f"Backing up {db_host_and_db_name} database")
     db_name = db_host_and_db_name.split("/")[-1]
     # time-code-ok: names a file for whoever makes the dump, by the clock of their own machine
@@ -84,7 +91,7 @@ def dump():
         click.secho("db dump unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
     except OSError as e:
-        click.secho(f"Could not run pg_dump: {e.strerror}", **MsgStyle.ERROR)
+        _report_tool_did_not_run("pg_dump", e)
         click.secho("db dump unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
 
@@ -101,15 +108,27 @@ def restore(file: str):
         % flexmeasures db-ops reset
         % flexmeasures db-ops restore FILE
 
+    The database keeps its own record of which migrations it had (the alembic_version table),
+    as that describes its structure, which does not come from the dump.
+    If the dump was made at another revision, this says so, as migrations do not change data that is restored after they ran.
     """
 
     db_uri = libpq_uri(app.config.get("SQLALCHEMY_DATABASE_URI"))
     db_host_and_db_name = db_uri.split("@")[-1]
     click.echo(f"Restoring {db_host_and_db_name} database from file {file}")
-    # An argument list rather than a shell command, so that no character in the URI (e.g. in a password) can break it.
-    command_for_restoring = ["pg_restore", "-d", db_uri, file]
     try:
-        subprocess.run(command_for_restoring, check=True)
+        contents = subprocess.run(
+            ["pg_restore", "--list", file], check=True, stdout=subprocess.PIPE
+        ).stdout.decode()
+        _warn_about_other_revision(file, contents)
+        with tempfile.TemporaryDirectory() as directory:
+            list_file = Path(directory) / "contents.list"
+            list_file.write_bytes(_leave_out_alembic_version(contents).encode())
+            # An argument list rather than a shell command, so that no character in the URI (e.g. in a password) can break it.
+            subprocess.run(
+                ["pg_restore", f"--use-list={list_file}", "-d", db_uri, file],
+                check=True,
+            )
         click.secho("db restore successful", **MsgStyle.SUCCESS)
 
     # We report the exit code rather than the exception, whose command includes the URI and thus the password.
@@ -118,9 +137,103 @@ def restore(file: str):
         click.secho("db restore unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
     except OSError as e:
-        click.secho(f"Could not run pg_restore: {e.strerror}", **MsgStyle.ERROR)
+        _report_tool_did_not_run("pg_restore", e)
         click.secho("db restore unsuccessful", **MsgStyle.ERROR)
         raise click.Abort()
+
+
+def _refuse_to_dump_hypertable():
+    """Abort if the beliefs are in a TimescaleDB hypertable.
+
+    A dump with only data holds them in the tables of TimescaleDB's chunks, which a restore does not find,
+    so the dump would seem fine until someone needs it.
+    """
+    try:
+        if not timescaledb.is_hypertable(db.session):
+            return
+    except DBAPIError:
+        return  # pg_dump will say what is wrong with the database
+    click.secho(
+        "This database stores its time series data with TimescaleDB, and restoring a dump made by this command would not bring that data back."
+        " Use TimescaleDB's own procedure for backups instead, or first go back to a plain table with `flexmeasures db-ops disable-timescaledb`."
+        " See https://flexmeasures.readthedocs.io/latest/host/data.html#host-data-timescaledb",
+        **MsgStyle.ERROR,
+    )
+    click.secho("db dump unsuccessful", **MsgStyle.ERROR)
+    raise click.Abort()
+
+
+def _holds_structure(contents: str) -> bool:
+    """Whether a dump also creates the tables, rather than only filling them, given its table of contents."""
+    return bool(
+        re.search(r"^\d+; \d+ \d+ TABLE \S+ alembic_version ", contents, re.MULTILINE)
+    )
+
+
+def _warn_about_other_revision(file: str, contents: str):
+    """Say so if a dump with only data was made at another database revision than that of the database to restore into.
+
+    The migrations between the two already ran on that database, so they will not change the data that is restored now,
+    and a table with a column that was renamed or removed in between will not be restored at all.
+    """
+    if _holds_structure(contents):
+        return
+    dumped = subprocess.run(
+        ["pg_restore", "--data-only", "--table=alembic_version", "--file=-", file],
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout.decode()
+    rows = re.search(
+        r"^COPY \S+ \(version_num\) FROM stdin;\n(.*?)^\\\.$",
+        dumped,
+        re.MULTILINE | re.DOTALL,
+    )
+    dump_revisions = set(rows.group(1).split()) if rows else set()
+    try:
+        with app.db.engine.connect() as connection:
+            database_revisions = set(
+                MigrationContext.configure(connection).get_current_heads()
+            )
+    except DBAPIError:
+        return  # pg_restore will say what is wrong with the database
+    if dump_revisions and database_revisions and dump_revisions != database_revisions:
+        click.secho(
+            f"This dump was made at database revision {' and '.join(sorted(dump_revisions))},"
+            f" but this database is at {' and '.join(sorted(database_revisions))}."
+            " Migrations between the two will not change the restored data, and tables with a renamed or removed column will not be restored."
+            " How to restore a dump from an older version, and then upgrade it:"
+            " https://flexmeasures.readthedocs.io/latest/host/data.html#restore-older-dump",
+            **MsgStyle.WARN,
+        )
+
+
+def _leave_out_alembic_version(contents: str) -> str:
+    """Comment out the data of the alembic_version table in the table of contents of a dump, as listed by pg_restore.
+
+    A database that got its structure from `db-ops reset` or `db upgrade` has that data already,
+    so restoring it fails on a duplicate key,
+    or leaves the database at two revisions if the dump is from another one.
+    A dump that also holds the structure is left as is, as it is meant for an empty database.
+    """
+    if _holds_structure(contents):
+        return contents
+    return re.sub(
+        r"^(?=\d+; \d+ \d+ TABLE DATA \S+ alembic_version )",
+        ";",
+        contents,
+        flags=re.MULTILINE,
+    )
+
+
+def _report_tool_did_not_run(tool: str, error: OSError):
+    """Say why pg_dump or pg_restore could not be started, and what to do if it is not installed."""
+    click.secho(f"Could not run {tool}: {error.strerror}", **MsgStyle.ERROR)
+    if isinstance(error, FileNotFoundError):
+        click.echo(
+            f"{tool} comes with PostgreSQL's client tools, which are not installed here (or not on the PATH)."
+            " The FlexMeasures Docker image does not have them, but the container of your database does."
+            f" How to run {tool} there: https://flexmeasures.readthedocs.io/latest/host/data.html#import-from-another-database"
+        )
 
 
 @fm_db_ops.command("enable-timescaledb")

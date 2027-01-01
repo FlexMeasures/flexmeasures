@@ -97,6 +97,7 @@ Bugfixes
 * Revoking a connector while it checks in no longer tells the connector that its user was deactivated rather than that it was revoked [see `PR #3138 <https://www.github.com/FlexMeasures/flexmeasures/pull/3138>`_]
 * ``flexmeasures roles add`` and ``flexmeasures roles remove`` also work for inactive users, where adding a role used to report success without adding it [see `PR #3166 <https://www.github.com/FlexMeasures/flexmeasures/pull/3166>`_]
 * The audit log also records changes to a user that a host makes with the CLI: activating or deactivating the user, adding or removing a role, and resetting the user's access; password changes and resets now also show up in the audit log of the user's organisation [see `PR #3167 <https://www.github.com/FlexMeasures/flexmeasures/pull/3167>`_]
+* Restoring a database with ``flexmeasures db-ops restore`` brings back the time series data again, which it lost since v1.1.0 (dumps made with those versions are complete, and can be restored now), and restoring a dump from before an upgrade no longer blocks later upgrades; the hosting docs show how to dump and restore with Docker, and how to restore a dump from an older version [see `PR #3168 <https://www.github.com/FlexMeasures/flexmeasures/pull/3168>`_]
 
 
 v1.2.2 | December 29, 2026

@@ -221,6 +221,7 @@ On the to-be-exported database:
 
 
 .. note:: Only the data gets dumped here.
+          ``pg_dump`` warns about circular foreign-key constraints on ``generic_asset`` and ``account``. You can ignore that: each refers to itself only, which a restore can handle.
 
 Then, we create the structure in our database anew, based on the data model given by the local codebase:
 
@@ -236,8 +237,51 @@ Then we import the data dump we made earlier:
    $ flexmeasures db-ops restore <DATABASE DUMP FILENAME>
 
 
-A potential ``alembic_version`` error should not prevent other data tables from being restored.
+The command ends with "db restore successful". If it reports an error instead, some of the data is missing.
+If the dump comes from an older version of FlexMeasures, follow :ref:`the steps for older dumps <restore-older-dump>` instead.
 You can also choose to import a complete db dump into a freshly created database, of course.
+
+These commands run ``pg_dump`` and ``pg_restore``, which come with PostgreSQL (use a version that is not older than your database server).
+The FlexMeasures Docker image does not have them, but the container of the database does, so run them there.
+For example, with the database of our ``docker-compose.yml`` (see :ref:`docker-compose`), on the side of the export:
+
+.. code-block:: bash
+
+   $ docker compose exec -T dev-db pg_dump -U fm-dev-db-user --data-only --exclude-table=alembic_version --no-owner --no-privileges --format=c fm-dev-db > flexmeasures.dump
+
+and on the side of the import:
+
+.. code-block:: bash
+
+   $ docker compose exec server flexmeasures db-ops reset
+   $ docker compose exec -T dev-db pg_restore -U fm-dev-db-user -d fm-dev-db < flexmeasures.dump
+
+(``alembic_version`` is left out, as your database has its own record of which migrations it had. ``flexmeasures db-ops restore`` skips it, too.)
+
+.. _restore-older-dump:
+
+**A dump from an older version of FlexMeasures** needs the structure of that version first, and the upgrade after that.
+Restored right into the current structure, it misses the migrations that change data, and a table with a column that was renamed or removed since is not restored at all (such as the automations of version 1.1).
+``flexmeasures db-ops restore`` warns about this, and names the revision at which the dump was made (on the side of the export, ``flexmeasures db current`` tells, too).
+Start from a new, empty database (with the extensions from above), rather than with ``flexmeasures db-ops reset``:
+
+.. code-block:: bash
+
+   $ flexmeasures db upgrade <REVISION OF THE DUMP>
+   $ psql -d <DATABASE NAME> -c "TRUNCATE role CASCADE"  # a migration may have added roles, which the dump has, too
+   $ flexmeasures db-ops restore <DATABASE DUMP FILENAME>
+   $ flexmeasures db upgrade
+
+.. note:: Restoring into a database whose tables were made with FlexMeasures 1.1.0 to 1.1.6, or 1.2.0 to 1.2.2, loses all time series data (beliefs): ``flexmeasures db-ops restore`` then says that ``relation "sensor_data_source" does not exist``.
+          The dump itself is complete, so you can restore it again.
+          With a newer 1.1 or 1.2 version, do not skip ``flexmeasures db-ops reset`` before that: it is what corrects an existing database (from 1.3.0, ``flexmeasures db upgrade`` does so, too).
+          To restore with one of the versions above, use a dump that was made with that same version, and run this between ``flexmeasures db-ops reset`` and ``flexmeasures db-ops restore``, as the database user of FlexMeasures:
+
+          .. code-block:: bash
+
+             $ psql -d <DATABASE NAME> -c "ALTER FUNCTION record_sensor_data_sources() SET search_path FROM CURRENT"
+
+          The restore still ends in "db restore unsuccessful" on these versions, because of a duplicate key in ``alembic_version``. You can ignore that error, but no other.
 
 .. note:: To make sure passwords will be decrypted correctly when you authenticate, set the same SECURITY_PASSWORD_SALT value in your config as the one that was in use when the dumped passwords were encrypted! 
 
@@ -360,7 +404,7 @@ Before you run it
 - Converting moves all existing beliefs into chunks. Until it is done, queries on time series data wait, and so do changes to sensors and data sources. Plan a maintenance window for a large database, and stop the web server, workers and cron jobs first. If other connections keep using those tables, the command gives up after 10 seconds, before it moves anything.
 - The table is stored twice until the conversion is done, and PostgreSQL's write-ahead log needs room, too. Have at least 1.5 times the current size of the table and its indexes free on the database server. If the disk fills up nonetheless, everything is rolled back.
 - The database user needs the ``CREATE`` privilege on the database, for this command as well as for going back.
-- Backups of a converted database need TimescaleDB's own procedure: a full dump, restored with ``timescaledb_pre_restore()`` and ``timescaledb_post_restore()`` into a database with the same TimescaleDB version. A data-only dump (as made by ``flexmeasures db-ops dump``) holds the beliefs in TimescaleDB's chunk tables, so restoring it into a plain database brings back none of them.
+- Backups of a converted database need TimescaleDB's own procedure: a full dump, restored with ``timescaledb_pre_restore()`` and ``timescaledb_post_restore()`` into a database with the same TimescaleDB version. A data-only dump holds the beliefs in TimescaleDB's chunk tables, so restoring it into a plain database brings back none of them. ``flexmeasures db-ops dump`` makes such dumps, so it refuses to run on a converted database.
 - TimescaleDB does not build or drop indexes ``CONCURRENTLY`` on hypertables, which some migrations do to let writes go on meanwhile. FlexMeasures' own migrations on ``timed_belief`` (``d4a7c1e93b52`` and ``b7e5a2c40f18``) leave it out on a hypertable, and so should migrations in plugins that change indexes on ``timed_belief``: ``flexmeasures.data.migration_utils`` has helpers for that.
 - Do not move a compressed database to a server with the Apache-licensed edition, nor set ``timescaledb.license = apache`` on its server: that edition cannot read compressed chunks. Depending on the TimescaleDB version, queries then fail, or silently leave out the compressed beliefs. The beliefs are still there, and can be read again on the community edition.
 - TimescaleDB sends anonymous usage data by default. To turn that off, set ``timescaledb.telemetry_level = off`` in your ``postgresql.conf``. The command warns while it is on.

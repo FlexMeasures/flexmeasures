@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from pathlib import Path
+import subprocess
 import time
 
 import pandas as pd
@@ -606,3 +608,196 @@ def test_enable_timescaledb_refuses(
     assert result.exit_code != 0
     assert message in result.output
     assert not converted
+
+
+def test_beliefs_are_restored_without_a_search_path(
+    app, fresh_db, setup_dummy_data_fresh_db
+):
+    """Inserting beliefs works with an empty search path, as pg_restore sets it, and still records their sources.
+
+    pg_restore itself may not be installed where the tests run, so this takes the step in which it used to fail.
+    CI runs the real thing in ci/check_dump_and_restore.sh.
+    """
+    session = fresh_db.session
+    recorded = select(SensorDataSource.sensor_id, SensorDataSource.source_id)
+    before = set(session.execute(recorded).all())
+    assert before
+    beliefs = session.execute(text("SELECT count(*) FROM timed_belief")).scalar_one()
+    session.execute(
+        text("CREATE TEMPORARY TABLE dumped_belief AS SELECT * FROM timed_belief")
+    )
+    session.execute(text("DELETE FROM timed_belief"))
+    session.execute(text("DELETE FROM sensor_data_source"))
+
+    session.execute(text("SET LOCAL search_path = ''"))
+    session.execute(
+        text("INSERT INTO public.timed_belief SELECT * FROM pg_temp.dumped_belief")
+    )
+    session.execute(text("SET LOCAL search_path TO DEFAULT"))
+
+    restored = session.execute(text("SELECT count(*) FROM timed_belief")).scalar_one()
+    assert restored == beliefs
+    assert set(session.execute(recorded).all()) == before
+
+
+@pytest.mark.parametrize("on_timescaledb", [True, False])
+def test_dump_refuses_beliefs_on_timescaledb(
+    app,
+    fresh_db,
+    setup_dummy_data_fresh_db,
+    timescaledb_server,
+    plain_timed_belief_afterwards,
+    monkeypatch,
+    on_timescaledb,
+):
+    """A dump with only data would not bring beliefs in a hypertable back, so we say so when the dump is made, not when someone needs it.
+
+    Having the extension is fine, as TimescaleDB's own Docker images install it into every new database.
+    """
+    from flexmeasures.cli import db_ops
+
+    timescaledb.ensure_extension(fresh_db.session)
+    if on_timescaledb:
+        timescaledb.convert_to_hypertable(fresh_db.session, "7 days")
+    fresh_db.session.commit()
+    commands = []
+
+    def fake_pg_dump(command, **kwargs):
+        commands.append(command[0])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(db_ops.subprocess, "run", fake_pg_dump)
+    result = app.test_cli_runner().invoke(db_ops.dump)
+
+    if on_timescaledb:
+        assert result.exit_code != 0
+        assert "disable-timescaledb" in result.output
+        assert "db dump unsuccessful" in result.output
+        assert commands == []
+    else:
+        check_command_ran_without_error(result)
+        assert commands == ["pg_dump"]
+
+
+DATA_ONLY_CONTENTS = """;
+; Archive created at 2026-12-30 09:00:00 UTC
+;
+4035; 0 24597 TABLE DATA public account fm-user
+4036; 0 24598 TABLE DATA public alembic_version fm-user
+4100; 0 0 SEQUENCE SET public account_id_seq fm-user
+"""
+
+
+@pytest.mark.parametrize(
+    "contents, expected",
+    [
+        (
+            DATA_ONLY_CONTENTS,
+            DATA_ONLY_CONTENTS.replace("4036; 0", ";4036; 0"),
+        ),
+        # A dump with the structure is for an empty database, which has no record of its migrations yet.
+        (
+            DATA_ONLY_CONTENTS
+            + "217; 1259 24598 TABLE public alembic_version fm-user\n",
+            DATA_ONLY_CONTENTS
+            + "217; 1259 24598 TABLE public alembic_version fm-user\n",
+        ),
+    ],
+)
+def test_restore_leaves_out_alembic_version(
+    app, monkeypatch, tmp_path, contents, expected
+):
+    """The database being restored into keeps its own record of its migrations, if it has one."""
+    from flexmeasures.cli import db_ops
+
+    dump = tmp_path / "pgbackup.dump"
+    dump.touch()
+    used_lists = []
+
+    def fake_pg_restore(command, **kwargs):
+        assert command[0] == "pg_restore"
+        if "--list" in command:
+            return subprocess.CompletedProcess(command, 0, stdout=contents.encode())
+        if "--table=alembic_version" in command:
+            return subprocess.CompletedProcess(command, 0, stdout=b"")
+        option = next(arg for arg in command if arg.startswith("--use-list="))
+        used_lists.append(Path(option.removeprefix("--use-list=")).read_text())
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(db_ops.subprocess, "run", fake_pg_restore)
+    result = app.test_cli_runner().invoke(db_ops.restore, [str(dump)])
+
+    check_command_ran_without_error(result)
+    assert "db restore successful" in result.output
+    assert used_lists == [expected]
+
+
+@pytest.mark.parametrize(
+    "dump_revision, with_structure, warns",
+    [
+        ("d4b7e2a91c36", False, True),
+        ("c3e8b5f19a64", False, False),
+        # a dump made without alembic_version, such as with our recipe for Docker
+        (None, False, False),
+        # a dump that also holds the structure of its revision
+        ("d4b7e2a91c36", True, False),
+    ],
+)
+def test_restore_warns_about_a_dump_from_another_revision(
+    app, fresh_db, monkeypatch, tmp_path, dump_revision, with_structure, warns
+):
+    """Migrations do not change data that is restored after they ran, so the user should know if any were due."""
+    from flexmeasures.cli import db_ops
+
+    dump = tmp_path / "pgbackup.dump"
+    dump.touch()
+    contents = DATA_ONLY_CONTENTS
+    if with_structure:
+        contents += "217; 1259 24598 TABLE public alembic_version fm-user\n"
+    # what pg_restore writes for the data of this one table
+    revisions = "SET search_path = '';\n"
+    if dump_revision is not None:
+        revisions += f"COPY public.alembic_version (version_num) FROM stdin;\n{dump_revision}\n\\.\n\n"
+
+    def fake_pg_restore(command, **kwargs):
+        out = contents if "--list" in command else revisions
+        return subprocess.CompletedProcess(command, 0, stdout=out.encode())
+
+    monkeypatch.setattr(db_ops.subprocess, "run", fake_pg_restore)
+    monkeypatch.setattr(
+        db_ops.MigrationContext,
+        "get_current_heads",
+        lambda self: ("c3e8b5f19a64",),
+    )
+    result = app.test_cli_runner().invoke(db_ops.restore, [str(dump)])
+
+    check_command_ran_without_error(result)
+    assert ("This dump was made at database revision" in result.output) == warns
+    if warns:
+        assert (
+            "revision d4b7e2a91c36, but this database is at c3e8b5f19a64"
+            in result.output
+        )
+    assert "db restore successful" in result.output
+
+
+@pytest.mark.parametrize(
+    "command, tool", [("dump", "pg_dump"), ("restore", "pg_restore")]
+)
+def test_dump_and_restore_say_what_to_do_without_postgres_client_tools(
+    app, monkeypatch, tmp_path, command, tool
+):
+    """Where pg_dump and pg_restore are not installed, as in our Docker image, we point to a way that works."""
+    from flexmeasures.cli import db_ops
+
+    dump = tmp_path / "pgbackup.dump"
+    dump.touch()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = app.test_cli_runner().invoke(
+        getattr(db_ops, command), [str(dump)] if command == "restore" else []
+    )
+
+    assert result.exit_code != 0
+    assert f"Could not run {tool}: No such file or directory" in result.output
+    assert "the container of your database does" in result.output
+    assert f"db {command} unsuccessful" in result.output
