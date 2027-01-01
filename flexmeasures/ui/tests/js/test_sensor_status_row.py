@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for the sensor status page's row function in sensors/status.html.
 
 The endpoint returns kebab-case field names alongside the deprecated snake_case
@@ -49,6 +51,23 @@ def test_row_reads_kebab_case_fields(assert_js, status_row_js):
         eq("asset cell links by id", row.asset.includes("/assets/12"), true);
         eq("source type read from kebab field", row["source-type"], "reporter");
         eq("timestamp kept as title", row["staleness-since"].includes("2026-10-29T08:00:00+00:00"), true);
+        """)
+
+
+def test_row_escapes_asset_link_and_timestamp(assert_js, status_row_js):
+    """Escape both the attributes and the displayed text of the cells."""
+    assert_js(status_row_js + """
+        const row = SensorStatusRow({
+          id: 5,
+          "asset-id": "12&34",
+          "staleness-since": 'Today "A" & "B"',
+        });
+        eq("asset link and label", row.asset.includes('href="/assets/12&amp;34">12&amp;34</a>'), true);
+        const timestamp = row["staleness-since"];
+        const escaped = "Today &quot;A&quot; &amp; &quot;B&quot;";
+        eq("timestamp title", timestamp.includes(`title="${escaped}"`), true);
+        const text = timestamp.slice(timestamp.indexOf(">") + 1, timestamp.indexOf("</span>"));
+        eq("formatted time", text.trim(), escaped);
         """)
 
 
