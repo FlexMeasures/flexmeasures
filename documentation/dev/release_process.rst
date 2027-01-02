@@ -1,3 +1,5 @@
+.. _release_process:
+
 Release process
 ================
 
@@ -64,14 +66,20 @@ Check the Actions tab for all three workflow runs to confirm they succeeded; als
 
 Publish the blog post (MINOR/MAJOR only), and announce on Mastodon, the mailing list, and the LF Energy Slack.
 
-6. Post-release (manual, MINOR/MAJOR only)
----------------------------------------------
+6. Post-release (manual)
+--------------------------
+
+After each stable release, also a PATCH release:
+
+* Update the releases that CI upgrades a database from (see :ref:`ci_upgrade`), if they changed: ``RELEASES`` in ``tests/e2e/test_upgrade.py`` lists the latest release and the last patch release of the previous minor version, each with a date that cannot be before the day the release came out.
+
+After a MINOR/MAJOR release only:
 
 * Start the next development cycle: an empty, signed commit ``Start v<next-version>`` and tag ``v<next-version>.dev0``.
 * Update the milestone on GitHub, and add changelog placeholders for upcoming releases.
 * Open a dependency-upgrade PR tagged ``dependency-hygiene``.
 
-These are infrequent, low-risk manual steps and involve a judgment call (what the next version number should be), so they are not automated.
+The steps after a MINOR/MAJOR release are infrequent, low-risk manual steps and involve a judgment call (what the next version number should be), so they are not automated.
 
 7. Between releases: keep released lines working (automated check)
 ---------------------------------------------------------------------
