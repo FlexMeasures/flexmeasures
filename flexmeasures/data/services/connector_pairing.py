@@ -388,6 +388,10 @@ def finalize_pairing(lookup, client_response, connector: dict | None = None) -> 
         else:
             # Pairing again (after a new code) gives the connector its user back, but not to whoever ran the connector before.
             _reset_connector_user(registration)
+            if registration.approves_devices_automatically:
+                # Likewise, an admin trusted the earlier installation with this, and may do so again for this one.
+                registration.approves_devices_automatically = False
+                _log(registration, "Stopped adding devices without asking for")
         db.session.flush()
     except PlanQuotaExceeded as exc:
         # The connector's user counts as one of the organisation's; the installation code stays valid, for once there is room.

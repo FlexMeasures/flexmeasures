@@ -109,6 +109,16 @@
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit" class="btn btn-sm btn-secondary" title="Get a code to install the connector with, or to install it again.">New installation code</button>
     </form>
+    <form method="post" action="{{ url_for('ConnectorUI:device_approval', slug=connector.slug, **origin) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if section.registration.approves_devices_automatically %}
+      <input type="hidden" name="automatic" value="0">
+      <button type="submit" class="btn btn-sm btn-secondary" title="Now, a device which this connector finds by itself gets an asset right away. Have it wait for approval on this page instead.">Ask before adding devices</button>
+      {% else %}
+      <input type="hidden" name="automatic" value="1">
+      <button type="submit" class="btn btn-sm btn-secondary" title="Now, a device which this connector finds by itself waits for approval on this page. Give it an asset right away instead.">Add devices without asking</button>
+      {% endif %}
+    </form>
     <form method="post" action="{{ url_for('ConnectorUI:revoke_connector', slug=connector.slug, **origin) }}" class="revoke-form" data-connector-label="{{ connector.name }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit" class="btn btn-sm btn-danger" title="Disconnect this connector for good. The assets of its devices are kept.">Remove connector</button>
@@ -116,6 +126,62 @@
   </div>
   {% endif %}
 </div>
+
+{% if section.unapproved_devices %}
+<div class="card mb-3" id="unapprovedDevices{{ id_suffix }}">
+  <h3>Waiting for approval</h3>
+  <small>Devices which the connector found by itself. Once approved, a device gets an asset, and the connector starts to record its data.</small>
+  <div class="table-responsive mt-2">
+    <table class="table table-striped">
+      <thead>
+        <tr>
+          <th>Device</th>
+          <th>Details</th>
+          <th>Last seen</th>
+          {% if section.user_may_manage %}<th>Approval</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for device in section.unapproved_devices %}
+        {% set proposed_name = device.template.name or (device.protocol ~ " " ~ device.identifier)[:80] %}
+        <tr id="announcedDevice{{ device.id }}">
+          <td>{{ proposed_name }}<br><span class="font-monospace small text-muted" title="The device's ID in the protocol {{ device.protocol }}">{{ device.protocol }} {{ device.identifier }}</span><br><span class="small text-muted" title="Type of the asset">{{ device.template["asset-type"] }}</span></td>
+          <td class="small">{% for key, value in device.details.items() %}{% if loop.index <= 8 %}{{ key }}: {{ value | string | truncate(80) }}<br>{% endif %}{% endfor %}</td>
+          <td title="{{ device.last_seen_at | localized_datetime }}">{{ device.last_seen_at | naturalized_datetime }}{% if device.current_status == "rejected" %}<br><span class="badge text-bg-secondary">rejected</span>{% endif %}</td>
+          {% if section.user_may_manage %}
+          <td>
+            <form method="post" action="{{ url_for('ConnectorUI:approve_device', slug=connector.slug, device_id=device.id, **origin) }}" id="approveDevice{{ device.id }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="text" name="name" class="form-control form-control-sm mb-1" value="{{ proposed_name }}" maxlength="80" aria-label="Name of the asset" title="Name of the asset" required>
+              {% if section.possible_parents | length > 1 %}
+              <select name="parent_asset_id" class="form-select form-select-sm mb-1" aria-label="Asset to add it under" title="Asset to add it under">
+                {% for parent in section.possible_parents %}
+                <option value="{{ parent.id }}">under {{ parent.name }}</option>
+                {% endfor %}
+              </select>
+              {% endif %}
+            </form>
+            <div class="d-flex gap-1">
+              <button type="submit" form="approveDevice{{ device.id }}" class="btn btn-sm btn-success" title="Add an asset for this device.">Approve</button>
+              {% if device.current_status != "rejected" %}
+              <form method="post" action="{{ url_for('ConnectorUI:reject_device', slug=connector.slug, device_id=device.id, **origin) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-sm btn-outline-secondary" title="Add no asset for this device. You can still approve it later.">Reject</button>
+              </form>
+              {% endif %}
+            </div>
+            {% if device.id in section.announced_device_errors %}
+            <div class="text-danger small mt-1">{{ section.announced_device_errors[device.id] }}</div>
+            {% endif %}
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
 
 {% if section.health %}
 <div class="card mb-3">

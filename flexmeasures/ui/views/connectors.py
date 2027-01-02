@@ -29,10 +29,11 @@ from flexmeasures.auth.policy import (
     user_has_admin_access,
 )
 from flexmeasures.data import db
+from flexmeasures.data.models.announced_devices import AnnouncedDevice
 from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.services import connector_pairing
+from flexmeasures.data.services import announced_devices, connector_pairing
 from flexmeasures.ui.utils.auth_utils import user_can_access
 from flexmeasures.ui.utils.breadcrumb_utils import get_breadcrumb_info
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
@@ -217,6 +218,38 @@ def _registration_or_404(slug: str) -> ConnectorRegistration:
     return registration
 
 
+def _announced_device_or_404(
+    registration: ConnectorRegistration, device_id: str
+) -> AnnouncedDevice:
+    """The device with this ID, if this connector announced it."""
+    device = (
+        db.session.get(AnnouncedDevice, int(device_id))
+        if device_id.isascii() and device_id.isdigit() and len(device_id) < 10
+        else None
+    )
+    if device is None or device.registration_id != registration.id:
+        raise NotFound(
+            f"Connector '{registration.name}' announced no device {device_id}."
+        )
+    return device
+
+
+def _picked_parent(registration: ConnectorRegistration) -> GenericAsset | None:
+    """The asset which the user picked to add a device under, or None if the page gave no choice.
+
+    :raises DeviceNotApproved: When the device cannot go there, such as when that asset was deleted since the page was opened.
+    """
+    parent_id = request.form.get("parent_asset_id")
+    if not parent_id:
+        return None
+    for parent in announced_devices.possible_parents(registration):
+        if str(parent.id) == parent_id:
+            return parent
+    raise announced_devices.DeviceNotApproved(
+        "The device cannot go under the asset you picked, or that asset was deleted. Pick another one."
+    )
+
+
 def _client(connector: ConnectorConfig) -> ConnectorAdminClient:
     if connector.registration_id is not None:
         return CheckInAdminClient(connector)
@@ -293,12 +326,14 @@ def _connector_section(
     error_details: str | None = None,
     candidate_errors: dict[str, str] | None = None,
     installation: connector_pairing.InstallationCode | None = None,
+    announced_device_errors: dict[int, str] | None = None,
 ) -> dict:
     """What a page shows of one connector: what its daemon tells us, with what the daemon would not tell us as problems.
 
     :param error_details:    The whole text behind ``error``, shown on hover.
     :param candidate_errors: Messages to show inline with a waiting device, by node id.
     :param installation:     A new installation code, to show this once.
+    :param announced_device_errors: Messages to show inline with a device which awaits approval, by the ID of its announcement.
     """
     client = _client(connector)
     registration = _registration_of(connector)
@@ -339,6 +374,16 @@ def _connector_section(
             current_app.logger.warning(str(exc))
             problems.append(_explain(exc))
     status = _status(health, registration)
+    # These are kept here rather than by the connector, so they show also while it is not connected.
+    unapproved_devices = [
+        device
+        for device in (
+            announced_devices.devices_of(registration)
+            if registration is not None
+            else []
+        )
+        if device.current_status != "approved"
+    ]
     return dict(
         connector=connector,
         registration=registration,
@@ -360,6 +405,13 @@ def _connector_section(
         attempts=attempts,
         candidates=candidates,
         candidate_errors=candidate_errors or {},
+        unapproved_devices=unapproved_devices,
+        possible_parents=(
+            announced_devices.possible_parents(registration)
+            if unapproved_devices and user_may_manage
+            else []
+        ),
+        announced_device_errors=announced_device_errors or {},
         problems=problems,
         pairing=pairing,
         error=error,
@@ -539,6 +591,81 @@ class ConnectorUI(FlaskView):
         if asset is not None:
             return redirect(url_for("AssetCrudUI:connectors", id=asset.id))
         return redirect(url_for("ConnectorUI:index"))
+
+    @route("/<slug>/device-approval", methods=["POST"])
+    @login_required
+    @connector_manager_required
+    @csrf_protected
+    def device_approval(self, slug: str):
+        """POST /connectors/<slug>/device-approval: set whether the devices which the connector announces from now on get their asset without asking."""
+        registration = _registration_or_404(slug)
+        automatic = request.form.get("automatic") == "1"
+        connector = _registration_config(registration)
+        if registration.approves_devices_automatically != automatic:
+            registration.approves_devices_automatically = automatic
+            _log_on_asset(
+                connector,
+                f"Set connector '{connector.name}' to {'approve its devices automatically' if automatic else 'ask before it adds devices'}",
+            )
+            db.session.commit()
+        flash(
+            (
+                f"Devices which {connector.name} announces from now on get an asset right away."
+                if automatic
+                else f"Devices which {connector.name} announces from now on get an asset once you approve them."
+            ),
+            "success",
+        )
+        return _back_to_page(connector)
+
+    @route("/<slug>/announced-devices/<device_id>/approve", methods=["POST"])
+    @login_required
+    @connector_manager_required
+    @csrf_protected
+    def approve_device(self, slug: str, device_id: str):
+        """POST /connectors/<slug>/announced-devices/<device_id>/approve: give a device which the connector announced its asset and sensors."""
+        registration = _registration_or_404(slug)
+        device = _announced_device_or_404(registration, device_id)
+        connector = _registration_config(registration)
+        name = (request.form.get("name") or "").strip() or None
+        try:
+            parent = _picked_parent(registration)
+            asset = announced_devices.approve_device(
+                device, name=name, parent_asset=parent
+            )
+        except announced_devices.DeviceNotApproved as exc:
+            db.session.rollback()
+            return _render_connector(
+                connector, announced_device_errors={int(device_id): str(exc)}
+            )
+        db.session.commit()
+        message = f"Device {asset.name} is approved. The connector hears so when it next checks in."
+        if (name and asset.name != name) or (parent and asset.parent_asset != parent):
+            message += f" It got back the asset which it had with an earlier connector: {asset.name}, under {asset.parent_asset.name}."
+        flash(message, "success")
+        return _back_to_page(connector)
+
+    @route("/<slug>/announced-devices/<device_id>/reject", methods=["POST"])
+    @login_required
+    @connector_manager_required
+    @csrf_protected
+    def reject_device(self, slug: str, device_id: str):
+        """POST /connectors/<slug>/announced-devices/<device_id>/reject: have a device which the connector announced not get an asset."""
+        registration = _registration_or_404(slug)
+        device = _announced_device_or_404(registration, device_id)
+        connector = _registration_config(registration)
+        try:
+            announced_devices.reject_device(device)
+        except announced_devices.DeviceNotApproved as exc:
+            db.session.rollback()
+            flash(str(exc), "warning")
+        else:
+            db.session.commit()
+            flash(
+                f"Device {device.identifier} is rejected. You can still approve it later.",
+                "success",
+            )
+        return _back_to_page(connector)
 
     @login_required
     @roles_accepted(ADMIN_ROLE, ADMIN_READER_ROLE)

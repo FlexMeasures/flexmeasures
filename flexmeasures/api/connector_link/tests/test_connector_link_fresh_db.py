@@ -181,9 +181,9 @@ def test_the_server_says_when_to_check_in_again(link_server, monkeypatch):
     registration_id, code = register()
     connector = StubConnector(link_server)
     connector.pair(code)
-    assert connector.check_in().json() == {"requests": [], "next-check-in": 10}
+    assert connector.check_in().json()["next-check-in"] == 10
     attend(registration_id)
-    assert connector.check_in().json() == {"requests": [], "next-check-in": 1}
+    assert connector.check_in().json()["next-check-in"] == 1
 
 
 def test_pairing_again_drops_what_the_connector_reported_before(link_server):

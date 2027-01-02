@@ -125,6 +125,25 @@ class StubConnector:
             timeout=5,
         )
 
+    def announce(self, *devices: dict) -> requests.Response:
+        """Announce devices which the connector heard from."""
+        return requests.post(
+            self.origin + API + "/devices",
+            headers={"Authorization": f"Bearer {self.store['access_token']}"},
+            json={"devices": devices},
+            timeout=5,
+        )
+
+    def devices(self) -> list[dict]:
+        """The state of the devices which the connector announced."""
+        response = requests.get(
+            self.origin + API + "/devices",
+            headers={"Authorization": f"Bearer {self.store['access_token']}"},
+            timeout=5,
+        )
+        response.raise_for_status()
+        return response.json()["devices"]
+
     def connect(self) -> None:
         """Start a session, check in, and keep checking in from a thread until stopped or refused."""
         self.reported_paths = self.start_session()["reported-paths"]

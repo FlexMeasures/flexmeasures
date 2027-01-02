@@ -9,6 +9,7 @@ Each check-in goes both ways:
   ``{"reports": {"/health": {"status": 200, "body": {...}}}, "answers": [{"id": "<uuid>", "status": 201, "body": {...}}]}``
 - FlexMeasures answers with the admin requests which wait for the connector, and in how many seconds it should check in again:
   ``{"requests": [{"id": "<uuid>", "method": "POST", "path": "/pairing-code", "body": null}], "next-check-in": 10}``
+  (the API adds when a device of the connector was last approved or rejected, see ``flexmeasures.data.services.announced_devices``)
 
 So the pages show what the connector last reported, without waiting for it, and only an action (such as asking for a pairing code) waits for the next check-in.
 While somebody has the connector's page open, or an action waits, FlexMeasures asks the connector to check in more often.

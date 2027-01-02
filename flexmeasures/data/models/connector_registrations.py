@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from sqlalchemy import false
+
 from flexmeasures.data import db
 from flexmeasures.utils.connector_admin import slugify
 
@@ -74,6 +76,13 @@ class ConnectorRegistration(db.Model):
     created_at = db.Column(db.DateTime(timezone=True), nullable=False)
     paired_at = db.Column(db.DateTime(timezone=True), nullable=True)
     revoked_at = db.Column(db.DateTime(timezone=True), nullable=True)
+
+    # Whether a device which the connector announces gets its asset right away, rather than once an admin approves it, see flexmeasures.data.services.announced_devices.
+    approves_devices_automatically = db.Column(
+        db.Boolean, nullable=False, default=False, server_default=false()
+    )
+    # When a device of the connector was last approved or rejected, which the connector hears at every check-in.
+    devices_decided_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     @property
     def slug(self) -> str:
