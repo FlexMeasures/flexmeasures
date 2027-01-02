@@ -129,6 +129,31 @@ which ``flexmeasures.data.services.forecasting`` sees to.
 What each of these methods returns is described in its docstring.
 
 
+.. _plugin_forecasting_models:
+
+Adding your own forecasting model
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If you only want another model than LightGBM, you can keep the built-in ``TrainPredictPipeline``, with its regressors, training periods and automations, and register your model from your plugin's ``__init__.py``:
+
+.. code-block:: python
+
+    from flexmeasures.data.models.forecasting.custom_models import register_model
+
+    register_model("MyModel", "my_plugin.models:MyModel")
+
+The model is named by its import path, so its dependencies are only imported when a forecast uses it.
+A forecaster config then chooses it with ``{"model": "MyModel"}``. A config that names a model nobody registered is refused.
+
+Your class inherits from ``flexmeasures.data.models.forecasting.custom_models.base_model.BaseModel``:
+
+- ``_setup`` prepares the model. If you fill ``self.models`` with one Darts model per forecast horizon, the inherited ``fit`` and ``predict`` use them. Otherwise, override both; ``predict`` returns a Darts ``TimeSeries`` with the next ``self.max_forecast_horizon`` values, with samples if ``self.probabilistic`` is set.
+- ``from_pipeline`` creates the model from the pipeline's arguments. By default, it passes the config's ``model-params`` to ``__init__`` as keyword arguments. Override it if your model needs anything else, such as the sensor's resolution.
+- Set ``reads_missing_values = True`` if your model handles gaps itself. It then gets gaps in the history of the sensor being forecast as NaN, rather than interpolated.
+
+.. note:: The API only accepts the ``model-params`` that tune LightGBM. Set those of your own model through the CLI, or give them defaults in your class.
+
+
 Deploying your plugin via Docker
 ----------------------------------
 
@@ -464,6 +489,15 @@ A few things to note:
   A real ingestion plugin would fetch its data from an external service here.
 - Unknown top-level fields in the configuration or parameters are always refused.
 - The handler's ``queue`` must be one of ``forecasting``, ``scheduling``, ``ingestion`` or ``reporting``.
+- ``safe_to_retry=True`` declares that a job of this type can be run again after it failed, also when it failed halfway,
+  which lets its automations set ``max-job-retries`` (see :ref:`automation_retry_settings`).
+  A job that lost its worker or a connection is then retried even if its automation sets no retries.
+  Leave it out (it is off by default) for a generator that does more than return results, such as one that sends a command to a device,
+  as running it again could send that command twice.
+- ``safe_to_requeue=True`` declares that a run of this type can be queued again after queueing it failed,
+  which lets its automations set ``max-dispatch-attempts`` and ``dispatch-retry-delay`` (see :ref:`automation_retry_settings`).
+  A handler that leaves queueing to FlexMeasures, as this one does, can declare that, as each run's job gets an ID derived from the run, so a second attempt queues it only if the first one did not.
+  Leave it out (it is off by default) for a handler that overrides ``run`` to queue its jobs in a way of its own, as a second attempt could queue the same work twice.
 
 The generator's results are recorded under a data source, whose type is ``__data_generator_base__`` and whose version is the generator class's ``__version__``.
 The version is stored when the automation is created, and runs only go ahead while the installed generator has that same version.

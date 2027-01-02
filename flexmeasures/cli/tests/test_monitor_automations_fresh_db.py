@@ -56,6 +56,13 @@ def forecast_automation(
     return fresh_db.session.scalars(select(Automation)).one()
 
 
+# An error that users can do something about, as a run records it.
+MISSING_DATA = dict(
+    last_error_type="NotEnoughDataException",
+    last_error_message="Sensor inverter power (ID: 512)_target has 80.0% missing values which exceeds the allowed threshold of 50.0%",
+)
+
+
 def run_automations(app, exit_code: int = 0):
     from flexmeasures.cli.jobs import run_automations as run_automations_command
 
@@ -236,7 +243,7 @@ def test_a_forecast_dispatch_is_reported_once_its_attempts_are_used_up(
 
 
 def test_which_runs_count_as_failed(fresh_db, forecast_automation):
-    """Failures are judged the same way for every automation type, except that only a forecast or schedule run is dispatched again."""
+    """Failures are judged the same way for every automation type, except that a run of a type whose plugin is gone is not dispatched again."""
     from flexmeasures.data.services.automation_monitoring import (
         get_unalerted_failed_automation_runs,
     )
@@ -265,7 +272,7 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         # A runner which died mid-dispatch leaves its claim behind, until its lease runs out.
         add(
             4,
-            automation_type="reporting",
+            automation_type="gone-plugin",
             dispatch_state="claimed",
             dispatch_completed_at=None,
             claim_owner="runner:dead",
@@ -285,7 +292,14 @@ def test_which_runs_count_as_failed(fresh_db, forecast_automation):
         ),
         # A forecast run with attempts to spare will be dispatched again.
         add(7, dispatch_state="failed", dispatch_completed_at=None),
-        # So will a schedule run.
+        # So will a schedule run, and a report run.
+        add(
+            16,
+            automation_type="reporting",
+            dispatch_state="failed",
+            dispatch_completed_at=None,
+            attempt_count=1,
+        ),
         add(
             11,
             automation_type="scheduling",
@@ -462,7 +476,7 @@ def automations_per_organisation(fresh_db, setup_roles_users_fresh_db):
         fresh_db.session.add(automations[key])
     fresh_db.session.commit()
     for automation in automations.values():
-        add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+        add_run(fresh_db, automation, DUE_AT, execution_state="failed", **MISSING_DATA)
     return automations
 
 
@@ -498,7 +512,7 @@ def automations_of_a_consultancy_and_its_client(fresh_db, automations_per_organi
     )
     fresh_db.session.add(automation)
     fresh_db.session.commit()
-    add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+    add_run(fresh_db, automation, DUE_AT, execution_state="failed", **MISSING_DATA)
     return automation
 
 
@@ -537,13 +551,13 @@ def test_users_hear_only_about_the_automations_they_may_read(
         "test_consultant@seita.nl",
     }
     assert len(outbox) == 1 + len(digests)
-    assert f"Automation {prosumer.id} " in digests["test_prosumer_user_2@seita.nl"]
+    assert f"'{prosumer.name}' on asset" in digests["test_prosumer_user_2@seita.nl"]
     for email in ("test_consultant_client@seita.nl", "test_consultant@seita.nl"):
-        assert f"Automation {client.id} " in digests[email]
+        assert f"'{client.name}' on asset" in digests[email]
     for body in digests.values():
-        assert body.count("Automation ") == 1
-        assert f"Automation {public.id} " not in body
-        assert "These automations on assets you look after" in body
+        assert body.count("' on asset '") == 1
+        assert public.name not in body
+        assert "on assets you look after" in body
         assert "check the logs" not in body
     assert "Sent a digest of failed automation runs to 3 user(s)." in result.output
 
@@ -579,8 +593,8 @@ def test_a_consultant_hears_nothing_about_their_own_organisation_unless_subscrib
 
     assert result.exit_code == 0, result.output
     digests = emails_by_user(outbox)
-    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
-    assert f"Automation {own.id} " not in digests["test_consultant@seita.nl"]
+    assert f"'{client.name}' on asset" in digests["test_consultant@seita.nl"]
+    assert own.name not in digests["test_consultant@seita.nl"]
     # The host still hears about the new failure.
     assert f"Automation {own.id} " in next(
         message.body for message in outbox if message.bcc
@@ -613,8 +627,8 @@ def test_a_consultant_subscribed_to_their_own_organisation_hears_about_it(
 
     assert result.exit_code == 0, result.output
     digest = emails_by_user(outbox)["test_consultant@seita.nl"]
-    assert f"Automation {own.id} " in digest
-    assert f"Automation {client.id} " not in digest
+    assert f"'{own.name}' on asset" in digest
+    assert client.name not in digest
 
 
 def test_users_without_a_subscription_hear_nothing(
@@ -940,18 +954,18 @@ def test_digests_do_not_depend_on_the_order_users_are_processed_in(
         fresh_db.session.add(automation)
     fresh_db.session.commit()
     for automation in automations.values():
-        add_run(fresh_db, automation, DUE_AT, execution_state="failed")
+        add_run(fresh_db, automation, DUE_AT, execution_state="failed", **MISSING_DATA)
 
     result, outbox = monitor(app)
 
     assert result.exit_code == 0, result.output
     digests = emails_by_user(outbox)
     consultant_digest = digests["order_test_consultant@seita.nl"]
-    assert f"Automation {automations['client'].id} " in consultant_digest
-    assert f"Automation {automations['consultancy'].id} " not in consultant_digest
+    assert automations["client"].name in consultant_digest
+    assert automations["consultancy"].name not in consultant_digest
     plain_digest = digests["order_test_plain@seita.nl"]
-    assert f"Automation {automations['consultancy'].id} " in plain_digest
-    assert f"Automation {automations['client'].id} " not in plain_digest
+    assert automations["consultancy"].name in plain_digest
+    assert automations["client"].name not in plain_digest
 
 
 def test_admins_and_consultants_are_emailed_by_default_without_any_saved_choice(
@@ -970,9 +984,9 @@ def test_admins_and_consultants_are_emailed_by_default_without_any_saved_choice(
 
     assert result.exit_code == 0, result.output
     digests = emails_by_user(outbox)
-    assert f"Automation {prosumer.id} " in digests["test_prosumer_user_2@seita.nl"]
-    assert f"Automation {client.id} " in digests["test_consultant@seita.nl"]
-    assert f"Automation {client.id} " in digests["test_consultant_client@seita.nl"]
+    assert f"'{prosumer.name}' on asset" in digests["test_prosumer_user_2@seita.nl"]
+    assert f"'{client.name}' on asset" in digests["test_consultant@seita.nl"]
+    assert f"'{client.name}' on asset" in digests["test_consultant_client@seita.nl"]
     # Plain users are subscribed to nothing by default.
     assert "test_prosumer_user@seita.nl" not in digests
     assert "test_prosumer_user_3@seita.nl" not in digests
@@ -1221,10 +1235,10 @@ def test_inactive_and_unmonitored_automations_are_not_reported_as_not_dispatched
     assert outbox == []
 
 
-def test_users_hear_about_their_automations_that_were_not_dispatched(
+def test_only_the_host_hears_about_automations_that_were_not_dispatched(
     app, fresh_db, automations_per_organisation, freeze_server_now
 ):
-    """Subscribed users hear which of their automations were not dispatched, without the hint for the host, next to their failures."""
+    """A user cannot get the runner going again, so their digest only holds the failure they can do something about."""
     prosumer = automations_per_organisation["prosumer"]
     # Two days later, the daily run of each automation was due a day ago.
     freeze_server_now(prosumer.created_at + timedelta(days=2))
@@ -1240,7 +1254,120 @@ def test_users_hear_about_their_automations_that_were_not_dispatched(
     assert "check the logs" in host_digest.body
     assert "flexmeasures jobs run-automations" in host_digest.body
     body = emails_by_user(outbox)["test_prosumer_user_2@seita.nl"]
-    assert "Runs not dispatched: these automations on assets you look after" in body
-    assert body.count(f"Automation {prosumer.id} ") == 2
-    assert "flexmeasures jobs run-automations" not in body
-    assert "The host of this server was told, too." in body
+    assert body.count(f"'{prosumer.name}' on asset") == 1
+    assert "dispatched" not in body
+
+
+def test_a_user_reads_what_is_wrong_and_what_to_do(
+    app, fresh_db, automations_per_organisation, monkeypatch
+):
+    """The digest of a user is in plain words, on the automation's own clock, while the raw error only goes to the host."""
+    monkeypatch.setitem(app.config, "FLEXMEASURES_BASE_URL", "https://fm.example.com")
+    prosumer = automations_per_organisation["prosumer"]
+    prosumer.timezone = "Europe/Amsterdam"
+    owner_id = prosumer.asset.owner.id
+    add_run(
+        fresh_db,
+        prosumer,
+        DUE_AT + timedelta(hours=1),
+        execution_state="failed",
+        **MISSING_DATA,
+    )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    [message] = [m for m in outbox if m.recipients == ["test_prosumer_user_2@seita.nl"]]
+    assert message.subject == "1 automation needs your attention"
+    assert (
+        message.body
+        == f"""1 automation on assets you look after could not do its work, and you can help:
+
+'prosumer forecasts' on asset 'prosumer site' of organisation 'Test Prosumer Account' (id {owner_id})
+  2 runs did not finish their forecast, from 2026-08-05 03:00 CEST to 2026-08-05 04:00 CEST.
+  What is wrong: Sensor 512 ('inverter power') misses 80.0% of the values this needs, while at most 50.0% may be missing.
+  What you can do: Check whether that sensor still receives data, for instance whether the device that sends it is online.
+  Open the automation: https://fm.example.com/assets/{prosumer.asset_id}/automations?automation={prosumer.id}"""
+    )
+    [host_digest] = [m for m in outbox if m.bcc]
+    assert "NotEnoughDataException" in host_digest.body
+
+
+def test_a_user_reads_about_each_kind_of_problem_once(
+    app, fresh_db, automations_per_organisation
+):
+    """Runs of one automation that failed for different reasons are each explained, starting with the most recent reason."""
+    prosumer = automations_per_organisation["prosumer"]
+    for hours, error in (
+        (1, MISSING_DATA),
+        (2, dict(last_error_type="InfeasibleProblemException")),
+        (3, dict(last_error_type="OperationalError")),
+    ):
+        add_run(
+            fresh_db,
+            prosumer,
+            DUE_AT + timedelta(hours=hours),
+            execution_state="failed",
+            **error,
+        )
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    body = emails_by_user(outbox)["test_prosumer_user_2@seita.nl"]
+    assert "3 runs did not finish their forecast" in body
+    assert body.count("What is wrong: No schedule can meet all the limits") == 1
+    assert body.count("Before that: Sensor 512 ('inverter power') misses 80.0%") == 1
+    assert body.count("What you can do: ") == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        dict(last_error_type="AbandonedJobError"),
+        dict(
+            last_error_type="OperationalError",
+            last_error_message="(psycopg.OperationalError) connection refused",
+        ),
+        dict(last_error_type="ValueError", last_error_message="some bug of ours"),
+        # RQ says why it failed such a job in words only.
+        dict(last_error_message="Work-horse terminated unexpectedly"),
+        # Stuck, whatever went wrong with an earlier attempt.
+        dict(
+            execution_state="running",
+            execution_started_at=DUE_AT - timedelta(hours=7),
+            **MISSING_DATA,
+        ),
+        dict(
+            execution_state="pending",
+            first_enqueued_at=DUE_AT - timedelta(hours=1),
+            **MISSING_DATA,
+        ),
+    ],
+)
+def test_only_the_host_hears_about_failures_users_can_do_nothing_about(
+    app, fresh_db, automations_per_organisation, failure
+):
+    """Failures of the platform, and those we cannot explain, are left out of the digests of users, and a user with no others gets no email."""
+    prosumer = automations_per_organisation["prosumer"]
+    client = automations_per_organisation["client"]
+    [client_run] = client.runs
+    [prosumer_run] = prosumer.runs
+    for column in ("last_error_type", "last_error_message"):
+        setattr(prosumer_run, column, None)
+    for column, value in failure.items():
+        setattr(prosumer_run, column, value)
+    fresh_db.session.commit()
+
+    result, outbox = monitor(app)
+
+    assert result.exit_code == 0, result.output
+    [host_digest] = [message for message in outbox if message.bcc]
+    assert f"Automation {prosumer.id} " in host_digest.body
+    assert set(emails_by_user(outbox)) == {
+        "test_consultant_client@seita.nl",
+        "test_consultant@seita.nl",
+    }
+    # It counts as reported, so that it does not reach the user later either.
+    fresh_db.session.refresh(prosumer_run)
+    assert prosumer_run.alerted_at is not None

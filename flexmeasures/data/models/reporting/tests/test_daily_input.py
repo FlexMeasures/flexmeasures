@@ -91,3 +91,61 @@ def test_report_reads_the_days_in_its_window(
     )
 
     assert results[0]["data"]["event_value"].tolist() == exp_days
+
+
+@pytest.mark.parametrize(
+    "start, end, exp_hours",
+    [
+        ("2026-03-28T00:00+01:00", "2026-03-31T00:00+02:00", {28: 24, 29: 23, 30: 24}),
+        ("2026-10-24T00:00+02:00", "2026-10-27T00:00+01:00", {24: 24, 25: 25, 26: 24}),
+    ],
+)
+def test_report_converts_the_unit_of_its_output_per_day(
+    db, daily_sensors, start, end, exp_hours
+):
+    """Energy per day is reported as average power over the 23, 24 or 25 hours of that day, also if the output marks which days are forecasts."""
+    daily, report = daily_sensors
+    power = Sensor(
+        name=f"average power from {start}",
+        generic_asset=report.generic_asset,
+        unit="kW",
+        event_resolution="P1D",
+        timezone="Europe/Amsterdam",
+    )
+    db.session.add(power)
+    db.session.flush()
+    # The day of the clock change and the day after it are marked as forecasts
+    first_forecast = sorted(exp_hours)[1]
+    reporter = PandasReporter(
+        config={
+            "required-input": [{"name": "energy"}],
+            "required-output": [
+                {"name": "energy", "unit": "kWh", "source-type-from": "is-forecast"}
+            ],
+            "transformations": [
+                {
+                    "df-input": "energy",
+                    "df-output": "is-forecast",
+                    "method": "ge",
+                    "args": [first_forecast],
+                }
+            ],
+        }
+    )
+
+    results = reporter.compute(
+        input=[dict(sensor=daily, name="energy")],
+        output=[dict(sensor=power, name="energy")],
+        start=pd.Timestamp(start),
+        end=pd.Timestamp(end),
+    )
+
+    data = results[0]["data"]
+    assert data["event_value"].tolist() == pytest.approx(
+        [day / hours for day, hours in exp_hours.items()]
+    )
+    assert [source.type for source in data.index.get_level_values("source")] == [
+        "reporter",
+        "forecaster",
+        "forecaster",
+    ]
