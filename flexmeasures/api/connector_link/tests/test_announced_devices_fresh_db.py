@@ -195,6 +195,30 @@ def test_a_connector_which_need_not_ask_gets_its_devices_approved_right_away(con
     assert device_assets() == []
 
 
+def test_a_connector_which_is_installed_again_has_to_ask_again(connector):
+    """As somebody else may run it from then on."""
+    registration_id, stub = connector
+    registration = registration_of(registration_id)
+    registration.approves_devices_automatically = True
+    site = registration.asset_id
+    code = connector_pairing.new_installation_code(registration).code
+    db.session.commit()
+    # Handing out a code changes nothing yet.
+    [state] = stub.announce(charger("CP001")).json()["devices"]
+    assert state["status"] == "approved"
+
+    again = StubConnector(stub.origin)
+    assert again.pair(code).status_code == 200
+    again.start_session()
+    [state] = again.announce(charger("CP002")).json()["devices"]
+    assert state["status"] == "pending"
+    assert not registration_of(registration_id).approves_devices_automatically
+    events = db.session.scalars(
+        db.select(AssetAuditLog.event).filter_by(affected_asset_id=site)
+    ).all()
+    assert any("Stopped adding devices without asking" in event for event in events)
+
+
 def test_a_device_which_cannot_be_approved_automatically_waits_and_the_others_do_not(
     connector,
 ):
