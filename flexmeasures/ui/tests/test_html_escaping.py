@@ -69,7 +69,6 @@ REVIEWED: list[dict[str, dict[str, int]]] = [
         "templates/sensors/status.html": {
             "createdAtTimestamp": 1,
             "getHumanFriendlyDeltaOrTimeStr(job.enqueued_at)": 1,
-            "getHumanFriendlyDeltaOrTimeStr(sensor.staleness_since)": 1,
             "getTimeAgo(lastCallTime)": 1,
             "job.asset_id": 1,
             "job.enqueued_at": 1,
@@ -78,9 +77,7 @@ REVIEWED: list[dict[str, dict[str, int]]] = [
             "jobId": 1,
             "lastCallTime": 1,
             "member.id": 1,
-            "sensor.asset_id": 1,
             "sensor.id": 3,
-            "sensor.staleness_since": 1,
             "sensorId": 1,
             "timeAgo": 1,
         },
