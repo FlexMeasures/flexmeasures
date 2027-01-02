@@ -317,6 +317,7 @@ The page shows what the connector reported at its last check-in, and says when t
 **Remove connector** disconnects it for good, while the assets of its devices are kept.
 When the host transfers the asset to another organisation, the connector moves along and keeps running.
 If somebody else should run it from then on, press **New installation code** and install the connector with that code, which locks out the earlier installation.
+This also resets the connector's user: its password, its email address, and any roles beyond those of an ordinary member.
 
 A connector may also find devices by itself, such as a charger which connects to it.
 Such a device is listed under **Waiting for approval**, with what it says about itself, and FlexMeasures records nothing for it yet.

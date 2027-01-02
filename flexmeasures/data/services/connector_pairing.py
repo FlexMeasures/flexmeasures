@@ -35,15 +35,31 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 from flask import current_app
+from flask_security.utils import hash_password
 from sqlalchemy import func, select
+from sqlalchemy.orm import joinedload
 
+from flexmeasures.auth.policy import (
+    ACCOUNT_DATA_INTEGRATOR_ROLE,
+    ACCOUNT_MEMBER_ROLE,
+    ACCOUNT_READER_ROLE,
+)
 from flexmeasures.data import db
 from flexmeasures.data.models.audit_log import AssetAuditLog
 from flexmeasures.data.models.connector_registrations import ConnectorRegistration
 from flexmeasures.data.models.data_sources import DataSource
 from flexmeasures.data.models.generic_assets import GenericAsset
-from flexmeasures.data.models.user import Account, User
+from flexmeasures.data.models.user import Account, Role, User
+from flexmeasures.data.services.automation_status import (
+    automations_run_by,
+    commit_refreshed_automation_statuses,
+)
 from flexmeasures.data.services.plan_quotas import PlanQuotaExceeded
+from flexmeasures.data.services.users import (
+    create_user,
+    create_user_audit_log,
+    remove_cookie_and_token_access,
+)
 from flexmeasures.utils.connector_admin import slugify
 from flexmeasures.utils.connector_check_in import REPORTED_PATHS, forget
 from flexmeasures.utils.time_utils import server_now
@@ -62,6 +78,9 @@ TOKEN_USE_RESOLUTION = timedelta(minutes=1)
 MAX_FAILED_ATTEMPTS = 5
 MAX_NAME_LENGTH = 80
 CHALLENGE_BYTES = 32
+CONNECTOR_EMAIL_DOMAIN = "connectors.flexmeasures.io"
+#: The roles of which every user has one, which reach no further than their own organisation, and allow no managing of its users.
+HOME_ROLES = (ACCOUNT_READER_ROLE, ACCOUNT_DATA_INTEGRATOR_ROLE, ACCOUNT_MEMBER_ROLE)
 
 
 class PairingError(Exception):
@@ -367,9 +386,8 @@ def finalize_pairing(lookup, client_response, connector: dict | None = None) -> 
         if registration.user is None:
             registration.user = _create_connector_user(registration)
         else:
-            # Pairing again (after a new code) gives the connector its user back, under a fresh identity for its API tokens.
-            registration.user.active = True
-            registration.user.fs_uniquifier = secrets.token_hex(32)
+            # Pairing again (after a new code) gives the connector its user back, but not to whoever ran the connector before.
+            _reset_connector_user(registration)
         db.session.flush()
     except PlanQuotaExceeded as exc:
         # The connector's user counts as one of the organisation's; the installation code stays valid, for once there is room.
@@ -385,6 +403,11 @@ def finalize_pairing(lookup, client_response, connector: dict | None = None) -> 
     db.session.commit()
     # What an earlier installation of the connector reported does not hold for this one.
     forget(registration.id)
+    # Whether the automations that run as the connector's user can run follows from its roles and whether it is active.
+    commit_refreshed_automation_statuses(
+        automations_run_by([registration.user_id]),
+        after=f"connector {registration.id} paired",
+    )
     return {"access-token": access_token, "connector-id": registration.id}
 
 
@@ -396,10 +419,8 @@ def _short(value) -> str | None:
 
 
 def _create_connector_user(registration: ConnectorRegistration) -> User:
-    from flexmeasures.data.services.users import create_user
-
     return create_user(
-        email=f"connector-{registration.id}@connectors.flexmeasures.io",
+        email=_connector_email(registration),
         username=f"Connector {registration.name} ({registration.id})",
         password=secrets.token_urlsafe(32),
         account_name=registration.account.name,
@@ -407,11 +428,65 @@ def _create_connector_user(registration: ConnectorRegistration) -> User:
     )
 
 
+def _connector_email(registration: ConnectorRegistration) -> str:
+    """The email address of the connector's own user, at which nobody receives mail.
+
+    If another user took that address, a random part makes it unique, so that taking it does not keep the connector from pairing.
+    """
+    email = f"connector-{registration.id}@{CONNECTOR_EMAIL_DOMAIN}"
+    query = select(User.id).filter(User.email == email)
+    if registration.user_id is not None:
+        query = query.filter(User.id != registration.user_id)
+    if db.session.scalar(query) is not None:
+        email = f"connector-{registration.id}-{secrets.token_hex(8)}@{CONNECTOR_EMAIL_DOMAIN}"
+    return email
+
+
+def _reset_connector_user(registration: ConnectorRegistration) -> None:
+    """Lock whoever ran the connector before out of its user, and activate that user for the new installation.
+
+    With an API token, an earlier installer could have given the user another email address, and chosen a password by way of that address.
+    So besides ending its sessions and tokens, this resets its password and its email address.
+    It also takes away roles which go beyond those of a new connector's user, but keeps a role which allows less.
+    Does not commit, nor send mail (as resetting a password otherwise does), so pairing does not depend on a mail server.
+    """
+    user = registration.user
+    changes = ["Connector paired again, so its password and tokens were reset."]
+    user.active = True
+    user.password = hash_password(secrets.token_urlsafe(32))
+    email = _connector_email(registration)
+    if user.email != email:
+        changes.append(f"Email changed from '{user.email}' to '{email}'.")
+        user.email = email
+    kept = [role for role in user.flexmeasures_roles if role.name in HOME_ROLES]
+    removed = [role.name for role in user.flexmeasures_roles if role not in kept]
+    if removed:
+        changes.append(f"Removed role(s): [{','.join(sorted(removed))}].")
+    if not kept:
+        kept = [_account_member_role()]
+        changes.append(f"Added role(s): [{ACCOUNT_MEMBER_ROLE}].")
+    user.flexmeasures_roles = kept
+    remove_cookie_and_token_access(user)
+    db.session.add(create_user_audit_log(" ".join(changes), user))
+
+
+def _account_member_role() -> Role:
+    """The role of a new connector's user."""
+    role = db.session.scalar(select(Role).filter_by(name=ACCOUNT_MEMBER_ROLE))
+    if role is None:
+        role = Role(name=ACCOUNT_MEMBER_ROLE)
+        db.session.add(role)
+    return role
+
+
 def _registration_by_token(column, token: str | None) -> ConnectorRegistration:
     if not token:
         raise PairingError(401, "unauthorized", "No token.")
+    # Load the user with the registration, so a revoke committing between reading the two cannot look like an inactive user.
     registration = db.session.execute(
-        select(ConnectorRegistration).filter(column == hash_token(token))
+        select(ConnectorRegistration)
+        .options(joinedload(ConnectorRegistration.user))
+        .filter(column == hash_token(token))
     ).scalar_one_or_none()
     if registration is not None and registration.status == "revoked":
         raise PairingError(401, "revoked", "This connector was removed.")

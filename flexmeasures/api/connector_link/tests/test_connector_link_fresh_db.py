@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import timedelta
@@ -351,6 +352,81 @@ def test_a_transferred_connector_keeps_running(link_server):
     ).all()
     assert sorted(source.type for source in sources) == ["forecaster", "user"]
     assert [source.account for source in sources] == [new, new]
+
+
+def request_auth_token(server: str, email: str, password: str, **fields):
+    return requests.post(
+        server + "/api/requestAuthToken",
+        json={"email": email, "password": password, **fields},
+        timeout=10,
+    )
+
+
+@pytest.mark.parametrize("transferred", [True, False])
+def test_pairing_again_locks_out_a_password_of_an_earlier_installer(
+    link_server, app, transferred
+):
+    """With the connector's API token, whoever ran it could give its user an email address of their own, and choose a password by way of that address."""
+    registration_id, code = register()
+    first = StubConnector(link_server)
+    first.pair(code)
+    first.start_session()
+    registration = db.session.get(ConnectorRegistration, registration_id)
+    user_id, home = registration.user_id, registration.asset
+    email, password = "first-installer@seita.nl", "correct-horse-battery-staple-91"
+    changed = first.api("PATCH", f"/api/v3_0/users/{user_id}", json={"email": email})
+    assert changed.status_code == 200, changed.text
+    with app.mail.record_messages() as outbox:
+        requests.post(link_server + "/reset", json={"email": email}, timeout=10)
+    link = re.search(r"/reset/([^\s\"'<>]+)", outbox[0].body).group(1)
+    chosen = requests.post(
+        f"{link_server}/reset/{link}",
+        json={"password": password, "password_confirm": password},
+        timeout=10,
+    )
+    assert chosen.status_code == 200, chosen.text
+    granted = request_auth_token(
+        link_server, email, password, **{"include-refresh-token": True}
+    )
+    assert granted.status_code == 200, granted.text
+    # They ask for another link, too, to use later.
+    with app.mail.record_messages() as outbox:
+        requests.post(link_server + "/reset", json={"email": email}, timeout=10)
+    unused_link = re.search(r"/reset/([^\s\"'<>]+)", outbox[0].body).group(1)
+
+    db.session.rollback()
+    if transferred:
+        home.owner = db.session.scalar(
+            db.select(Account).filter(Account.id != registration.account_id)
+        )
+        connector_pairing.hand_over_connectors(home)
+    new_code = connector_pairing.new_installation_code(registration).code
+    db.session.commit()
+    second = StubConnector(link_server)
+    assert second.pair(new_code).status_code == 200
+
+    own_email = db.session.get(ConnectorRegistration, registration_id).user.email
+    for address in (email, own_email):
+        assert request_auth_token(link_server, address, password).status_code == 401
+    assert own_email != email
+    refreshed = requests.post(
+        link_server + "/api/refreshAuthToken",
+        json={"refresh-token": granted.json()["refresh-token"]},
+        timeout=10,
+    )
+    assert refreshed.status_code == 401
+    old_token = {"Authorization": granted.json()["auth_token"]}
+    me = f"{link_server}/api/v3_0/users/{user_id}"
+    assert requests.get(me, headers=old_token, timeout=10).status_code == 401
+    late = requests.post(
+        f"{link_server}/reset/{unused_link}",
+        json={"password": password, "password_confirm": password},
+        timeout=10,
+    )
+    assert late.status_code == 400
+    # The new installation works, as the same user.
+    second.start_session()
+    assert second.api("GET", f"/api/v3_0/users/{user_id}").status_code == 200
 
 
 def test_revoking_ends_the_check_ins_and_says_why(link_server):

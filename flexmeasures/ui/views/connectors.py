@@ -35,6 +35,7 @@ from flexmeasures.data.models.connector_registrations import ConnectorRegistrati
 from flexmeasures.data.models.generic_assets import GenericAsset
 from flexmeasures.data.services import announced_devices, connector_pairing
 from flexmeasures.ui.utils.auth_utils import user_can_access
+from flexmeasures.ui.utils.breadcrumb_utils import get_breadcrumb_info
 from flexmeasures.ui.utils.view_utils import render_flexmeasures_template
 from flexmeasures.utils.connector_admin import (
     ConnectorAdminClient,
@@ -485,8 +486,10 @@ def _render_connector(connector: ConnectorConfig, **outcome):
     asset = _asset_acted_from(connector)
     if asset is not None:
         return render_asset_connectors(asset, connector, **outcome)
+    asset = _asset_of(connector)
     return render_flexmeasures_template(
         "connectors/connector.html",
+        breadcrumb_info=get_breadcrumb_info(asset) if asset is not None else None,
         section=_connector_section(connector, **outcome),
         origin={},
         csrf_token=generate_csrf(),

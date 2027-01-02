@@ -1,7 +1,7 @@
 """add announced device
 
 Revision ID: b6e3f1a80c74
-Revises: a4d7c2e91b58
+Revises: c4b8e1f72a96
 Create Date: 2026-12-26 22:00:00.000000
 
 """
@@ -12,7 +12,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision = "b6e3f1a80c74"
-down_revision = "a4d7c2e91b58"
+down_revision = "c4b8e1f72a96"
 branch_labels = None
 depends_on = None
 

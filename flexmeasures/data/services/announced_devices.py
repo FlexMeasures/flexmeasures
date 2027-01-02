@@ -83,7 +83,8 @@ def announce_devices(
     :raises TooManyDevices: When the connector would have too many devices.
     """
     # One request per connector at a time, so that two of them do not both add the same device.
-    db.session.refresh(registration, with_for_update=True)
+    # Only lock the connector itself, as its user may be loaded in the same query, by an outer join, which Postgres cannot lock.
+    db.session.refresh(registration, with_for_update={"of": ConnectorRegistration})
     now = server_now()
     known = {
         (device.protocol, device.identifier): device

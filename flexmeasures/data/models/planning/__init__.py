@@ -23,6 +23,10 @@ from flexmeasures.data.schemas.scheduling.config import (
 )
 from flexmeasures.data.schemas.sensors import is_unset_sensor_reference
 from flexmeasures.utils.coding_utils import deprecated
+from flexmeasures.utils.time_utils import (
+    ensure_absolute_arithmetic,
+    to_scheduling_resolution,
+)
 from .devices import INFLEXIBLE_DEVICE_KEYS
 from .exceptions import WrongEntityException
 
@@ -390,10 +394,11 @@ class Scheduler(DataGenerator):
                 f"The scheduler class {self.__class__.__name__} expects an Asset or Sensor objects but an object of class `{asset_or_sensor.__class__.__name__}` was provided."
             )
 
-        self.start = start
-        self.end = end
-        self.resolution = resolution
-        self.belief_time = belief_time
+        # Schedulers shift and compare these times, which should not go by the wall clock.
+        self.start = ensure_absolute_arithmetic(start)
+        self.end = ensure_absolute_arithmetic(end)
+        self.resolution = to_scheduling_resolution(resolution)
+        self.belief_time = ensure_absolute_arithmetic(belief_time)
         self.round_to_decimals = round_to_decimals
         # The data generator state, kept per instance rather than per class.
         self._config = None
@@ -617,6 +622,10 @@ class Scheduler(DataGenerator):
             self.flex_model = combined_flex_model[0]
         else:
             # Multi-asset case
+            if self.asset is None and not isinstance(self.flex_model, list):
+                # The passed flex-model describes the sensor being scheduled.
+                # As one of several entries, it needs to name that sensor, or its schedule would not be recorded.
+                amended_flex_model[0].setdefault("sensor", self.sensor.id)
             self.flex_model = combined_flex_model
 
         self.flex_context = _resolve_unset_sensor_references(
@@ -701,6 +710,9 @@ class Commitment:
     #: internally, "custom" for user-given commitments (from the flex-context).
     #: Used to disambiguate cost reporting when names collide.
     provenance: str = "scheduler"
+    #: The share of each device's flow that counts towards the commitment, by device index (FlowCommitments only).
+    #: A device left out counts in full, and so does every device when this is None.
+    device_share: dict[int, float] | None = None
 
     def __post_init__(self):
         # device_group is a device→label lookup table, not a time series;
@@ -894,6 +906,10 @@ class Commitment:
 
         # stock key (scalar; set on stock-scoped StockCommitments)
         df["stock"] = self.stock
+
+        # shares of the devices' flows (one device→share mapping for the whole commitment)
+        if self.device_share:
+            df["device_share"] = [self.device_share] * len(df)
 
         return df
 

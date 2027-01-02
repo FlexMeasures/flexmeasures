@@ -31,7 +31,7 @@ def _asset_with_daily_kpi(
     sensor = Sensor(
         name="Daily KPI",
         generic_asset=asset,
-        event_resolution=timedelta(days=1),
+        event_resolution="P1D",
         unit="MWh",
     )
     fresh_db.session.add_all([asset_type, asset, sensor])

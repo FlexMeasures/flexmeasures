@@ -394,10 +394,17 @@ def test_platform_admins_find_registered_connectors_without_waiting_for_them(
 
 
 def test_platform_admins_manage_a_registered_connector_on_its_own_page(
-    client, registered, as_admin
+    client, home, registered, as_admin
 ):
     url = f"/connectors/{registered.slug}"
-    assert "awaiting installation" in client.get(url).get_data(as_text=True)
+    page = client.get(url).get_data(as_text=True)
+    assert "awaiting installation" in page
+    # The breadcrumb leads back to the connector's asset
+    breadcrumb = page.split('<ol class="breadcrumb')[1].split("</ol>")[0]
+    assert f'href="/assets/{home.id}"' in breadcrumb
+    # Without a button for a pairing code, no empty slot narrows the other button
+    buttons = page.split('<div class="header-action-button')[1].split("col-md-8")[0]
+    assert buttons.count("<div>") == 1
     page = post_form(client, url + "/installation-code").get_data(as_text=True)
     assert CODE.search(page)
     response = post_form(client, url + "/revoke")

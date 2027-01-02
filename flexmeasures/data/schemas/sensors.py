@@ -30,6 +30,7 @@ import marshmallow.validate as validate
 from pandas.api.types import is_numeric_dtype
 from pint.errors import PintError
 import timely_beliefs as tb
+from timely_beliefs import NominalDuration
 from werkzeug.datastructures import FileStorage
 from marshmallow.validate import Validator
 
@@ -51,7 +52,13 @@ from flexmeasures.data.schemas.utils import (
     convert_to_quantity,
 )
 from flexmeasures.data.services.data_sources import get_or_create_source
-from flexmeasures.utils.time_utils import get_timezone
+from flexmeasures.data.services.time_series import sum_events
+from flexmeasures.utils.time_utils import (
+    floor_to_event_start,
+    floor_to_resolution,
+    get_timezone,
+    to_scheduling_resolution,
+)
 from flexmeasures.utils.bound_utils import (
     apply_bounds_to_values,
     bound_validation_errors,
@@ -67,10 +74,12 @@ from flexmeasures.utils.unit_utils import (
 )
 from flexmeasures.data.schemas.attributes import (
     JSONObject,
+    validate_cell_method_fits_resolution,
     validate_special_attributes,
 )
 from flexmeasures.data.schemas.times import (
     DurationField,
+    EventResolutionField,
     AwareDateTimeField,
     validate_storable_belief_time,
 )
@@ -94,7 +103,7 @@ class TimedEventSchema(Schema):
     def __init__(
         self,
         timezone: str | None = None,
-        event_resolution: timedelta | None = None,
+        event_resolution: timedelta | NominalDuration | None = None,
         value_validator: Validator | None = None,
         to_unit: str | None = None,
         default_src_unit: str | None = None,
@@ -107,6 +116,8 @@ class TimedEventSchema(Schema):
         :param timezone:  Optionally, set a timezone to be able to interpret nominal durations.
         """
         self.timezone = timezone
+        if event_resolution is not None:
+            event_resolution = to_scheduling_resolution(event_resolution)
         self.event_resolution = event_resolution
         self.value_validator = value_validator
         super().__init__(*args, **kwargs)
@@ -132,9 +143,9 @@ class TimedEventSchema(Schema):
 
         for key in ("datetime", "start", "end"):
             if data.get(key) is not None:
-                data[key] = (
-                    pd.Timestamp(data[key]).floor(self.event_resolution).to_pydatetime()
-                )
+                data[key] = floor_to_resolution(
+                    pd.Timestamp(data[key]), self.event_resolution
+                ).to_pydatetime()
 
     @validates_schema
     def check_time_window(self, data, **kwargs):
@@ -241,15 +252,18 @@ class SensorSchemaMixin(Schema):
     timezone = ma.auto_field(
         validate=timezone_validator,
         metadata=dict(
-            description="The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions.",
+            description="The sensor's [<abbr title='Internet Assigned Numbers Authority'>IANA</abbr> timezone](https://en.wikipedia.org/wiki/Tz_database). When getting sensor data out of the platform, you'll notice that the timezone offsets of datetimes correspond to this timezone, and includes offset changes due to <abbr title='Daylight Saving Time'>DST</abbr> transitions. Days, months and years start at midnight in this timezone, also when data is resampled to them. The timezone of a sensor with a resolution of `P1D` (or in months or years) can no longer be changed once it has data.",
             example="Europe/Amsterdam",
             enum=pytz.common_timezones,
         ),
     )
-    event_resolution = DurationField(
+    event_resolution = EventResolutionField(
         required=True,
         metadata=dict(
-            description="The duration of events recorded by the sensor.",
+            description="The duration of events recorded by the sensor, in ISO 8601 duration format. "
+            "Calendar units differ from time: `P1D` is a day on the calendar of the sensor's timezone, which lasts 23 or 25 hours when the clock changes, "
+            "whereas `PT24H` always lasts 24 hours. Likewise, `P1M` is a calendar month and `P1Y` a calendar year. "
+            "Use `PT0M` for a sensor that records instantaneous values.",
             example="PT15M",
         ),
     )
@@ -277,8 +291,12 @@ class SensorSchemaMixin(Schema):
                 "posted at another resolution is resampled: changes over the interval "
                 "(`sum`) are split and summed, levels, flows and prices (`mean`, the "
                 "default) are repeated and averaged, bounds (`maximum`, `minimum`) are "
-                "repeated and aggregated by maximum or minimum, and instants (`point`) "
-                "are repeated and the last value per interval is kept."
+                "repeated and aggregated by maximum or minimum. Instants (`point`) "
+                "need a sensor with a resolution of zero (`PT0M`). "
+                "`interpolate: monotone` lets forecasts of a sensor with a finer "
+                "resolution use a smooth curve that preserves this sensor's averages, "
+                "rather than hold each value. On charts of instantaneous sensors, "
+                "`interpolate` sets how the line is drawn."
             ),
             example='{"consumption_is_positive": true, "floor_datetimes_to_resolution": true}',
         ),
@@ -296,9 +314,26 @@ class SensorSchemaMixin(Schema):
             for key, value in attributes.items():
                 validate_special_attributes(key, value)
 
+    @validates_schema
+    def validate_cell_method(self, data, partial=None, **kwargs):
+        """Refuse a new sensor with `cell-method: point` and a resolution other than zero.
+
+        A change to an existing sensor (partial data) needs its current fields, too, so `update_sensor` checks that.
+        """
+        if partial or "event_resolution" not in data:
+            return
+        try:
+            validate_cell_method_fits_resolution(
+                data.get("attributes"), data["event_resolution"]
+            )
+        except ValidationError as e:
+            raise ValidationError(e.messages, field_name="attributes")
+
     @pre_load
     def set_default_timezone(self, data, **kwargs):
         """Set the default timezone to the server timezone only for a full load (POST, not PATCH)."""
+        if not isinstance(data, dict):
+            return data  # marshmallow refuses this next, as an invalid input type
         partial = kwargs.get("partial", False)
         if not partial and not data.get("timezone"):
             data["timezone"] = str(get_timezone())
@@ -421,6 +456,11 @@ def sensor_reference_keys() -> frozenset[str]:
     )
 
 
+def flex_config_sensor_reference_keys() -> frozenset[str]:
+    """Every key that may sit next to a sensor in a flex-config: those of a sensor reference, and the ``share`` of a membership of a group (see GroupMembershipSchema)."""
+    return sensor_reference_keys() | {"share"}
+
+
 def is_unset_sensor_reference(value: Any) -> bool:
     """Whether a value is a sensor reference whose sensor was unset, which deleting the sensor leaves behind.
 
@@ -432,7 +472,7 @@ def is_unset_sensor_reference(value: Any) -> bool:
         isinstance(value, dict)
         and "sensor" in value
         and value["sensor"] is None
-        and set(value) <= sensor_reference_keys()
+        and set(value) <= flex_config_sensor_reference_keys()
     )
 
 
@@ -974,7 +1014,11 @@ class SensorDataFileDescriptionSchema(Schema):
 
     uploaded_files = fields.List(
         fields.Raw(metadata={"type": "file"}),
+        required=True,
         data_key="uploaded-files",
+        error_messages={
+            "required": "Send at least one CSV or Excel file, as multipart/form-data."
+        },
     )
     belief_time_measured_instantly = fields.Boolean(
         metadata={"type": "boolean", "default": False},
@@ -1083,6 +1127,8 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
         belief_time = fields.pop("prior", None)
         if belief_time is None and not belief_time_measured_instantly:
             belief_time = pd.Timestamp.now("UTC")
+        # Looked up here, so that a database error is not reported as an error in a file
+        source = get_or_create_source(self.source_user or current_user)
 
         errors = {}
         for i, file in enumerate(files):
@@ -1090,7 +1136,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                 bdf = tb.read_csv(
                     file,
                     sensor,
-                    source=get_or_create_source(self.source_user or current_user),
+                    source=source,
                     belief_time=belief_time,
                     belief_horizon=(
                         pd.Timedelta(days=0) if belief_time_measured_instantly else None
@@ -1105,7 +1151,9 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                 from_unit = fields.get("unit", sensor.unit)
 
                 # Start to infer the event resolution
-                if len(bdf) == 1:
+                if len(bdf) == 1 or follow_the_calendar(
+                    bdf.event_starts, sensor.event_resolution
+                ):
                     bdf.event_resolution = sensor.event_resolution
                 elif len(bdf) == 2:
                     # Pandas cannot infer an event frequency, but we can (try)
@@ -1142,11 +1190,7 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                         is_stock_unit(from_unit)
                         for is_stock_unit in known_stock_unit_validators
                     ):
-                        bdf = bdf.resample_events(
-                            sensor.event_resolution,
-                            method="sum",
-                            keep_only_most_recent_belief=True,
-                        )
+                        bdf = sum_events(bdf, sensor.event_resolution)
                     else:
                         bdf = bdf.resample_events(
                             sensor.event_resolution,
@@ -1154,26 +1198,70 @@ class SensorDataFileSchema(SensorDataFileDescriptionSchema):
                         )
                 dfs.append(bdf)
             except Exception as e:
-                error_message = (
-                    f"Invalid content in file: {file.filename}. Failed with: {str(e)}"
-                )
+                error_message = f"Invalid content in file: {file.filename}. Failed with: {describe_file_error(e)}"
                 current_app.logger.info(
                     f"Upload failed for sensor {sensor.id}. {error_message}"
                 )
-                errors[i] = error_message
+                errors[i] = [error_message]
         if errors:
-            raise ValidationError(errors)
+            raise ValidationError({"uploaded-files": errors})
         fields["data"] = dfs
         fields["filenames"] = [file.filename for file in files]
         return fields
 
 
-def floor_bdf_event_starts(
-    bdf: tb.BeliefsDataFrame, event_resolution: timedelta
-) -> tb.BeliefsDataFrame:
-    floored_event_starts = bdf.index.get_level_values("event_start").floor(
-        event_resolution
+def follow_the_calendar(
+    event_starts: pd.DatetimeIndex, resolution: timedelta | NominalDuration
+) -> bool:
+    """Whether most events start where the one before them ends, given a resolution with calendar units.
+
+    Such events are not evenly spaced in time, so we cannot infer their resolution from the time between them.
+    Gaps are fine as long as each event starts with a period of the calendar.
+    """
+    if not isinstance(resolution, NominalDuration):
+        return False
+    starts = pd.DatetimeIndex(event_starts).unique().sort_values()
+    follows_up = starts[:-1] + resolution == starts[1:]
+    if follows_up.all():
+        return True
+    if not resolution.months or follows_up.mean() <= 0.5:
+        return False
+    return all(
+        start == floor_to_event_start(start, resolution, str(starts.tz))
+        for start in starts
     )
+
+
+def describe_file_error(error: Exception) -> str:
+    """Say what is wrong with an uploaded file, for a user who cannot see our code.
+
+    >>> describe_file_error(ValueError("event values should be numeric"))
+    'event values should be numeric'
+    >>> describe_file_error(ValueError("No such time. You might want to try: passing `format`"))
+    'No such time.'
+    """
+    if isinstance(error, KeyError):
+        # The message of a KeyError may be just the name of the column
+        return (
+            "a column is missing. The file should have the columns event_start (times) and event_value (numbers), "
+            "separated by commas in case of a CSV file."
+        )
+    # Leave out the advice pandas gives to programmers
+    return str(error).split(" You might want to try:")[0]
+
+
+def floor_bdf_event_starts(
+    bdf: tb.BeliefsDataFrame, event_resolution: timedelta | NominalDuration
+) -> tb.BeliefsDataFrame:
+    event_starts = bdf.index.get_level_values("event_start")
+    if isinstance(event_resolution, NominalDuration):
+        floored_event_starts = event_starts.map(
+            lambda start: floor_to_event_start(
+                start, event_resolution, bdf.sensor.timezone
+            )
+        )
+    else:
+        floored_event_starts = floor_to_resolution(event_starts, event_resolution)
 
     new_index = pd.MultiIndex.from_arrays(
         [
